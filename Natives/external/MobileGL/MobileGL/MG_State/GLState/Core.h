@@ -434,6 +434,10 @@ namespace MobileGL {
                 void SetShadingRateCombinerOps(Uint8 op0, Uint8 op1);
                 Uint8 GetShadingRateCombinerOp0() const;
                 Uint8 GetShadingRateCombinerOp1() const;
+                // glPrimitiveBoundingBox (ES 3.2 core): min (x, y, z, w) then max (x, y, z, w).
+                // A hint, so it is kept and queried but never forwarded.
+                void SetPrimitiveBoundingBox(const std::array<Float, 8>& box) { m_primitiveBoundingBox = box; }
+                const std::array<Float, 8>& GetPrimitiveBoundingBox() const { return m_primitiveBoundingBox; }
                 void SetPixelStoreParam(PixelStoreParam param, Int value);
                 Int GetPixelStoreParam(PixelStoreParam param) const;
                 PixelStoreParameters GetPixelStoreParameters(Bool isUnpack) const;
@@ -703,6 +707,8 @@ namespace MobileGL {
                 Uint64 m_transformFeedbackAccountedCaptureDraws = 0;
                 Uint64 m_transformFeedbackGeometryCaptureDraws = 0;
 
+                std::array<Float, 8> m_primitiveBoundingBox = {-1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+
                 // Conditional rendering. Context state, not object state: GL 4.6 core 10.9 allows
                 // exactly one block open at a time and no object owns it.
                 Bool m_conditionalRenderActive = false;
@@ -828,6 +834,10 @@ namespace MobileGL {
             GLState::GLContext* m_context = nullptr;
         };
         extern constinit thread_local CurrentGLContextSlot pGLContext;
+
+        // Shared code uses these functions so the server-only link does not reference frontend TLS.
+        GLState::GLContext* GetCurrentGLContext();
+        void ResetCurrentGLContext();
 #if MOBILEGL_BUILD_DISAGGREGATED
         // True on a thread whose last EGL release let go of a context lost with an ended server
         // session, until it makes a context current again. The release hands such a thread the

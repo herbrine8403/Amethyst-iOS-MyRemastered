@@ -7,6 +7,7 @@
 // End of Source File Header
 
 #include <gtest/gtest.h>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -20,12 +21,14 @@
 #include <MG_Backend/DirectVulkan/BackendObject_DirectVulkan.h>
 #include <MG_Util/BackendLoaders/OpenGL/Loader.h>
 #include <MG_Util/SelfTest/DriverBugProbes.h>
+#include <MG_Util/SelfTest/IndirectBaseInstanceProbe.h>
+#include <MG_Util/SelfTest/TextureBufferRangeProbe.h>
 
-// ProbeIndirectInstanceIdIncludesBaseInstance is driven against a fake GLES driver:
-// a GLESFunctionsTable populated with captureless lambdas backed by the file-scope
-// state below (buffer stores, bound targets, always-succeeding compile/link). Each
-// test configures the fake's draw behavior to emulate a conforming driver, an
-// ANGLE-style baseInstance-leaking driver, or a failing one.
+// ProbeIndirectBaseInstance is driven against a fake GLES driver: a GLESFunctionsTable
+// populated with captureless lambdas backed by the file-scope state below (buffer stores,
+// bound targets, always-succeeding compile/link). Each test configures what the fake's
+// indirect draws do with the command's baseInstance word: ignore it, shift the instanced
+// fetch by it, add it to gl_InstanceID, or fail.
 namespace {
     struct FakeDriverState {
         // What each of the located-interface-block probe's draws reads back, in the order the
@@ -92,10 +95,25 @@ namespace {
         GLint fragmentInterpolationOffsetBits = 6;
         bool fragmentInterpolationLimitsQueried = false;
         bool fragmentInterpolationQueryRaisesError = false;
-        // Emulates ANGLE-on-Vulkan: the draw reads the indirect command's
-        // baseInstance word and exposes it through gl_InstanceID.
+        // The indirect draw adds the command's baseInstance word to gl_InstanceID, as Mali and
+        // ANGLE-on-Vulkan do.
         bool drawLeaksBaseInstanceWord = false;
+        // Which element of the divisor'd attribute the indirect draws fetch: instance 0's, the
+        // one at the command's baseInstance, or one neither behavior explains.
+        enum class InstancedFetch {
+            Unshifted,
+            Shifted,
+            Unexplained
+        };
+        InstancedFetch instancedFetch = InstancedFetch::Unshifted;
+        GLuint instancedAttributeBuffer = 0; // GL_ARRAY_BUFFER binding captured by glVertexAttribIPointer
         GLenum errorRaisedByDraw = GL_NO_ERROR;
+        // The indirect draw rasterizes nothing, so the probe's target keeps its cleared color.
+        bool indirectDrawWritesNoFragment = false;
+        // The color the last indirect draw left in the probe's 1x1 target, until it is read
+        // back or cleared: the fetched attribute element, gl_InstanceID, 0, and alpha 255.
+        unsigned char indirectPixel[4] = {0, 0, 0, 0};
+        bool indirectPixelPending = false;
         // GL_MAX_VIEWS_OVR, a GL_OVR_multiview pname.
         GLint maxViews = 4;
 
@@ -160,6 +178,47 @@ namespace {
         }
         const auto storeIt = g_fake.bufferStores.find(boundIt->second);
         return storeIt != g_fake.bufferStores.end() ? &storeIt->second : nullptr;
+    }
+
+    // One indirect draw of the fake driver; baseInstanceOffset is the byte offset of the
+    // command's baseInstance word in the bound GL_DRAW_INDIRECT_BUFFER.
+    void FakeIndirectDraw(std::uintptr_t baseInstanceOffset) {
+        g_fake.drawIssued = true;
+        GLuint baseInstance = 0;
+        if (const auto* command = StoreOfBufferBoundTo(GL_DRAW_INDIRECT_BUFFER);
+            command != nullptr && command->size() >= baseInstanceOffset + sizeof(baseInstance)) {
+            std::memcpy(&baseInstance, command->data() + baseInstanceOffset, sizeof(baseInstance));
+        }
+        using InstancedFetch = FakeDriverState::InstancedFetch;
+        const std::size_t element = g_fake.instancedFetch == InstancedFetch::Shifted       ? baseInstance
+                                    : g_fake.instancedFetch == InstancedFetch::Unexplained ? baseInstance + 1
+                                                                                           : 0;
+        GLint fetched = 0;
+        const auto storeIt = g_fake.bufferStores.find(g_fake.instancedAttributeBuffer);
+        if (storeIt != g_fake.bufferStores.end() && storeIt->second.size() >= (element + 1) * sizeof(GLint)) {
+            std::memcpy(&fetched, storeIt->second.data() + element * sizeof(GLint), sizeof(fetched));
+        }
+        if (g_fake.errorRaisedByDraw != GL_NO_ERROR) {
+            g_fake.pendingError = g_fake.errorRaisedByDraw;
+            return;
+        }
+        const bool wrote = !g_fake.indirectDrawWritesNoFragment;
+        g_fake.indirectPixel[0] = wrote ? static_cast<unsigned char>(fetched) : 0x00;
+        g_fake.indirectPixel[1] =
+            wrote && g_fake.drawLeaksBaseInstanceWord ? static_cast<unsigned char>(baseInstance) : 0x00;
+        g_fake.indirectPixel[2] = 0x00;
+        g_fake.indirectPixel[3] = wrote ? 0xff : 0x00;
+        g_fake.indirectPixelPending = true;
+    }
+
+    // What glReadPixels returns for the indirect baseInstance probe's target: the color its last
+    // draw wrote, or the cleared color when that draw wrote none. False when no such draw is
+    // pending, which is every other probe's read.
+    bool ReadIndirectProbePixel(unsigned char* out) {
+        if (!g_fake.indirectPixelPending) return false;
+        std::memcpy(out, g_fake.indirectPixel, sizeof(g_fake.indirectPixel));
+        g_fake.indirectPixelPending = false;
+        return true;
     }
 
     MobileGL::MG_External::GLESFunctionsTable MakeFakeGLESFunctions() {
@@ -512,7 +571,7 @@ namespace {
         // vertex-to-fragment second control. Past the end of the list the driver is conforming.
         funcs.glReadPixels = [](GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void* pixels) {
             auto* out = static_cast<unsigned char*>(pixels);
-            if (out == nullptr) return;
+            if (out == nullptr || ReadIndirectProbePixel(out)) return;
             const std::size_t index = g_fake.ioBlockReads++;
             const bool arrives =
                 index < g_fake.ioBlockPayloadArrives.size() ? g_fake.ioBlockPayloadArrives[index] : true;
@@ -559,30 +618,18 @@ namespace {
                 ? static_cast<MobileGL::MG_External::GLES::glTexBufferOES_PTR>([](GLenum, GLenum, GLuint) {})
                 : nullptr;
 
-        // The probe's vertex shader writes the gl_InstanceID it observed into the
-        // result SSBO at binding 0. A conforming driver observes 0; a leaking one
-        // observes the indirect command's baseInstance word (byte offset 12).
-        funcs.glDrawArraysIndirect = [](GLenum, const void*) {
-            g_fake.drawIssued = true;
-            GLint observedInstanceId = 0;
-            if (g_fake.drawLeaksBaseInstanceWord) {
-                const auto* command = StoreOfBufferBoundTo(GL_DRAW_INDIRECT_BUFFER);
-                if (command != nullptr && command->size() >= 16) {
-                    GLuint baseInstance = 0;
-                    std::memcpy(&baseInstance, command->data() + 12, sizeof(baseInstance));
-                    observedInstanceId = (GLint)baseInstance;
-                }
-            }
-            const auto resultIt = g_fake.boundSsboBases.find(0);
-            if (resultIt != g_fake.boundSsboBases.end()) {
-                const auto storeIt = g_fake.bufferStores.find(resultIt->second);
-                if (storeIt != g_fake.bufferStores.end() && storeIt->second.size() >= sizeof(observedInstanceId)) {
-                    std::memcpy(storeIt->second.data(), &observedInstanceId, sizeof(observedInstanceId));
-                }
-            }
-            if (g_fake.errorRaisedByDraw != GL_NO_ERROR) {
-                g_fake.pendingError = g_fake.errorRaisedByDraw;
-            }
+        // The indirect baseInstance probe: its draws leave the fetched attribute element and
+        // gl_InstanceID as the color of its 1x1 target (FakeIndirectDraw).
+        funcs.glVertexAttribIPointer = [](GLuint, GLint, GLenum, GLsizei, const void*) {
+            g_fake.instancedAttributeBuffer = g_fake.boundBuffers[GL_ARRAY_BUFFER];
+        };
+        funcs.glVertexAttribDivisor = [](GLuint, GLuint) {};
+        funcs.glEnableVertexAttribArray = [](GLuint) {};
+        funcs.glDrawArraysIndirect = [](GLenum, const void* indirect) {
+            FakeIndirectDraw(reinterpret_cast<std::uintptr_t>(indirect) + 12);
+        };
+        funcs.glDrawElementsIndirect = [](GLenum, GLenum, const void* indirect) {
+            FakeIndirectDraw(reinterpret_cast<std::uintptr_t>(indirect) + 16);
         };
 
         return funcs;
@@ -613,88 +660,177 @@ namespace {
     }
 } // namespace
 
-TEST(IndirectInstanceIdProbe, ConformingDriverReportsZeroBased) {
+namespace {
+    using MobileGL::MG_Util::SelfTest::IndirectBaseInstanceBehavior;
+    using MobileGL::MG_Util::SelfTest::ProbeIndirectBaseInstance;
+    using InstancedFetch = FakeDriverState::InstancedFetch;
+
+    IndirectBaseInstanceBehavior RunIndirectBaseInstanceProbe() {
+        const auto funcs = MakeFakeGLESFunctions();
+        return ProbeIndirectBaseInstance(MakeEs31Capabilities(), funcs);
+    }
+} // namespace
+
+// A driver that ignores the reserved word: nothing to advertise and nothing to correct.
+TEST(IndirectBaseInstanceProbe, IgnoringDriverReportsNeither) {
     ResetFakeDriver();
-    const auto funcs = MakeFakeGLESFunctions();
-    const auto caps = MakeEs31Capabilities();
 
-    EXPECT_FALSE(MobileGL::MG_Util::BackendLoader::ProbeIndirectInstanceIdIncludesBaseInstance(caps, funcs));
+    const IndirectBaseInstanceBehavior behavior = RunIndirectBaseInstanceProbe();
 
+    EXPECT_FALSE(behavior.ShiftsInstancedFetch);
+    EXPECT_FALSE(behavior.InstanceIdIncludesBase);
     EXPECT_TRUE(g_fake.drawIssued);
     ExpectProbeReleasedAllObjects();
 }
 
-TEST(IndirectInstanceIdProbe, LeakingDriverReportsIncludesBase) {
+// Adreno: the fetch follows baseInstance and gl_InstanceID stays zero-based.
+TEST(IndirectBaseInstanceProbe, ShiftingDriverWithZeroBasedInstanceId) {
     ResetFakeDriver();
-    g_fake.drawLeaksBaseInstanceWord = true;
-    const auto funcs = MakeFakeGLESFunctions();
-    const auto caps = MakeEs31Capabilities();
+    g_fake.instancedFetch = InstancedFetch::Shifted;
 
-    EXPECT_TRUE(MobileGL::MG_Util::BackendLoader::ProbeIndirectInstanceIdIncludesBaseInstance(caps, funcs));
+    const IndirectBaseInstanceBehavior behavior = RunIndirectBaseInstanceProbe();
 
-    EXPECT_TRUE(g_fake.drawIssued);
+    EXPECT_TRUE(behavior.ShiftsInstancedFetch);
+    EXPECT_FALSE(behavior.InstanceIdIncludesBase);
     ExpectProbeReleasedAllObjects();
 }
 
-TEST(IndirectInstanceIdProbe, NoVertexSsboSkipsProbe) {
+// Mali-G1-Ultra: the fetch follows baseInstance, gl_InstanceID includes it, and the vertex stage
+// has no storage block. The probe reads through the framebuffer, so that limit must not stop it:
+// a skipped probe reads as a driver that ignores the word, and GL_ARB_base_instance is withheld.
+TEST(IndirectBaseInstanceProbe, DriverWithoutVertexStorageBlocksIsStillMeasured) {
     ResetFakeDriver();
     g_fake.maxVertexSsboBlocks = 0;
+    g_fake.instancedFetch = InstancedFetch::Shifted;
+    g_fake.drawLeaksBaseInstanceWord = true;
+
+    const IndirectBaseInstanceBehavior behavior = RunIndirectBaseInstanceProbe();
+
+    EXPECT_TRUE(behavior.ShiftsInstancedFetch);
+    EXPECT_TRUE(behavior.InstanceIdIncludesBase);
+    EXPECT_TRUE(g_fake.drawIssued);
+    ExpectProbeReleasedAllObjects();
+}
+
+TEST(IndirectBaseInstanceProbe, LeakIntoInstanceIdIsReportedWithoutAShift) {
+    ResetFakeDriver();
+    g_fake.drawLeaksBaseInstanceWord = true;
+
+    const IndirectBaseInstanceBehavior behavior = RunIndirectBaseInstanceProbe();
+
+    EXPECT_FALSE(behavior.ShiftsInstancedFetch);
+    EXPECT_TRUE(behavior.InstanceIdIncludesBase);
+    ExpectProbeReleasedAllObjects();
+}
+
+// A fetched element that is neither instance 0's nor baseInstance's proves nothing about either
+// answer, so neither may be recorded.
+TEST(IndirectBaseInstanceProbe, UnexplainedFetchIsInconclusive) {
+    ResetFakeDriver();
+    g_fake.instancedFetch = InstancedFetch::Unexplained;
+    g_fake.drawLeaksBaseInstanceWord = true;
+
+    const IndirectBaseInstanceBehavior behavior = RunIndirectBaseInstanceProbe();
+
+    EXPECT_FALSE(behavior.ShiftsInstancedFetch);
+    EXPECT_FALSE(behavior.InstanceIdIncludesBase);
+    ExpectProbeReleasedAllObjects();
+}
+
+// Even when the driver would shift and leak, a draw that raises a GL error must leave the probe
+// inconclusive instead of trusting what is in the target.
+TEST(IndirectBaseInstanceProbe, DrawErrorIsInconclusive) {
+    ResetFakeDriver();
+    g_fake.instancedFetch = InstancedFetch::Shifted;
+    g_fake.drawLeaksBaseInstanceWord = true;
+    g_fake.errorRaisedByDraw = GL_INVALID_OPERATION;
+
+    const IndirectBaseInstanceBehavior behavior = RunIndirectBaseInstanceProbe();
+
+    EXPECT_FALSE(behavior.ShiftsInstancedFetch);
+    EXPECT_FALSE(behavior.InstanceIdIncludesBase);
+    EXPECT_TRUE(g_fake.drawIssued);
+    ExpectProbeReleasedAllObjects();
+}
+
+// A draw that writes no fragment leaves the cleared color, whose zero would otherwise read as a
+// zero-based gl_InstanceID. The alpha the fragment stage writes is what tells them apart.
+TEST(IndirectBaseInstanceProbe, DrawThatWritesNoFragmentIsInconclusive) {
+    ResetFakeDriver();
+    g_fake.instancedFetch = InstancedFetch::Shifted;
+    g_fake.drawLeaksBaseInstanceWord = true;
+    g_fake.indirectDrawWritesNoFragment = true;
+
+    const IndirectBaseInstanceBehavior behavior = RunIndirectBaseInstanceProbe();
+
+    EXPECT_FALSE(behavior.ShiftsInstancedFetch);
+    EXPECT_FALSE(behavior.InstanceIdIncludesBase);
+    ExpectProbeReleasedAllObjects();
+}
+
+TEST(IndirectBaseInstanceProbe, Es30DriverIsNotProbed) {
+    ResetFakeDriver();
+    g_fake.instancedFetch = InstancedFetch::Shifted;
     const auto funcs = MakeFakeGLESFunctions();
-    const auto caps = MakeEs31Capabilities();
+    auto caps = MakeEs31Capabilities();
+    caps.GLESVersion = {3, 0, 0};
 
-    EXPECT_FALSE(MobileGL::MG_Util::BackendLoader::ProbeIndirectInstanceIdIncludesBaseInstance(caps, funcs));
+    const IndirectBaseInstanceBehavior behavior = ProbeIndirectBaseInstance(caps, funcs);
 
+    EXPECT_FALSE(behavior.ShiftsInstancedFetch);
     EXPECT_FALSE(g_fake.drawIssued);
-    EXPECT_EQ(g_fake.createdBuffers, 0);
     EXPECT_EQ(g_fake.createdPrograms, 0);
 }
 
-TEST(IndirectInstanceIdProbe, DrawErrorIsInconclusive) {
+// End-to-end through the real capability query: FillInGLESCapabilities must run the probe
+// against the driver it was handed and store both answers (the single call site in Loader.cpp).
+TEST(IndirectBaseInstanceProbe, FillInCapabilitiesWiresBothAnswers) {
     ResetFakeDriver();
-    // Even when the driver would leak baseInstance, a draw that raises a GL error
-    // must leave the probe inconclusive (false) instead of trusting the result.
+    g_fake.maxVertexSsboBlocks = 0;
+    g_fake.instancedFetch = InstancedFetch::Shifted;
     g_fake.drawLeaksBaseInstanceWord = true;
-    g_fake.errorRaisedByDraw = GL_INVALID_OPERATION;
     const auto funcs = MakeFakeGLESFunctions();
-    const auto caps = MakeEs31Capabilities();
 
-    EXPECT_FALSE(MobileGL::MG_Util::BackendLoader::ProbeIndirectInstanceIdIncludesBaseInstance(caps, funcs));
+    MobileGL::MG_External::GLESCapabilities maliLikeCaps;
+    ASSERT_TRUE(MobileGL::MG_Util::BackendLoader::FillInGLESCapabilities(maliLikeCaps, funcs));
 
     EXPECT_TRUE(g_fake.drawIssued);
+    EXPECT_TRUE(maliLikeCaps.IndirectDrawBaseInstanceShiftsInstancedFetch);
+    EXPECT_TRUE(maliLikeCaps.IndirectDrawInstanceIdIncludesBaseInstance);
+    // The surrounding wiring came from the fake driver too.
+    EXPECT_EQ(maliLikeCaps.GLESVersion.Major, 3);
+    EXPECT_EQ(maliLikeCaps.GLESVersion.Minor, 1);
+    EXPECT_EQ(maliLikeCaps.GLESVendorString, "MobileGL Fake Vendor");
+    EXPECT_EQ(maliLikeCaps.GLESRendererString, "MobileGL Fake Renderer");
+    EXPECT_EQ(maliLikeCaps.GLESVersionString, "OpenGL ES 3.1 (MobileGL fake)");
+    EXPECT_EQ(maliLikeCaps.GLESShadingLanguageVersionString, "OpenGL ES GLSL ES 3.10 (MobileGL fake)");
+    ExpectProbeReleasedAllObjects();
+
+    // An ignoring driver: the same call site must record false for both.
+    ResetFakeDriver();
+    MobileGL::MG_External::GLESCapabilities ignoringCaps;
+    ASSERT_TRUE(MobileGL::MG_Util::BackendLoader::FillInGLESCapabilities(ignoringCaps, funcs));
+
+    EXPECT_TRUE(g_fake.drawIssued);
+    EXPECT_FALSE(ignoringCaps.IndirectDrawBaseInstanceShiftsInstancedFetch);
+    EXPECT_FALSE(ignoringCaps.IndirectDrawInstanceIdIncludesBaseInstance);
     ExpectProbeReleasedAllObjects();
 }
 
-// End-to-end through the real capability query: FillInGLESCapabilities must run the
-// baseInstance probe against the driver it was handed and store the answer in
-// caps.IndirectDrawInstanceIdIncludesBaseInstance (the single call site in Loader.cpp).
-TEST(IndirectInstanceIdProbe, FillInCapabilitiesWiresProbeResult) {
-    // Leaking fake: the probe's true result must land in the caps struct.
-    ResetFakeDriver();
-    g_fake.drawLeaksBaseInstanceWord = true;
-    const auto funcs = MakeFakeGLESFunctions();
-
-    MobileGL::MG_External::GLESCapabilities leakingCaps;
-    ASSERT_TRUE(MobileGL::MG_Util::BackendLoader::FillInGLESCapabilities(leakingCaps, funcs));
-
-    EXPECT_TRUE(g_fake.drawIssued);
-    EXPECT_TRUE(leakingCaps.IndirectDrawInstanceIdIncludesBaseInstance);
-    // The surrounding wiring came from the fake driver too.
-    EXPECT_EQ(leakingCaps.GLESVersion.Major, 3);
-    EXPECT_EQ(leakingCaps.GLESVersion.Minor, 1);
-    EXPECT_EQ(leakingCaps.GLESVendorString, "MobileGL Fake Vendor");
-    EXPECT_EQ(leakingCaps.GLESRendererString, "MobileGL Fake Renderer");
-    EXPECT_EQ(leakingCaps.GLESVersionString, "OpenGL ES 3.1 (MobileGL fake)");
-    EXPECT_EQ(leakingCaps.GLESShadingLanguageVersionString, "OpenGL ES GLSL ES 3.10 (MobileGL fake)");
-    ExpectProbeReleasedAllObjects();
-
-    // Conforming fake: the same call site must record false.
-    ResetFakeDriver();
-    MobileGL::MG_External::GLESCapabilities conformingCaps;
-    ASSERT_TRUE(MobileGL::MG_Util::BackendLoader::FillInGLESCapabilities(conformingCaps, funcs));
-
-    EXPECT_TRUE(g_fake.drawIssued);
-    EXPECT_FALSE(conformingCaps.IndirectDrawInstanceIdIncludesBaseInstance);
-    ExpectProbeReleasedAllObjects();
+// Minecraft enables multi-draw terrain only with GL_ARB_base_instance, so the gate decides it:
+// indirect draws are required, and either the extension or the probed native shift completes it.
+TEST(IndirectBaseInstanceProbe, NonZeroIndirectBaseInstanceGate) {
+    MobileGL::MG_External::GLESCapabilities caps;
+    EXPECT_FALSE(MobileGL::MG_Util::BackendLoader::SupportsNonZeroIndirectBaseInstance(caps));
+    caps.SupportsDrawIndirect = true;
+    EXPECT_FALSE(MobileGL::MG_Util::BackendLoader::SupportsNonZeroIndirectBaseInstance(caps));
+    caps.IndirectDrawBaseInstanceShiftsInstancedFetch = true;
+    EXPECT_TRUE(MobileGL::MG_Util::BackendLoader::SupportsNonZeroIndirectBaseInstance(caps));
+    caps.IndirectDrawBaseInstanceShiftsInstancedFetch = false;
+    caps.SupportsBaseInstance = true;
+    EXPECT_TRUE(MobileGL::MG_Util::BackendLoader::SupportsNonZeroIndirectBaseInstance(caps));
+    caps.SupportsDrawIndirect = false;
+    EXPECT_FALSE(MobileGL::MG_Util::BackendLoader::SupportsNonZeroIndirectBaseInstance(caps));
 }
 
 TEST(ImageUniformCapabilities, QueriesRealPerStageLimitsAndConservativelyGatesGeometry) {
@@ -1392,6 +1528,24 @@ TEST(CoreSurfaceAdvertisement, ClipControlFollowsTheBackendsRoute) {
                  MobileGL::E_GL_ARB_clip_control));
 }
 
+// DirectGLES advertises ARB_texture_buffer_range only where a driver range entry point carries
+// the sub-range; DirectVulkan always, since its buffer views are built over the bound range.
+TEST(CoreSurfaceAdvertisement, TextureBufferRangeFollowsTheBackendsRoute) {
+    const auto contains = [](const MobileGL::Vector<MobileGL::GLExtension>& extensions, MobileGL::GLExtension wanted) {
+        return std::find(extensions.begin(), extensions.end(), wanted) != extensions.end();
+    };
+    EXPECT_FALSE(
+        contains(MobileGL::MG_Backend::DirectGLES::BuildAdvertisedExtensions(false, false, false, false, false, false),
+                 MobileGL::E_GL_ARB_texture_buffer_range));
+    const MobileGL::MG_Backend::AdvertisedFeatureSupport range{.TextureBufferRange = true};
+    EXPECT_TRUE(contains(
+        MobileGL::MG_Backend::DirectGLES::BuildAdvertisedExtensions(false, false, false, false, false, false, range),
+        MobileGL::E_GL_ARB_texture_buffer_range));
+    EXPECT_TRUE(
+        contains(MobileGL::MG_Backend::DirectVulkan::BuildAdvertisedExtensions(false, false, false, false, false),
+                 MobileGL::E_GL_ARB_texture_buffer_range));
+}
+
 // GL_OVR_multiview needs the driver's string and glFramebufferTextureMultiviewOVR, and a
 // GL_MAX_VIEWS_OVR of at least the spec minimum; GL_OVR_multiview2 only counts on top of it.
 TEST(MultiviewCapabilities, NeedTheExtensionTheEntryPointAndTwoViews) {
@@ -1629,7 +1783,8 @@ TEST(DrawIndirectCapabilities, RequiresEs31AndBothCoreEntryPoints) {
 
     ResetFakeDriver();
     g_fake.maxVertexSsboBlocks = 0;
-    const auto missingElements = MakeFakeGLESFunctions();
+    auto missingElements = MakeFakeGLESFunctions();
+    missingElements.glDrawElementsIndirect = nullptr;
     MobileGL::MG_External::GLESCapabilities missingEntryPointCaps;
     ASSERT_TRUE(MobileGL::MG_Util::BackendLoader::FillInGLESCapabilities(missingEntryPointCaps, missingElements));
     EXPECT_FALSE(missingEntryPointCaps.SupportsDrawIndirect);
@@ -1919,4 +2074,156 @@ TEST(SwapBuffersWithDamageResolution, PrefersExtThenKhrThenAnswersNothing) {
     g_damageQueries.clear();
     EXPECT_EQ(MG_Util::BackendLoader::ResolveSwapBuffersWithDamage(funcs), nullptr);
     EXPECT_TRUE(g_damageQueries.empty());
+}
+
+// ProbeTextureBufferRange against the same fake, extended with buffer-texture views: each
+// texture remembers the buffer and offset it was attached with, and a read returns the first two
+// words that view addresses. A driver that drops the offset reads from the start of the buffer.
+namespace {
+    struct FakeBufferTextureView {
+        GLuint buffer = 0;
+        GLintptr offset = 0;
+    };
+    struct FakeBufferTextureState {
+        bool rangeIgnoresOffset = false;
+        bool rangeRaisesError = false;
+        bool readsZeroes = false;
+        GLuint nextTexture = 1;
+        int aliveTextures = 0;
+        GLuint boundTexture = 0;
+        GLuint textureBindingBeforeProbe = 77;
+        std::map<GLuint, FakeBufferTextureView> views;
+    };
+    FakeBufferTextureState g_tbr;
+
+    MobileGL::MG_External::GLESFunctionsTable MakeBufferTextureFake(bool withRangeEntryPoint) {
+        ResetFakeDriver();
+        g_tbr = FakeBufferTextureState{};
+        auto funcs = MakeFakeGLESFunctions();
+        funcs.glGenTextures = [](GLsizei n, GLuint* textures) {
+            for (GLsizei i = 0; i < n; ++i) {
+                textures[i] = g_tbr.nextTexture++;
+                ++g_tbr.aliveTextures;
+            }
+        };
+        funcs.glDeleteTextures = [](GLsizei n, const GLuint* textures) {
+            for (GLsizei i = 0; i < n; ++i) {
+                if (textures[i] != 0) --g_tbr.aliveTextures;
+            }
+        };
+        funcs.glActiveTexture = [](GLenum) {};
+        funcs.glBindTexture = [](GLenum, GLuint texture) { g_tbr.boundTexture = texture; };
+        funcs.glGetIntegerv = [](GLenum pname, GLint* data) {
+            if (pname == GL_TEXTURE_BINDING_BUFFER) {
+                *data = static_cast<GLint>(g_tbr.textureBindingBeforeProbe);
+                return;
+            }
+            if (pname == GL_MAJOR_VERSION || pname == GL_MINOR_VERSION) *data = pname == GL_MAJOR_VERSION ? 3 : 2;
+        };
+        funcs.glTexBuffer = [](GLenum, GLenum, GLuint buffer) { g_tbr.views[g_tbr.boundTexture] = {buffer, 0}; };
+        funcs.glTexBufferRange =
+            withRangeEntryPoint
+                ? static_cast<MobileGL::MG_External::GLES::glTexBufferRange_PTR>(
+                      [](GLenum, GLenum, GLuint buffer, GLintptr offset, GLsizeiptr) {
+                          if (g_tbr.rangeRaisesError) {
+                              g_fake.pendingError = GL_INVALID_VALUE;
+                              return;
+                          }
+                          g_tbr.views[g_tbr.boundTexture] = {buffer, g_tbr.rangeIgnoresOffset ? 0 : offset};
+                      })
+                : nullptr;
+        funcs.glReadPixels = [](GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void* pixels) {
+            auto* out = static_cast<GLuint*>(pixels);
+            out[0] = out[1] = out[2] = 0;
+            out[3] = 1;
+            if (g_tbr.readsZeroes) return;
+            const auto view = g_tbr.views[g_tbr.boundTexture];
+            const auto storeIt = g_fake.bufferStores.find(view.buffer);
+            if (storeIt == g_fake.bufferStores.end()) return;
+            const auto& store = storeIt->second;
+            if (static_cast<std::size_t>(view.offset) + 2 * sizeof(GLuint) > store.size()) return;
+            std::memcpy(out, store.data() + view.offset, 2 * sizeof(GLuint));
+        };
+        return funcs;
+    }
+
+    MobileGL::MG_External::GLESCapabilities MakeBufferTextureCaps(GLint alignment) {
+        MobileGL::MG_External::GLESCapabilities caps;
+        caps.GLESVersion = {3, 2, 0};
+        caps.TextureBufferSupport = MobileGL::MG_External::GLESCapabilities::TextureBufferTier::CoreEs32;
+        caps.TextureBufferOffsetAlignment = alignment;
+        return caps;
+    }
+
+    using RangeVerdict = MobileGL::MG_External::GLESCapabilities::TextureBufferRangeVerdict;
+} // namespace
+
+TEST(TextureBufferRangeProbe, HonoringDriverIsHonoredAndEverythingIsRestored) {
+    const auto funcs = MakeBufferTextureFake(true);
+    EXPECT_EQ(MobileGL::MG_Util::SelfTest::ProbeTextureBufferRange(MakeBufferTextureCaps(16), funcs),
+              RangeVerdict::Honored);
+    EXPECT_EQ(g_tbr.boundTexture, g_tbr.textureBindingBeforeProbe);
+    EXPECT_EQ(g_tbr.aliveTextures, 0);
+    EXPECT_EQ(g_fake.alivePrograms, 0);
+    EXPECT_EQ(g_fake.aliveShaders, 0);
+    EXPECT_EQ(g_fake.aliveBuffers, 0);
+    EXPECT_EQ(g_fake.aliveFramebuffers, 0);
+    EXPECT_EQ(g_fake.aliveRenderbuffers, 0);
+    EXPECT_EQ(g_fake.pendingError, static_cast<GLenum>(GL_NO_ERROR));
+}
+
+TEST(TextureBufferRangeProbe, AnOffsetSmallerThanAWordIsRoundedUpToOne) {
+    const auto funcs = MakeBufferTextureFake(true);
+    EXPECT_EQ(MobileGL::MG_Util::SelfTest::ProbeTextureBufferRange(MakeBufferTextureCaps(1), funcs),
+              RangeVerdict::Honored);
+}
+
+TEST(TextureBufferRangeProbe, DriverDroppingTheOffsetIsReported) {
+    const auto funcs = MakeBufferTextureFake(true);
+    g_tbr.rangeIgnoresOffset = true;
+    EXPECT_EQ(MobileGL::MG_Util::SelfTest::ProbeTextureBufferRange(MakeBufferTextureCaps(16), funcs),
+              RangeVerdict::OffsetIgnored);
+    EXPECT_EQ(g_tbr.aliveTextures, 0);
+}
+
+TEST(TextureBufferRangeProbe, AFailingControlOrRangeCallIsInconclusive) {
+    auto funcs = MakeBufferTextureFake(true);
+    g_tbr.readsZeroes = true;
+    EXPECT_EQ(MobileGL::MG_Util::SelfTest::ProbeTextureBufferRange(MakeBufferTextureCaps(16), funcs),
+              RangeVerdict::Inconclusive);
+
+    funcs = MakeBufferTextureFake(true);
+    g_tbr.rangeRaisesError = true;
+    EXPECT_EQ(MobileGL::MG_Util::SelfTest::ProbeTextureBufferRange(MakeBufferTextureCaps(16), funcs),
+              RangeVerdict::Inconclusive);
+    EXPECT_EQ(g_fake.pendingError, static_cast<GLenum>(GL_NO_ERROR));
+
+    funcs = MakeBufferTextureFake(true);
+    EXPECT_EQ(MobileGL::MG_Util::SelfTest::ProbeTextureBufferRange(MakeBufferTextureCaps(1 << 20), funcs),
+              RangeVerdict::Inconclusive);
+}
+
+TEST(TextureBufferRangeProbe, MissingEntryPointOrTierDoesNotRun) {
+    auto funcs = MakeBufferTextureFake(false);
+    EXPECT_EQ(MobileGL::MG_Util::SelfTest::ProbeTextureBufferRange(MakeBufferTextureCaps(16), funcs),
+              RangeVerdict::NotRun);
+    EXPECT_EQ(g_fake.createdPrograms, 0);
+
+    funcs = MakeBufferTextureFake(true);
+    auto caps = MakeBufferTextureCaps(16);
+    caps.TextureBufferSupport = MobileGL::MG_External::GLESCapabilities::TextureBufferTier::None;
+    EXPECT_EQ(MobileGL::MG_Util::SelfTest::ProbeTextureBufferRange(caps, funcs), RangeVerdict::NotRun);
+    EXPECT_EQ(g_fake.createdPrograms, 0);
+}
+
+// Only a driver measured to drop the offset lands in the POST's Known Driver Bugs section.
+TEST(TextureBufferRangeProbe, OnlyAnIgnoredOffsetIsAKnownDriverBug) {
+    using MobileGL::MG_Util::SelfTest::DescribeTextureBufferRangeBug;
+    const auto finding = DescribeTextureBufferRangeBug(RangeVerdict::OffsetIgnored);
+    ASSERT_TRUE(finding.has_value());
+    EXPECT_EQ(finding->verdict, MobileGL::MG_Util::SelfTest::DriverBugVerdict::Unfixable);
+    EXPECT_FALSE(finding->name.empty());
+    for (const RangeVerdict verdict : {RangeVerdict::Honored, RangeVerdict::Inconclusive, RangeVerdict::NotRun}) {
+        EXPECT_FALSE(DescribeTextureBufferRangeBug(verdict).has_value());
+    }
 }

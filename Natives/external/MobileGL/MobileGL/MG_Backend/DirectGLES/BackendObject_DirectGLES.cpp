@@ -918,13 +918,14 @@ namespace MobileGL::MG_Backend::DirectGLES {
             MutableRendererInfo().RendererGLInfo.Extensions = BuildAdvertisedExtensions(
                 AreTimerQueriesSupported(), capabilities.SupportsTextureFilterAnisotropy,
                 capabilities.SupportsDrawIndirect,
-                capabilities.SupportsDrawIndirect && capabilities.SupportsBaseInstance,
+                MG_Util::BackendLoader::SupportsNonZeroIndirectBaseInstance(capabilities),
                 capabilities.SupportsTextureView, capabilities.SupportsTextureCubeMapArray,
                 AdvertisedFeatureSupport{.TessellationShader = capabilities.SupportsTessellationShader,
                                          .CullDistance = capabilities.MaxCullDistances > 0,
                                          .ClipControl = capabilities.SupportsClipControl,
                                          .Multiview = capabilities.SupportsMultiview,
-                                         .Multiview2 = capabilities.SupportsMultiview2});
+                                         .Multiview2 = capabilities.SupportsMultiview2,
+                                         .TextureBufferRange = IsBufferTextureRangeSupported()});
             // Exactly what InitCapabilities forwards into the dynamic parameters: the base
             // extension and _primitive when the driver has them, _attachment not yet.
             auto& extensions = MutableRendererInfo().RendererGLInfo.Extensions;
@@ -1676,6 +1677,11 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 extensions.push_back(E_GL_OVR_multiview2);
             }
         }
+        // glTexBufferRange is core from 4.3, but LOD mods gate on the string. It follows the
+        // driver: a range entry point, and a range view the POST probe saw start at its offset.
+        if (features.TextureBufferRange) {
+            extensions.push_back(E_GL_ARB_texture_buffer_range);
+        }
         // Minecraft 26.3 checks this prerequisite before it even considers
         // GL_ARB_multi_draw_indirect. ES 3.1 supplies both single-draw entry points; the loader
         // folds the version and pointer checks into SupportsDrawIndirect.
@@ -1683,9 +1689,9 @@ namespace MobileGL::MG_Backend::DirectGLES {
             extensions.push_back(E_GL_ARB_draw_indirect);
         }
         // ARB_base_instance also defines the last word of an indirect command. Direct calls are
-        // emulated on every Espryt device, but without host GL_EXT_base_instance a native indirect
-        // draw cannot shift divisor attributes by a GPU-authored non-zero value, so do not promise
-        // that incomplete case.
+        // emulated on every Espryt device, but a native indirect draw shifts divisor attributes
+        // only through the driver: GL_EXT_base_instance, or the reserved word honored anyway
+        // (ProbeIndirectBaseInstance). Without either, do not promise it.
         if (drawIndirectSupported && nonZeroIndirectBaseInstanceSupported) {
             extensions.push_back(E_GL_ARB_base_instance);
         }

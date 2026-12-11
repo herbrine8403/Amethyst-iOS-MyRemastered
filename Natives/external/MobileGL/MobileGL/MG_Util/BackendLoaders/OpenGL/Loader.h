@@ -1178,6 +1178,16 @@ namespace MobileGL {
                 ExtensionOES, // GL_OES_texture_buffer; ESSL below 320 must say GL_OES_texture_buffer
             };
             TextureBufferTier TextureBufferSupport = TextureBufferTier::None;
+            // What SelfTest::ProbeTextureBufferRange measured: whether a glTexBufferRange view
+            // starts at its offset. Only Honored lets DirectGLES advertise
+            // GL_ARB_texture_buffer_range.
+            enum class TextureBufferRangeVerdict : Uint8 {
+                NotRun = 0,    // no buffer textures or no range entry point
+                Honored,       // the view's texel 0 is the texel at its offset
+                OffsetIgnored, // the view read from the start of the buffer
+                Inconclusive,  // the whole-buffer control or the probe's setup failed
+            };
+            TextureBufferRangeVerdict TextureBufferRangeSupport = TextureBufferRangeVerdict::NotRun;
             // Which spelling of per-vertex point size a NON-VERTEX stage has, if any. In desktop
             // GL gl_PointSize is an ordinary gl_PerVertex member that any vertex-processing stage
             // may write and any program may capture by name; in ESSL it does not EXIST in a
@@ -1322,12 +1332,16 @@ namespace MobileGL {
             // IsAngleLlvmpipeRenderer combined with the MOBILEGL_ESPRYT_AVOID_EXPLICIT_LOD_BIAS
             // feature toggle: LOD-bias emulation should not touch explicit-LOD lookups.
             Bool AvoidExplicitLodBias = false;
-            // True when indirect draws leak the command's baseInstance word ("reserved,
-            // must be zero" in unextended ES) into gl_InstanceID. Conforming ES drivers
-            // keep gl_InstanceID zero-based; ANGLE's Vulkan backend hands the command
-            // straight to vkCmdDraw*Indirect and compiles gl_InstanceID to SPIR-V
-            // InstanceIndex, which includes firstInstance.
+            // True when indirect draws add the command's baseInstance word ("reserved, must be
+            // zero" in unextended ES) to gl_InstanceID, which GL keeps zero-based. Mali's ES
+            // driver does, and so does ANGLE's Vulkan backend, which hands the command to
+            // vkCmdDraw*Indirect and compiles gl_InstanceID to SPIR-V InstanceIndex.
             Bool IndirectDrawInstanceIdIncludesBaseInstance = false;
+            // True when a natively executed indirect draw applies the command's baseInstance
+            // word to instanced (divisor != 0) attribute fetch even without GL_EXT_base_instance.
+            // Adreno's and Mali's ES drivers do; a driver that ignores the reserved word leaves
+            // every command reading the first instance's attributes.
+            Bool IndirectDrawBaseInstanceShiftsInstancedFetch = false;
             // True when an inter-stage interface BLOCK carrying an explicit layout(location=)
             // actually delivers its payload across a tessellation or geometry boundary. The
             // Mali-G1-Ultra ES driver links such a program with an empty info log and then
@@ -1481,11 +1495,20 @@ namespace MobileGL {
             const MG_External::EGLFunctionsTable& funcs);
         Bool FillInGLESCapabilities(MG_External::GLESCapabilities& caps,
                                     const MG_External::GLESFunctionsTable& glesFuncs);
-        // Detects whether indirect draws leak the command's baseInstance word into
-        // gl_InstanceID (see Loader.cpp). Called by FillInGLESCapabilities; exposed
-        // so MG_Test can drive it against a fake GLES functions table.
-        Bool ProbeIndirectInstanceIdIncludesBaseInstance(const MG_External::GLESCapabilities& caps,
-                                                         const MG_External::GLESFunctionsTable& glesFuncs);
+        // Whether DirectGLES gives a non-zero baseInstance in an indirect command its full meaning:
+        // gl_BaseInstance is fed by MobileGL itself, and the instanced fetch has to come from the
+        // driver, either through GL_EXT_base_instance or through the native indirect draw.
+        inline Bool SupportsNonZeroIndirectBaseInstance(const MG_External::GLESCapabilities& caps) {
+            return caps.SupportsDrawIndirect &&
+                   (caps.SupportsBaseInstance || caps.IndirectDrawBaseInstanceShiftsInstancedFetch);
+        }
+        // The glTexBuffer / glTexBufferRange spelling that caps.TextureBufferSupport ships, or
+        // null: the unsuffixed names are ES 3.2 core, an EXT/OES driver exports the suffixed ones,
+        // and drivers that have both alias them.
+        MG_External::GLES::glTexBuffer_PTR SelectTexBufferEntryPoint(const MG_External::GLESCapabilities& caps,
+                                                                     const MG_External::GLESFunctionsTable& glesFuncs);
+        MG_External::GLES::glTexBufferRange_PTR SelectTexBufferRangeEntryPoint(
+            const MG_External::GLESCapabilities& caps, const MG_External::GLESFunctionsTable& glesFuncs);
     } // namespace MG_Util::BackendLoader
 } // namespace MobileGL
 #undef MOBILEGL_EXTERNAL_GLES

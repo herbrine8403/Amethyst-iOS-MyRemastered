@@ -1816,19 +1816,13 @@ namespace MobileGL::MG_Impl::GLImpl {
             return;
         }
 
-        SizeT unpackedSize = 0;
-        void* unpacked = MG_Util::PixelStoreProcessor::ProcessTexturePixelsDataUnpack(
-            source, MG_State::pGLContext->GetPixelStoreParameters(true), textureObject->GetFormat(), inputFormat,
-            dataType, size, false, unpackedSize);
-        if (!unpacked || unpackedSize == 0) {
-            free(unpacked);
-            return;
-        }
-
         const SizeT bytesPerTexel = MG_Util::GetInternalBytesPerPixel(textureObject->GetFormat(), dataType);
         const SizeT srcRowBytes = static_cast<SizeT>(size.x()) * bytesPerTexel;
-        const SizeT srcSliceBytes = static_cast<SizeT>(size.y()) * srcRowBytes;
-        const auto* src = static_cast<const Uint8*>(unpacked);
+        MG_Util::PixelStoreProcessor::UnpackedRows rows;
+        if (!MG_Util::PixelStoreProcessor::UnpackRows(source, MG_State::pGLContext->GetPixelStoreParameters(true),
+                                                      textureObject->GetFormat(), inputFormat, dataType, size,
+                                                      srcRowBytes, rows))
+            return;
         for (GLint slice = 0; slice < size.z(); ++slice) {
             const TextureUploadTarget image = cubeFaces ? CubeFaceUploadTarget(offset.z() + slice) : uploadTarget;
             const GLint z = cubeFaces ? 0 : offset.z() + slice;
@@ -1838,17 +1832,16 @@ namespace MobileGL::MG_Impl::GLImpl {
             auto* dst = static_cast<Uint8*>(mipmapObject->MapMipmapData(image, level));
             if (!dst) continue;
             for (GLint row = 0; row < size.y(); ++row) {
-                Memcpy(dst + static_cast<SizeT>(z) * dstSliceBytes +
-                           static_cast<SizeT>(offset.y() + row) * dstRowBytes +
-                           static_cast<SizeT>(offset.x()) * bytesPerTexel,
-                       src + static_cast<SizeT>(slice) * srcSliceBytes + static_cast<SizeT>(row) * srcRowBytes,
-                       srcRowBytes);
+                Memcpy(
+                    dst + static_cast<SizeT>(z) * dstSliceBytes + static_cast<SizeT>(offset.y() + row) * dstRowBytes +
+                        static_cast<SizeT>(offset.x()) * bytesPerTexel,
+                    rows.Rows + static_cast<SizeT>(slice) * rows.ImageStride + static_cast<SizeT>(row) * rows.RowStride,
+                    srcRowBytes);
             }
             if (cubeFaces)
                 mipmapObject->MarkStorageDirtyRegion(image, level, {offset.x(), offset.y(), 0},
                                                      {size.x(), size.y(), 1});
         }
-        free(unpacked);
         if (!cubeFaces) mipmapObject->MarkStorageDirtyRegion(uploadTarget, level, offset, size);
         MaybeAutoGenerateMipmap(textureObject, false, level);
     }
@@ -2589,7 +2582,8 @@ namespace MobileGL::MG_Impl::GLImpl {
                                              "The effective target of `texture` is not `GL_TEXTURE_BUFFER`."));
             return;
         }
-        if (size != TextureObjectBuffer::kWholeBuffer) {
+        // GL 4.6 core 8.9: buffer zero detaches, ignores offset and size, and resets both to zero.
+        if (buffer != 0 && size != TextureObjectBuffer::kWholeBuffer) {
             // GL 4.6 core 8.9: offset must be non-negative and aligned to
             // GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT, and size must be positive.
             if (offset < 0) {
@@ -2613,9 +2607,8 @@ namespace MobileGL::MG_Impl::GLImpl {
                                                  "offset is not a multiple of GL_TEXTURE_BUFFER_OFFSET_ALIGNMENT."));
                 return;
             }
-            // The range has to lie inside the buffer that is being attached. Detaching (buffer
-            // zero) carries no range to check.
-            if (bufferObject && static_cast<SizeT>(offset) + size > bufferObject->GetSize()) {
+            // The range has to lie inside the buffer that is being attached.
+            if (static_cast<SizeT>(offset) + size > bufferObject->GetSize()) {
                 MG_State::pGLContext->RecordError(
                     ErrorCode::InvalidValue,
                     MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", caller,
@@ -2626,7 +2619,10 @@ namespace MobileGL::MG_Impl::GLImpl {
 
         auto* texBufferObject = static_cast<TextureObjectBuffer*>(textureObject.get());
         texBufferObject->GetBufferBindingSlot().Bind(bufferObject);
-        texBufferObject->SetBufferRange(static_cast<SizeT>(offset < 0 ? 0 : offset), size);
+        if (buffer == 0)
+            texBufferObject->SetBufferRange(0, TextureObjectBuffer::kWholeBuffer);
+        else
+            texBufferObject->SetBufferRange(static_cast<SizeT>(offset), size);
         texBufferObject->SetInternalFormat(textureInternalFormat);
     }
 

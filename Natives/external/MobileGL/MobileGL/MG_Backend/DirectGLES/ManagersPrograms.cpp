@@ -2582,6 +2582,8 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 g_GLESFuncs.glGetUniformLocation(m_backendProgramId, BASE_VERTEX_UNIFORM_NAME);
             m_baseInstanceWordIndexUniformLocation =
                 g_GLESFuncs.glGetUniformLocation(m_backendProgramId, BASE_INSTANCE_WORD_INDEX_UNIFORM_NAME);
+            m_instanceIdBiasUniformLocation =
+                g_GLESFuncs.glGetUniformLocation(m_backendProgramId, INSTANCE_ID_BIAS_UNIFORM_NAME);
             // Asked of the DRIVER rather than remembered from the injection, deliberately: the
             // gate is only real if the uniform survived compilation and linking, and this is the
             // one question whose answer covers both. A gate the driver optimized away would
@@ -2771,14 +2773,15 @@ namespace MobileGL::MG_Backend::DirectGLES {
                 // Present only for the samplers EmulateTextureLodBias actually rewrote; the
                 // pass names it after the sampler, which SPIRV-Cross preserves verbatim.
                 binding.lodBiasLocation = g_GLESFuncs.glGetUniformLocation(
-                    m_backendProgramId, (String(LOD_BIAS_UNIFORM_PREFIX) + elementName).c_str());
+                    m_backendProgramId, SamplerCompanionUniformName(LOD_BIAS_UNIFORM_PREFIX, elementName).c_str());
                 binding.lastAssignedLodBias = 0.0f;
                 // Present only for the unsigned multisample samplers ClampUnsignedMultisampleFetches
                 // rewrote, named the same way.
                 if (uniformType == GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE ||
                     uniformType == GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE_ARRAY) {
                     binding.msSampleMaxLocation = g_GLESFuncs.glGetUniformLocation(
-                        m_backendProgramId, (String(MS_SAMPLE_MAX_UNIFORM_PREFIX) + elementName).c_str());
+                        m_backendProgramId,
+                        SamplerCompanionUniformName(MS_SAMPLE_MAX_UNIFORM_PREFIX, elementName).c_str());
                 }
                 binding.lastAssignedMsSampleMax = 0;
                 m_samplerUniformBindings.push_back(binding);
@@ -2830,6 +2833,12 @@ namespace MobileGL::MG_Backend::DirectGLES {
         void BackendProgramObjectImpl::SetBaseInstanceWordIndex(Int32 wordIndex) const {
             if (m_baseInstanceWordIndexUniformLocation >= 0) {
                 g_GLESFuncs.glUniform1i(m_baseInstanceWordIndexUniformLocation, wordIndex < 0 ? 0 : wordIndex + 1);
+            }
+        }
+
+        void BackendProgramObjectImpl::SetInstanceIDBias(Uint32 baseInstance) const {
+            if (m_instanceIdBiasUniformLocation >= 0) {
+                g_GLESFuncs.glUniform1i(m_instanceIdBiasUniformLocation, static_cast<GLint>(baseInstance));
             }
         }
 
