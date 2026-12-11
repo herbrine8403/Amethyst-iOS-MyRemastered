@@ -183,7 +183,7 @@ namespace MobileGL::MG_Util::ShaderTranspiler {
     }
 
     const SharedPtr<const CompileEnv>& GetCurrentCompileEnv() {
-        if (auto* context = MG_State::GetCurrentGLContext()) return context->GetCompileEnv();
+        if (MG_State::pGLContext) return MG_State::pGLContext->GetCompileEnv();
         return GetDefaultCompileEnv();
     }
 } // namespace MobileGL::MG_Util::ShaderTranspiler

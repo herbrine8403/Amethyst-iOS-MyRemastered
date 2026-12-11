@@ -11,7 +11,6 @@
 #include "DriverPostIterationRPWitness.h"
 #include "DriverPostIterationRPWitnessSpv.h"
 #include "PrimitivesGeneratedNoXfbProbe.h"
-#include "TextureBufferRangeProbe.h"
 #include "MG_Util/BackendLoaders/OpenGL/Loader.h"
 #include <Config.h>
 #include <MGGitHash.h>
@@ -1290,10 +1289,6 @@ namespace MobileGL::MG_Util::SelfTest {
             // the backend verdict, which is about whether the backend can RUN on this driver.
             // Only bugs the device actually has come back, so a clean driver adds nothing here.
             builder.report.knownDriverBugs = CollectGlesKnownDriverBugs(glesFuncs);
-            // Measured by FillInGLESCapabilities, which already ran SelfTest::ProbeTextureBufferRange.
-            if (Optional<DriverBugFinding> finding = DescribeTextureBufferRangeBug(caps.TextureBufferRangeSupport)) {
-                builder.report.knownDriverBugs.push_back(Move(*finding));
-            }
         } while (false);
     }
 

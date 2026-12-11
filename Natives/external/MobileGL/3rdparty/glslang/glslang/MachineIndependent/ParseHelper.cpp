@@ -3585,6 +3585,9 @@ void TParseContext::variableCheck(TIntermTyped*& nodePtr)
 //
 bool TParseContext::lValueErrorCheck(const TSourceLoc& loc, const char* op, TIntermTyped* node)
 {
+    if (node == nullptr)
+        return true;
+
     TIntermBinary* binaryNode = node->getAsBinaryNode();
 
     if (binaryNode) {
@@ -3613,11 +3616,17 @@ bool TParseContext::lValueErrorCheck(const TSourceLoc& loc, const char* op, TInt
                 int offset[4] = {0,0,0,0};
 
                 TIntermTyped* rightNode = binaryNode->getRight();
-                TIntermAggregate *aggrNode = rightNode->getAsAggregate();
+                TIntermAggregate *aggrNode = rightNode ? rightNode->getAsAggregate() : nullptr;
+                if (aggrNode == nullptr)
+                    return errorReturn;
 
                 for (TIntermSequence::iterator p = aggrNode->getSequence().begin();
                                                p != aggrNode->getSequence().end(); p++) {
-                    int value = (*p)->getAsTyped()->getAsConstantUnion()->getConstArray()[0].getIConst();
+                    const TIntermConstantUnion* constantNode = (*p)->getAsTyped()
+                        ? (*p)->getAsTyped()->getAsConstantUnion() : nullptr;
+                    if (constantNode == nullptr || constantNode->getConstArray().size() == 0)
+                        continue;
+                    int value = constantNode->getConstArray()[0].getIConst();
                     offset[value]++;
                     if (offset[value] > 1) {
                         error(loc, " l-value of swizzle cannot have duplicate components", op, "", "");

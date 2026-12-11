@@ -167,8 +167,8 @@ MOBILEGL_SOURCE_DIR   ?= $(SOURCEDIR)/Natives/external/MobileGL
 # Natives/resources/Frameworks/ 下，日常构建直接用它，不必重编
 # （编 glslang + SPIRV-Cross 约 30 分钟，Actions 对 macOS 按 10 倍计费）。
 # 改源码时才用 BUILD_MOBILEGL=1 重开。
-# 当前 vendoring 的上游版本：MobileGL-Dev/MobileGL main（公测分支）@ 7a04609（2026-12-06）。
-# 更新源码：把 MobileGL-Dev/MobileGL 的 main 分支（子模块按 .gitmodules 的 pin）
+# 当前 vendoring 的上游版本：MobileGL-Dev/MobileGL tag v26.11-alpha.2（a54c7b49，2026-11-29）。
+# 更新源码：把该 tag（或更新的 tag/分支，子模块按 .gitmodules 的 pin）
 # 同步进 Natives/external/MobileGL，并保持既有剔除规则（SPIRV-Cross/test、
 # SPIRV-Cross/reference、glslang/Test、Vulkan-Headers/tests、
 # SPIRV-Reflect/third_party、trace_replay/fixtures、android-plugin，以及不参与编译的
@@ -980,7 +980,7 @@ dep_mobilegl:
 #   libMobileGL-gles.dylib -> DirectGLES   (GL -> OpenGL ES)
 # 运行时由环境变量 MOBILEGL_BACKEND_TYPE 选择（见 Natives/JavaLauncher.m）。
 #
-# 当前 vendoring 的上游版本：main（公测分支）@ 7a04609（2026-12-06）。上游从该区间起默认打开
+# 当前 vendoring 的上游版本：tag v26.11-alpha.2（a54c7b49，2026-11-29）。上游从该版本起默认打开
 # MG_Remote（两进程 disaggregated 拆分，靠 flatbuffers 与 IPC 传输层），那不是 iOS
 # 出货形态：flatbuffers 未 vendoring，且会带进一整套 IPC 代码。上游自己也是用
 # -DMOBILEGL_BUILD_DISAGGREGATED=OFF 出包，故 cmake 里显式关掉它与其 inproc 变体

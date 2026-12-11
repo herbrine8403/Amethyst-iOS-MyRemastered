@@ -648,7 +648,7 @@ namespace MobileGL::MG_Backend::DirectVulkan {
 
     Bool BackendObject_DirectVulkan::SuspendServerWindow(void* window) {
         const auto lock = EGLRegistry().Lock();
-        // Only surface targets can be swapped under the renderer.
+        // The monolith's one renderer IS its window; only surface targets can be swapped under it.
         if (window == nullptr || !UsesSurfaceTargets()) return false;
         Vector<EGLSurface> onWindow;
         for (const EGLSurface client : EGLRegistry().WindowSurfacesOn(window)) {
@@ -731,11 +731,8 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         return followed;
     }
 
-    // Every transport, the monolith included. A renderer rebuilt per window surface would drop
-    // every object a living context still holds: an SDL application whose window is recreated
-    // under its context (Minecraft 26.3) would then write to buffers the new renderer never had.
     Bool BackendObject_DirectVulkan::UsesSurfaceTargets() const {
-        return true;
+        return MG_Config::Transport != MG_Config::TransportMode::Monolith;
     }
 
     void BackendObject_DirectVulkan::OnEGLSurfaceForgotten(EGLSurface surface) {
@@ -817,8 +814,6 @@ namespace MobileGL::MG_Backend::DirectVulkan {
             // Sampling the stencil aspect through DEPTH_STENCIL_TEXTURE_MODE. Core from 4.3,
             // so on a 4.0 context the string is the only way to reach it.
             E_GL_ARB_stencil_texturing,
-            // glTexBufferRange: every texel-buffer view is built over the bound offset and size.
-            E_GL_ARB_texture_buffer_range,
             // Unconditional, unlike DirectGLES: a GL texture view is a second set of VkImageViews
             // over the same VkImage with a sub-range and possibly a reinterpreted VkFormat, which
             // is core Vulkan on every device MobileGL runs on. Format-reinterpreting views need

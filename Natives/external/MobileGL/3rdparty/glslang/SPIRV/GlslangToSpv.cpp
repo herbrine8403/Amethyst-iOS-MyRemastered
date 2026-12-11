@@ -165,6 +165,8 @@ protected:
     spv::Id getInvertedSwizzleType(const glslang::TIntermTyped&);
     spv::Id createInvertedSwizzle(spv::Decoration precision, const glslang::TIntermTyped&, spv::Id parentResult);
     void convertSwizzle(const glslang::TIntermAggregate&, std::vector<unsigned>& swizzle);
+    bool convertSwizzleSafe(const glslang::TIntermTyped* right, std::vector<unsigned>& swizzle,
+        const char* context);
     spv::Id convertGlslangToSpvType(const glslang::TType& type, bool forwardReferenceOnly = false);
     spv::Id convertGlslangToSpvType(const glslang::TType& type, glslang::TLayoutPacking, const glslang::TQualifier&,
         bool lastBufferBlockMember, bool forwardReferenceOnly = false);
@@ -2428,7 +2430,10 @@ bool TGlslangToSpvTraverser::visitBinary(glslang::TVisit /* visit */, glslang::T
         {
             node->getLeft()->traverse(this);
             std::vector<unsigned> swizzle;
-            convertSwizzle(*node->getRight()->getAsAggregate(), swizzle);
+            if (!convertSwizzleSafe(node->getRight(), swizzle, "EOpVectorSwizzle")) {
+                logger->missingFunctionality("vector swizzle operand");
+                return true;
+            }
             int dummySize;
             builder.accessChainPushSwizzle(swizzle, convertGlslangToSpvType(node->getLeft()->getType()),
                                            TranslateCoherent(node->getLeft()->getType()),
@@ -5031,7 +5036,11 @@ spv::Id TGlslangToSpvTraverser::createInvertedSwizzle(spv::Decoration precision,
     spv::Id parentResult)
 {
     std::vector<unsigned> swizzle;
-    convertSwizzle(*node.getAsBinaryNode()->getRight()->getAsAggregate(), swizzle);
+    const glslang::TIntermBinary* binaryNode = node.getAsBinaryNode();
+    if (binaryNode == nullptr || !convertSwizzleSafe(binaryNode->getRight(), swizzle, "createInvertedSwizzle")) {
+        logger->missingFunctionality("inverted swizzle operand");
+        return parentResult;
+    }
     return builder.createRvalueSwizzle(precision, convertGlslangToSpvType(node.getType()), parentResult, swizzle);
 }
 
@@ -5039,8 +5048,52 @@ spv::Id TGlslangToSpvTraverser::createInvertedSwizzle(spv::Decoration precision,
 void TGlslangToSpvTraverser::convertSwizzle(const glslang::TIntermAggregate& node, std::vector<unsigned>& swizzle)
 {
     const glslang::TIntermSequence& swizzleSequence = node.getSequence();
-    for (int i = 0; i < (int)swizzleSequence.size(); ++i)
-        swizzle.push_back(swizzleSequence[i]->getAsConstantUnion()->getConstArray()[0].getIConst());
+    for (int i = 0; i < (int)swizzleSequence.size(); ++i) {
+        const glslang::TIntermTyped* selector = swizzleSequence[i]->getAsTyped();
+        const glslang::TIntermConstantUnion* constant =
+            selector ? selector->getAsConstantUnion() : nullptr;
+        // getConstArray() returns a reference, never null; its backing vector
+        // can be unallocated, which size() reports as 0.
+        if (constant == nullptr || constant->getConstArray().size() == 0)
+            continue;
+        swizzle.push_back(constant->getConstArray()[0].getIConst());
+    }
+}
+
+// Resolve the right operand of a glslang swizzle node into a swizzle vector.
+//
+// The operand is normally a TIntermAggregate of constant unions, but a
+// single-component swizzle can also arrive as a bare TIntermConstantUnion.
+// Binding a null aggregate to convertSwizzle()'s reference parameter crashes on
+// the first getSequence() call, so both shapes are handled here and anything
+// else degrades to "missing functionality" instead of a segfault.
+bool TGlslangToSpvTraverser::convertSwizzleSafe(const glslang::TIntermTyped* right,
+    std::vector<unsigned>& swizzle, const char* context)
+{
+    swizzle.clear();
+    (void)context;
+
+    if (right == nullptr) {
+        logger->missingFunctionality("null swizzle operand");
+        return false;
+    }
+
+    if (const glslang::TIntermAggregate* aggregate = right->getAsAggregate()) {
+        convertSwizzle(*aggregate, swizzle);
+        if (swizzle.empty())
+            logger->missingFunctionality("empty swizzle operand");
+        return !swizzle.empty();
+    }
+
+    if (const glslang::TIntermConstantUnion* constant = right->getAsConstantUnion()) {
+        if (constant->getConstArray().size() > 0) {
+            swizzle.push_back(constant->getConstArray()[0].getIConst());
+            return true;
+        }
+    }
+
+    logger->missingFunctionality("unsupported swizzle operand");
+    return false;
 }
 
 // Convert from a glslang type to an SPV type, by calling into a

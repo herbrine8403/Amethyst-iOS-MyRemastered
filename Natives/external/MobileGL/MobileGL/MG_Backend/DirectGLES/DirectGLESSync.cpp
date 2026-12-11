@@ -160,12 +160,35 @@ namespace MobileGL::MG_Backend::DirectGLES {
     }
 
     namespace {
+        // The entry point the resolved tier's support ships, or null when there is none.
         MG_External::GLES::glTexBuffer_PTR ResolveTexBufferEntryPoint() {
-            return MG_Util::BackendLoader::SelectTexBufferEntryPoint(g_GLESCapabilities, g_GLESFuncs);
+            using Tier = MG_External::GLESCapabilities::TextureBufferTier;
+            switch (g_GLESCapabilities.TextureBufferSupport) {
+            case Tier::ExtensionEXT:
+                return g_GLESFuncs.glTexBufferEXT ? g_GLESFuncs.glTexBufferEXT : g_GLESFuncs.glTexBuffer;
+            case Tier::ExtensionOES:
+                return g_GLESFuncs.glTexBufferOES ? g_GLESFuncs.glTexBufferOES : g_GLESFuncs.glTexBuffer;
+            case Tier::CoreEs32:
+                return g_GLESFuncs.glTexBuffer;
+            case Tier::None:
+            default:
+                return nullptr;
+            }
         }
 
         MG_External::GLES::glTexBufferRange_PTR ResolveTexBufferRangeEntryPoint() {
-            return MG_Util::BackendLoader::SelectTexBufferRangeEntryPoint(g_GLESCapabilities, g_GLESFuncs);
+            using Tier = MG_External::GLESCapabilities::TextureBufferTier;
+            switch (g_GLESCapabilities.TextureBufferSupport) {
+            case Tier::ExtensionEXT:
+                return g_GLESFuncs.glTexBufferRangeEXT ? g_GLESFuncs.glTexBufferRangeEXT : g_GLESFuncs.glTexBufferRange;
+            case Tier::ExtensionOES:
+                return g_GLESFuncs.glTexBufferRangeOES ? g_GLESFuncs.glTexBufferRangeOES : g_GLESFuncs.glTexBufferRange;
+            case Tier::CoreEs32:
+                return g_GLESFuncs.glTexBufferRange;
+            case Tier::None:
+            default:
+                return nullptr;
+            }
         }
     } // namespace
 
@@ -176,12 +199,6 @@ namespace MobileGL::MG_Backend::DirectGLES {
         // unsuffixed name alone would call an entry point an EXT/OES driver never exported.
         return g_GLESCapabilities.TextureBufferSupport != MG_External::GLESCapabilities::TextureBufferTier::None &&
                ResolveTexBufferEntryPoint() != nullptr;
-    }
-
-    Bool IsBufferTextureRangeSupported() {
-        return AreBufferTexturesSupported() && ResolveTexBufferRangeEntryPoint() != nullptr &&
-               g_GLESCapabilities.TextureBufferRangeSupport ==
-                   MG_External::GLESCapabilities::TextureBufferRangeVerdict::Honored;
     }
 
     void CallTexBuffer(GLenum target, GLenum internalFormat, GLuint buffer) {

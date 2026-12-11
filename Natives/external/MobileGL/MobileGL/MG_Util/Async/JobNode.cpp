@@ -211,10 +211,9 @@ namespace MobileGL::MG_Util::Async {
         // code is discarded and only the first occurrence of each code survives.
         std::sort(errors.begin(), errors.end(),
                   [](const DeferredError& a, const DeferredError& b) { return a.sequence < b.sequence; });
-        auto* context = MG_State::GetCurrentGLContext();
-        if (!context) return;
+        if (!MG_State::pGLContext) return;
         for (DeferredError& error : errors) {
-            context->RecordError(error.code, Move(error.info));
+            MG_State::pGLContext->RecordError(error.code, Move(error.info));
         }
     }
 } // namespace MobileGL::MG_Util::Async

@@ -5945,9 +5945,7 @@ void TBuiltIns::initialize(int version, EProfile profile, const SpvVersion& spvV
                 "in int gl_InstanceID;"
                 );
 
-        // GL_ARB_shader_draw_parameters needs only OpenGL 3.1, so its built-ins exist from 140 up;
-        // their use is gated on the extension in identifyBuiltIns.
-        if (version >= 140) {
+        if (version >= 440) {
             stageBuiltins[EShLangVertex].append(
                 "in int gl_BaseVertexARB;"
                 "in int gl_BaseInstanceARB;"
@@ -8630,7 +8628,7 @@ void TBuiltIns::identifyBuiltIns(int version, EProfile profile, const SpvVersion
         }
 
         if (profile != EEsProfile) {
-            if (version >= 140) {
+            if (version >= 440) {
                 symbolTable.setVariableExtensions("gl_BaseVertexARB",   1, &E_GL_ARB_shader_draw_parameters);
                 symbolTable.setVariableExtensions("gl_BaseInstanceARB", 1, &E_GL_ARB_shader_draw_parameters);
                 symbolTable.setVariableExtensions("gl_DrawIDARB",       1, &E_GL_ARB_shader_draw_parameters);

@@ -14,7 +14,7 @@ namespace MobileGL::MG_Config {
     inline const String ProjectName = "MobileGL";
     inline const String CoreName = "MobileGL Core";
     inline const String CoreVendor = "MobileGL-Dev (BZLZHH, Swung0x48, Tungsten)";
-    inline const Version CoreVersion = {26, 12, 0, "-dev", VersionType::Development};
+    inline const Version CoreVersion = {26, 11, 0, "-alpha.2", VersionType::Unstable};
     inline const VersionStringFormatAttrib DefaultVersionStringFormatAttrib = {2, 2, 0, true, true};
     inline const Uint64 CacheVersion = 0;
 
@@ -126,11 +126,6 @@ namespace MobileGL::MG_Config {
         // be reading gives the store a fresh buffer filled from a host shadow, instead of a staged
         // copy that ends the render pass. Auto is ON; ForceOff keeps the staged copy.
         QuirkOverride MagmaWriteRename = QuirkOverride::Auto;
-        // MOBILEGL_MAGMA_DEVICE_LOCAL_BUFFERS: a wire store larger than 64 KiB lives in the GPU's
-        // own memory, takes host writes as staged copies, and moves to host memory the first time
-        // the host reads it. Auto is ON for a discrete GPU, which would otherwise read the store
-        // across its bus on every draw, and OFF for unified memory; ForceOn/ForceOff pick one.
-        QuirkOverride MagmaDeviceLocalBuffers = QuirkOverride::Auto;
         // MOBILEGL_ESPRYT_VAO_SHADOW: DirectGLES emits a vertex attribute's enable flag, divisor and
         // pointer to the driver VAO only when they differ from what that VAO already holds (a
         // shadow on the VAO twin). Auto is ON; ForceOff re-emits the whole configuration per walk.

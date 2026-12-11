@@ -1846,11 +1846,9 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         }
 
         VkDescriptorSet reusedSet = VK_NULL_HANDLE;
-        const Uint32 reuseSet = DescriptorReuseMemoSet(signature);
-        DescriptorReuseEntry* const reuseWays = &m_descriptorReuseMemo[reuseSet * kDescriptorReuseMemoWays];
-        for (Uint32 way = 0; way < kDescriptorReuseMemoWays; ++way) {
-            if (reuseWays[way].valid && reuseWays[way].signature == signature) {
-                reusedSet = reuseWays[way].set;
+        for (const auto& entry : m_descriptorReuseMemo) {
+            if (entry.valid && entry.signature == signature) {
+                reusedSet = entry.set;
                 break;
             }
         }
@@ -1870,9 +1868,8 @@ namespace MobileGL::MG_Backend::DirectVulkan {
             if (!writes.empty()) {
                 vkUpdateDescriptorSets(m_device, static_cast<Uint32>(writes.size()), writes.data(), 0, nullptr);
             }
-            Uint8& next = m_descriptorReuseMemoNext[reuseSet];
-            reuseWays[next] = DescriptorReuseEntry{signature, descriptorSet, true};
-            next = static_cast<Uint8>((next + 1) % kDescriptorReuseMemoWays);
+            m_descriptorReuseMemo[m_descriptorReuseMemoNext] = DescriptorReuseEntry{signature, descriptorSet, true};
+            m_descriptorReuseMemoNext = (m_descriptorReuseMemoNext + 1) % kDescriptorReuseMemoSize;
         }
 
         BindDescriptorSetDeduped(commandBuffer, bindPoint, programObj.pipelineLayout, descriptorSet, dynamicOffsets);
