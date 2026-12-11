@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+# MobileGL - tools/trace_replay/test_run_tcp_matrix.py
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Licensed under the GNU Lesser General Public License v3.0:
+#   https://www.gnu.org/licenses/gpl-3.0.txt
+#   https://www.gnu.org/licenses/lgpl-3.0.txt
+# SPDX-License-Identifier: LGPL-3.0-only
+# End of Source File Header
+
 """Small process/fixture stubs only: no GL, network peer, adb or production trace."""
 import contextlib
 import io
@@ -29,7 +37,7 @@ if behavior!='no-result':
  actual=work/'output/actual.png';actual.write_bytes(b'fixture-image')
  endpoint=os.environ['MOBILEGL_IPC_CONTROL'].removeprefix('tcp://')
  arm=os.environ.get('CASE_ARM','armed')
- if arm=='respect-env':arm='armed' if os.environ.get('MOBILEGL_IPC_RUN_AHEAD')=='1' and os.environ.get('MOBILEGL_IPC_VERB_BARRIER')=='1' else 'lockstep'
+ if arm=='respect-env':arm='armed' if os.environ.get('MOBILEGL_IPC_RUN_AHEAD')=='1' else 'lockstep'
  line={'armed':'run-ahead ARMED\n','lockstep':'running lockstep\n','disarmed':'run-ahead ARMED\nrun-ahead DISARMED\n','server-only':''}[arm]
  (work/'output/mobilegl.client.log').write_text('control=tcp data=stream server='+endpoint+' pid=123 dial=connect\n'+line)
  if arm=='server-only':(work/'output/mobilegl.server.log').write_text('run-ahead ARMED\n')
@@ -108,11 +116,11 @@ class MatrixTests(unittest.TestCase):
             test['properties'][0]['value'] += list(entries)
         self.catalog.write_text(json.dumps(catalog))
 
-    def test_required_arm_forces_both_environment_knobs_and_records_actual_arm(self):
-        self.set_arm('respect-env',['MOBILEGL_IPC_RUN_AHEAD=0','MOBILEGL_IPC_VERB_BARRIER=0'])
+    def test_required_arm_forces_the_run_ahead_knob_and_records_actual_arm(self):
+        self.set_arm('respect-env',['MOBILEGL_IPC_RUN_AHEAD=0'])
         self.assertEqual(self.run_main('--require-run-ahead'),0)
         row=self.checkpoint()[0]
-        self.assertEqual(row['requested_arm'],{'MOBILEGL_IPC_RUN_AHEAD':'1','MOBILEGL_IPC_VERB_BARRIER':'1'})
+        self.assertEqual(row['requested_arm'],{'MOBILEGL_IPC_RUN_AHEAD':'1'})
         self.assertEqual(row['actual_arm'],{'armed':True,'lockstep':False,'disarmed':False})
         self.assertEqual(self.run_main('--require-run-ahead','--resume'),0)
         self.assertEqual(len(self.checkpoint()),1)
@@ -159,13 +167,13 @@ class MatrixTests(unittest.TestCase):
             self.assertEqual(self.run_main(), 130)
         checkpoint = self.checkpoint()
         self.assertEqual(len(checkpoint), 1)
-        self.assertEqual(checkpoint[0]['status'], 'cancelled')
+        self.assertEqual(checkpoint[0]['status'], 'canceled')
         self.assertEqual(checkpoint[0]['returncode'], 130)
         self.assertGreaterEqual(checkpoint[0]['seconds'], 0)
         self.assertIn('completed_at_ns', checkpoint[0])
         result = matrix.read_json(self.out/'results.json')
         self.assertEqual(len(result), 1)
-        self.assertEqual(result[0]['status'], 'cancelled')
+        self.assertEqual(result[0]['status'], 'canceled')
         self.assertFalse(result[0]['resumed'])
         self.assertEqual(self.run_main('--resume'), 0)
         self.assertEqual(len(self.checkpoint()), 2)
@@ -259,7 +267,7 @@ class MatrixTests(unittest.TestCase):
         case=matrix.select_cases(self.manifest,None,[backend])[0]
         return matrix.plan_case(case,backend,catalog,self.plan_args(),{})
 
-    def test_selection_honours_per_case_backends_and_names_an_impossible_pairing(self):
+    def test_selection_honors_per_case_backends_and_names_an_impossible_pairing(self):
         self.write_inputs(extra_cases=[dict(self.VULKAN_ONLY,name='VulkanOnly'),
                                        dict(self.GLES_ONLY,name='GlesOnly')])
         # The default subset is every split case; the per-backend filter happens in main(),
@@ -329,7 +337,7 @@ class MatrixTests(unittest.TestCase):
 
     def test_directvulkan_run_ahead_proof_and_checkpoint_keys_are_per_backend(self):
         self.write_inputs(backends=('DirectGLES','DirectVulkan'))
-        self.set_arm('respect-env',['MOBILEGL_IPC_RUN_AHEAD=0','MOBILEGL_IPC_VERB_BARRIER=0'])
+        self.set_arm('respect-env',['MOBILEGL_IPC_RUN_AHEAD=0'])
         self.assertEqual(self.run_main('--backend','DirectGLES','--backend','DirectVulkan',
                                        '--require-run-ahead'),0)
         rows=self.checkpoint()

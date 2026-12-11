@@ -206,10 +206,9 @@ inline constexpr SizeT kMGPipeFieldOwnershipRowCount =
 static_assert(kMGPipeFieldOwnershipRowCount == 70, "table 2's row count moved");
 
 // An ARGUMENT-KEYED narrowing of one field. The field keeps its single row above; this
-// says that one argument value of it belongs to a different class. Coverage.def:62-69 already
-// rules the shape for GetBufferBindingSlot - "THE ROW STAYS ONE ROW ... the field is ONE array
-// that a second row of the same name could only duplicate" - and m_pixelStore[2] is the same
-// shape indexed by its own isUnpack argument.
+// says that one argument value of it belongs to a different class. Coverage.def's comment on the
+// GetBufferBindingSlot row already rules the shape - "The field is one array, so it stays one
+// row" - and m_pixelStore[2] is the same shape indexed by its own isUnpack argument.
 struct MGPipeFieldArgumentOwnership {
     MGPipeInputField Field;
     Uint32 Arg0;
@@ -218,7 +217,7 @@ struct MGPipeFieldArgumentOwnership {
 inline constexpr SizeT kMGPipeFieldArgumentOwnershipCount = 1;
 inline constexpr MGPipeFieldArgumentOwnership
     kMGPipeFieldArgumentOwnership[kMGPipeFieldArgumentOwnershipCount] = {
-    {MGPipeInputField::GetPixelStoreParameters, 1u, MGPipeFieldOwnership::kFatal}, // the unpack half has no carrier AND no backend reader; all six MGB_CTX sites pass false
+    {MGPipeInputField::GetPixelStoreParameters, 1u, MGPipeFieldOwnership::kFatal}, // the unpack half has no carrier AND no backend reader; all six gPipeInputs sites pass false
 };
 
 constexpr MGPipeFieldOwnership MGPipeFieldOwnershipOf(MGPipeInputField field) {
@@ -265,8 +264,8 @@ static_assert(MGPipeEveryFieldIsClassified(),
 // mask and name, so a field inside that mask would read FRESH while holding the previous
 // verb's value - the one silent failure this table has. The exemptions:
 //   Flush            not a verb at all: the verb census (BRIEF §12 C-3) found Flush is not a GLFunctionsTable 
-//   Present          FillPoints.def:21 - Present and SetSwapInterval go through BackendObject virtuals and 
-//   SetSwapInterval  the same sentence of FillPoints.def:21, and it is class C besides
+//   Present          Present and SetSwapInterval go through BackendObject virtuals and 
+//   SetSwapInterval  not a verb for the same reason as Present, and it is class C besides
 constexpr MGPipeVerb MGPipeVerbForWireOp(MGPWireOp op) {
     switch (op) {
     case MGPWireOp::Clear: return MGPipeVerb::Clear;
@@ -301,12 +300,14 @@ constexpr MGPipeVerb MGPipeVerbForWireOp(MGPWireOp op) {
     case MGPWireOp::QueryCounter: return MGPipeVerb::QueryCounterTimestamp;
     case MGPWireOp::QueryTimestamp: return MGPipeVerb::GetGpuTimestampNs;
     case MGPWireOp::DeleteStreamOutput: return MGPipeVerb::DeleteTransformFeedback;
+    case MGPWireOp::ReadPixelsToBuffer: return MGPipeVerb::ReadPixels;
+    case MGPWireOp::GetTextureImageToBuffer: return MGPipeVerb::GetTextureImage;
     default:
         return MGPipeVerb::kVerbCount;
     }
 }
 
-inline constexpr SizeT kMGPipeVerbBoundaryOpCount = 32;
+inline constexpr SizeT kMGPipeVerbBoundaryOpCount = 34;
 inline constexpr SizeT kMGPipeVerbBoundaryExemptCount = 3;
 
 // ---- THE §7 ALLOWLIST, DERIVED RATHER THAN WRITTEN (ID-116) --------------------------
@@ -365,8 +366,10 @@ inline constexpr MGPipeFieldMask kMGPipeAdmittedPullMask[kMGPipeVerbCount] = {
     {{0x0000000000000000ull, 0x0000000000000000ull}}, // BlitNamedFramebuffer
     {{0x0000000000000000ull, 0x0000000000000000ull}}, // CopyTexImage2D
     {{0x0000000000000000ull, 0x0000000000000000ull}}, // CopyTexSubImage2D
+    {{0x0000000000000000ull, 0x0000000000000000ull}}, // CopyTextureSubImage2D
     {{0x0000000000000000ull, 0x0000000000000000ull}}, // CopyImageSubData
     {{0x0000000000000000ull, 0x0000000000000000ull}}, // GenerateMipmap
+    {{0x0000000000000000ull, 0x0000000000000000ull}}, // GenerateTextureMipmap
     {{0x0000000000000000ull, 0x0000000000000000ull}}, // ReadPixels
     {{0x0000000000000000ull, 0x0000000000000000ull}}, // GetTexImage
     {{0x0000000000000000ull, 0x0000000000000000ull}}, // GetTextureImage

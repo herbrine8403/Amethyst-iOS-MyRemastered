@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+# MobileGL - scripts/ci/magma_cache_checks.py
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Licensed under the GNU Lesser General Public License v3.0:
+#   https://www.gnu.org/licenses/gpl-3.0.txt
+#   https://www.gnu.org/licenses/lgpl-3.0.txt
+# SPDX-License-Identifier: LGPL-3.0-only
+# End of Source File Header
+
 """Run exactly seven CTest-discovered Magma cache cases under Vulkan sync validation.
 
 Preparation is inert: --execute is required before discovery, log deletion or tests.
@@ -32,6 +40,11 @@ REQUIRED = {PREFIX + "MagmaWireCacheScenario." + name for name in CASES}
 SETTINGS = {
     "VK_INSTANCE_LAYERS": "VK_LAYER_KHRONOS_validation",
     "VK_LAYER_ENABLES": "VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT",
+    # Submit-time validation is OFF by default in the layer, and without it a hazard between two
+    # queue submissions is never reported - measured (P14): a Magma upload barrier with its source
+    # scope broken stayed green until it was set. The heuristic tracks accesses through descriptors.
+    "VK_KHRONOS_VALIDATION_SYNCVAL_SUBMIT_TIME_VALIDATION": "true",
+    "VK_KHRONOS_VALIDATION_SYNCVAL_SHADER_ACCESSES_HEURISTIC": "true",
     "VK_LOADER_DEBUG": "layer",
 }
 REQUIRED_ENV = {

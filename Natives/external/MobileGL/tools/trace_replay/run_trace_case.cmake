@@ -1,3 +1,11 @@
+# MobileGL - tools/trace_replay/run_trace_case.cmake
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Licensed under the GNU Lesser General Public License v3.0:
+#   https://www.gnu.org/licenses/gpl-3.0.txt
+#   https://www.gnu.org/licenses/lgpl-3.0.txt
+# SPDX-License-Identifier: LGPL-3.0-only
+# End of Source File Header
+
 foreach(required TRACE_REPLAY_EXE MOBILEGL_LIBRARY TRACE_ARCHIVE TRACE_FILE TRACE_GOLDEN TRACE_OUTPUT_DIR TRACE_BACKEND TRACE_CASE_NAME TRACE_TARGET_CALL TRACE_WIDTH TRACE_HEIGHT)
     if(NOT DEFINED ${required} OR "${${required}}" STREQUAL "")
         message(FATAL_ERROR "${required} is required")
@@ -47,7 +55,7 @@ if(DEFINED TRACE_TRANSPORT AND NOT "${TRACE_TRANSPORT}" STREQUAL "")
     set(ENV{MOBILEGL_TRANSPORT} "${TRACE_TRANSPORT}")
 endif()
 if(DEFINED TRACE_IPC_SERVER_PATH AND NOT "${TRACE_IPC_SERVER_PATH}" STREQUAL "")
-    # ARCHITECTURE.md:543. P6 consumes it; P5 carries it so that "unparsed" and
+    # ARCHITECTURE.md §15.1. P6 consumes it; P5 carries it so that "unparsed" and
     # "parsed and ignored" stop being the same observation.
     set(ENV{MOBILEGL_IPC_SERVER_PATH} "${TRACE_IPC_SERVER_PATH}")
 endif()
@@ -57,6 +65,34 @@ if(DEFINED TRACE_IPC_CONTROL AND NOT "${TRACE_IPC_CONTROL}" STREQUAL "")
     set(ENV{MOBILEGL_IPC_TOKEN} "${TRACE_IPC_TOKEN}")
     set(ENV{MOBILEGL_IPC_REQUIRE_SAME_BUILD} 1)
     set(ENV{MOBILEGL_IPC_LOG_FORWARD} 1)
+endif()
+
+# Wire-volume evidence, only on the legs that ask for it. MGTRACE_WIRE_EVIDENCE is a harness name
+# the library never reads. On a split transport it turns on the library's own per-frame counters,
+# so the checks after the replay can count the draw records the client put on the wire and the
+# draws the server role's backend ran. Both knobs are set outright: a longer summary period from
+# the caller would leave the server's counter line missing on a short trace. It stays off unless
+# asked for, because the counters are part of the configuration under test.
+set(trace_wire_evidence OFF)
+if(NOT "$ENV{MGTRACE_WIRE_EVIDENCE}" STREQUAL "" AND NOT "$ENV{MGTRACE_WIRE_EVIDENCE}" STREQUAL "0")
+    if("$ENV{MOBILEGL_TRANSPORT}" STREQUAL "" OR "$ENV{MOBILEGL_TRANSPORT}" STREQUAL "monolith")
+        message(FATAL_ERROR
+                "MGTRACE_WIRE_EVIDENCE is set for ${TRACE_CASE_NAME} ${TRACE_BACKEND} but "
+                "MOBILEGL_TRANSPORT is '$ENV{MOBILEGL_TRANSPORT}': a run with no wire has no wire "
+                "volume to count, so the request cannot be met.")
+    endif()
+    set(trace_wire_evidence ON)
+    set(ENV{MOBILEGL_PIPE_STATS} 1)
+    set(ENV{MOBILEGL_PIPE_STATS_PERIOD} 1)
+endif()
+# MGTRACE_EXPECT_IPC, another harness name, lists key=value tokens the client's one-line IPC
+# configuration must carry (checked in the transport block below); a leg that leaves knobs at their
+# defaults uses it to prove what those defaults resolved to. A monolith run has no such line.
+if(NOT "$ENV{MGTRACE_EXPECT_IPC}" STREQUAL ""
+   AND ("$ENV{MOBILEGL_TRANSPORT}" STREQUAL "" OR "$ENV{MOBILEGL_TRANSPORT}" STREQUAL "monolith"))
+    message(FATAL_ERROR
+            "MGTRACE_EXPECT_IPC is set for ${TRACE_CASE_NAME} ${TRACE_BACKEND} but MOBILEGL_TRANSPORT is "
+            "'$ENV{MOBILEGL_TRANSPORT}': a monolith run logs no IPC configuration to check.")
 endif()
 
 if(EXISTS "${TRACE_OUTPUT_DIR}")
@@ -201,8 +237,8 @@ endif()
 #   * it carries none of the three MGPipe Fatals: Fatal{PipeVerifyDiffer (a push/pull divergence,
 #     the thing the mode exists to find), Fatal{UnmigratedPipeInput (a backend read of a field the
 #     verb's fill table does not list - fixed by adding the row to MG_Pipe/FillPoints.def, never by
-#     marking the field sticky), and Fatal{PipeVerifyBadKnob (a misspelt MOBILEGL_PIPE_VERIFY_CORRUPT
-#     or MOBILEGL_PIPE_POISON_OMIT). The third is in the regex on purpose even though D2 makes it
+#     marking the field sticky), and Fatal{PipeVerifyBadKnob (a misspelled MOBILEGL_PIPE_VERIFY_CORRUPT).
+#     The third is in the regex on purpose even though D2 makes it
 #     abort the process: with MOBILEGL_PIPE_VERIFY_FATAL=0 the abort is exactly what does not
 #     happen, and a typo'd knob would otherwise leave the negative-control lane looking healthy.
 # The Fatal check is not redundant with the replay's exit status: MOBILEGL_PIPE_VERIFY_FATAL=0 is
@@ -249,9 +285,9 @@ if(DEFINED ENV{MOBILEGL_PIPE_VERIFY} AND NOT "$ENV{MOBILEGL_PIPE_VERIFY}" STREQU
                     "MOBILEGL_PIPE_VERIFY. Fatal{PipeVerifyDiffer, \"<Field>@<Verb>\"} is a real push/pull "
                     "divergence and is recorded, not silenced; Fatal{UnmigratedPipeInput, \"<Field>@<Verb>\"} "
                     "is a missing row in MG_Pipe/FillPoints.def's class table - add it, regenerate, rerun "
-                    "(never mark the field sticky); Fatal{PipeVerifyBadKnob, ...} is a misspelt "
-                    "MOBILEGL_PIPE_VERIFY_CORRUPT / MOBILEGL_PIPE_POISON_OMIT - fix the spelling, the "
-                    "vocabularies are kMGPipeInputFieldNames[] and kMGPipeVerbNames[].")
+                    "(never mark the field sticky); Fatal{PipeVerifyBadKnob, ...} is a misspelled "
+                    "MOBILEGL_PIPE_VERIFY_CORRUPT - fix the spelling, the vocabulary is "
+                    "kMGPipeInputFieldNames[].")
         endif()
         message(STATUS "MGPipe verify: ${pipe_verify_case} armed, zero divergences, zero unmigrated reads")
     endif()
@@ -335,7 +371,7 @@ if(DEFINED ENV{MOBILEGL_TRANSPORT} AND NOT "$ENV{MOBILEGL_TRANSPORT}" STREQUAL "
             message(FATAL_ERROR
                     "MOBILEGL_TRANSPORT=$ENV{MOBILEGL_TRANSPORT} is set for ${split_case} and this "
                     "runner has no marker for it, so the run could not be checked. ConfigLoader "
-                    "recognises monolith|inproc|spawn|unix:<path>|pipe:<name> and REFUSES the last "
+                    "recognizes monolith|inproc|spawn|unix:<path>|pipe:<name> and REFUSES the last "
                     "two BY NAME, staying on monolith - a run that asked for one of those would "
                     "have replayed monolith. Add a row above when the transport lands; do not let "
                     "an unasserted transport reach a green.")
@@ -466,9 +502,119 @@ if(DEFINED ENV{MOBILEGL_TRANSPORT} AND NOT "$ENV{MOBILEGL_TRANSPORT}" STREQUAL "
                     "${split_case}: ${split_floor_count} MGWIRE-FLOOR unsound-serial-complete line(s) under "
                     "MOBILEGL_TRANSPORT=$ENV{MOBILEGL_TRANSPORT}. The completed-frame-serial floor was "
                     "raised to a serial an in-flight submission still carries, so a streamed buffer write "
-                    "can take the unsynchronised host path over bytes that submission is still copying "
+                    "can take the unsynchronized host path over bytes that submission is still copying "
                     "(magma-b3.md §2). The clamp in VulkanRenderer::OnSubmitsCompletedUpTo is what makes "
                     "this unreachable; a line here means it was removed or bypassed.")
         endif()
+        # The IPC configuration the client resolved, against MGTRACE_EXPECT_IPC's tokens. Each token
+        # must appear whole on the last "Config: IPC" line, so run-ahead=1 never matches
+        # run-ahead=10. MGTRACE_EXPECT_IPC_REASON, when set, says why the leg relies on them.
+        set(split_ipc_expected "-")
+        if(NOT "$ENV{MGTRACE_EXPECT_IPC}" STREQUAL "")
+            set(split_ipc_expected "$ENV{MGTRACE_EXPECT_IPC}")
+            file(STRINGS "${mobilegl_log}" split_ipc_lines REGEX "Config: IPC ")
+            if(NOT split_ipc_lines)
+                message(FATAL_ERROR "${split_case}: ${mobilegl_log} carries no 'Config: IPC' line, so the "
+                                    "configuration MGTRACE_EXPECT_IPC names cannot be checked.")
+            endif()
+            list(GET split_ipc_lines -1 split_ipc_line)
+            string(REPLACE " " ";" split_ipc_tokens "$ENV{MGTRACE_EXPECT_IPC}")
+            set(split_ipc_missing "")
+            foreach(token IN LISTS split_ipc_tokens)
+                if(NOT "${token}" STREQUAL "")
+                    string(FIND " ${split_ipc_line} " " ${token} " split_ipc_at)
+                    if(split_ipc_at EQUAL -1)
+                        list(APPEND split_ipc_missing "${token}")
+                    endif()
+                endif()
+            endforeach()
+            if(split_ipc_missing)
+                string(REPLACE ";" " " split_ipc_missing "${split_ipc_missing}")
+                message(FATAL_ERROR
+                        "${split_case}: the client resolved '${split_ipc_line}', which lacks "
+                        "${split_ipc_missing} (MGTRACE_EXPECT_IPC='$ENV{MGTRACE_EXPECT_IPC}'). "
+                        "$ENV{MGTRACE_EXPECT_IPC_REASON}")
+            endif()
+            message(STATUS "MGPipe split: ${split_case} IPC expectation met ($ENV{MGTRACE_EXPECT_IPC})")
+        endif()
+        # The wire volume, on the legs that asked for it (MGTRACE_WIRE_EVIDENCE above). The client
+        # counts each record at the codec commit and prints one frame-sent line per Present, keyed
+        # by raw opcode; the server role's backend counts its draws and prints one stats line per
+        # Present. Under inproc and spawn the client has no backend of its own, so draws on both
+        # sides mean the picture was drawn from records that crossed the wire. A tcp server is
+        # launched outside this script with an environment that is not ours, so its count is
+        # not required.
+        set(split_draw_opcode "-")
+        set(split_wire_records "-")
+        set(split_server_draws "-")
+        if(trace_wire_evidence)
+            set(split_wire_table "${CMAKE_CURRENT_LIST_DIR}/../../MobileGL/MG_Pipe/generated/PipeWire.inc")
+            set(split_draw_op_line "")
+            if(EXISTS "${split_wire_table}")
+                file(STRINGS "${split_wire_table}" split_draw_op_line REGEX "^[ \t]*DrawVbo = [0-9]+,")
+            endif()
+            if(NOT split_draw_op_line MATCHES "DrawVbo = ([0-9]+),")
+                message(FATAL_ERROR "${split_case}: cannot find the DrawVbo opcode in ${split_wire_table}, "
+                                    "so the wire's draw records cannot be counted.")
+            endif()
+            set(split_draw_opcode "${CMAKE_MATCH_1}")
+            set(split_wire_records 0)
+            file(STRINGS "${mobilegl_log}" split_sent_lines REGEX "P65LinkMetrics kind=frame-sent ")
+            foreach(line IN LISTS split_sent_lines)
+                if(line MATCHES "by_op=([0-9=,]+)")
+                    if(",${CMAKE_MATCH_1}" MATCHES ",${split_draw_opcode}=([0-9]+)")
+                        math(EXPR split_wire_records "${split_wire_records} + ${CMAKE_MATCH_1}")
+                    endif()
+                endif()
+            endforeach()
+            if(split_wire_records EQUAL 0)
+                message(FATAL_ERROR
+                        "${split_case}: MOBILEGL_TRANSPORT=$ENV{MOBILEGL_TRANSPORT} committed no DrawVbo "
+                        "record to the wire: ${mobilegl_log} carries no frame-sent line counting opcode "
+                        "${split_draw_opcode}. Either the transport resolved and the emit table did not put "
+                        "a draw on it, or MOBILEGL_PIPE_STATS did not reach the client.")
+            endif()
+            if("$ENV{MOBILEGL_IPC_CONTROL}" MATCHES "^tcp://")
+                set(split_server_draws "n/a")
+            else()
+                set(split_server_draws 0)
+                file(STRINGS "${mobilegl_server_log}" split_stats_lines REGEX "MGPipe stats:.* draws=[0-9]+ ")
+                foreach(line IN LISTS split_stats_lines)
+                    if(line MATCHES " draws=([0-9]+) ")
+                        math(EXPR split_server_draws "${split_server_draws} + ${CMAKE_MATCH_1}")
+                    endif()
+                endforeach()
+                if(split_server_draws EQUAL 0)
+                    message(FATAL_ERROR
+                            "${split_case}: MOBILEGL_TRANSPORT=$ENV{MOBILEGL_TRANSPORT}: the server role's "
+                            "backend executed no draw - ${mobilegl_server_log} carries no MGPipe stats line "
+                            "with draws above zero, so nothing shows the records were drawn on that side.")
+                endif()
+            endif()
+        endif()
+        # The per-leg evidence that every assertion above ran and found what it needed. It is
+        # written only here, after the last of them, into an output directory wiped at the top of
+        # this script, so a file that exists is this run's; CI reads it back after ctest.
+        if("${split_expected_second}" STREQUAL "")
+            set(split_second_found "-")
+        else()
+            set(split_second_found "${split_expected_second}")
+        endif()
+        if("$ENV{MOBILEGL_IPC_CONTROL}" STREQUAL "")
+            set(split_control "-")
+        else()
+            set(split_control "$ENV{MOBILEGL_IPC_CONTROL}")
+        endif()
+        string(CONCAT split_evidence
+                "case=${TRACE_CASE_NAME}\nbackend=${TRACE_BACKEND}\ntransport=$ENV{MOBILEGL_TRANSPORT}\n"
+                "control=${split_control}\nmarker=${split_expected_marker}\nsecond=${split_second_found}\n"
+                "server_log=1\nfatal_lines=${split_fatal_count}\nfloor_lines=${split_floor_count}\n"
+                "ipc_expected=${split_ipc_expected}\n"
+                "wire=${trace_wire_evidence}\ndraw_opcode=${split_draw_opcode}\n"
+                "wire_draw_records=${split_wire_records}\nserver_draws=${split_server_draws}\n")
+        file(WRITE "${TRACE_OUTPUT_DIR}/output/split-evidence.txt" "${split_evidence}")
+        message(STATUS "MGPipe split evidence: ${split_case} transport=$ENV{MOBILEGL_TRANSPORT} "
+                       "marker found, second='${split_second_found}', wire=${trace_wire_evidence}, "
+                       "wire_draw_records=${split_wire_records}, server_draws=${split_server_draws}")
     endif()
 endif()

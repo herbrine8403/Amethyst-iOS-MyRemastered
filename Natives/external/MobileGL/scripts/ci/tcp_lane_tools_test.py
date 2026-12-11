@@ -1,6 +1,16 @@
 #!/usr/bin/env python3
+# MobileGL - scripts/ci/tcp_lane_tools_test.py
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Licensed under the GNU Lesser General Public License v3.0:
+#   https://www.gnu.org/licenses/gpl-3.0.txt
+#   https://www.gnu.org/licenses/lgpl-3.0.txt
+# SPDX-License-Identifier: LGPL-3.0-only
+# End of Source File Header
+
 """Executable negative controls for TCP lane accounting and supervisor lifecycle."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -20,6 +30,16 @@ def module(name):
     loaded = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(loaded)
     return loaded
+
+
+def quiet_main(main):
+    """A gate's main() with its output captured, as (exit status, text). A red control prints the
+    gate's real ::error:: line, which a runner would turn into a failure annotation on a passing
+    step."""
+    captured = io.StringIO()
+    with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
+        status = main()
+    return status, captured.getvalue()
 
 
 class Accounting(unittest.TestCase):
@@ -116,6 +136,28 @@ class Accounting(unittest.TestCase):
                     tally.require_entries_passed(junit, [name])
                 self.assertIn(name, str(raised.exception))
 
+    def test_a_selection_is_carved_out_exactly_or_refused(self):
+        """--select-from/--write-selected turns a run of a wider label into the JUnit of a narrower
+        one. Every selected name must be there exactly once: missing or doubled is exit 3."""
+        tally = module('junit_tally')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            junit, lane, out = root / 'wide.xml', root / 'lane.json', root / 'narrow.xml'
+            lane.write_text(json.dumps({'tests': [{'name': 'A'}, {'name': 'B'}]}))
+
+            def run(body):
+                junit.write_text(f'<testsuite>{body}</testsuite>')
+                argv = ['junit_tally.py', str(junit), '--select-from', str(lane), '--write-selected', str(out)]
+                with patch.object(sys, 'argv', argv):
+                    return quiet_main(tally.main)
+
+            status, text = run('<testcase name="A"/><testcase name="B"><skipped/></testcase><testcase name="C"/>')
+            self.assertEqual((status, text.strip()), (0, '1 0 1'))
+            self.assertEqual([c.get('name') for c in tally.ET.parse(out).getroot().iter('testcase')], ['A', 'B'])
+            self.assertEqual(run('<testcase name="A"/><testcase name="C"/>')[0], 3, 'a missing name')
+            self.assertEqual(run('<testcase name="A"/><testcase name="A"/><testcase name="B"/>')[0], 3,
+                             'a name reported twice')
+
     def test_equal_counts_do_not_hide_a_missing_case(self):
         parity = module('spawn_lane_parity')
         a, b = 'TriangleScenario.Draw', 'TriangleScenario.Read'
@@ -126,12 +168,14 @@ class Accounting(unittest.TestCase):
                 patch.object(parity, 'lane_names', return_value=set()), \
                 patch.object(parity, 'whole_build_discovery', return_value={'tests': []}), \
                 patch.object(sys, 'argv', ['spawn_lane_parity.py', 'unused']):
-            self.assertEqual(parity.main(), 1)
+            status, text = quiet_main(parity.main)
+        self.assertEqual(status, 1)
+        self.assertIn(f"integration-tcp: missing=['{a}'], extra=['{b}']", text)
         with patch.object(parity, 'lane_cases', return_value={a}), \
                 patch.object(parity, 'lane_names', return_value=set()), \
                 patch.object(parity, 'whole_build_discovery', return_value={'tests': []}), \
                 patch.object(sys, 'argv', ['spawn_lane_parity.py', 'unused']):
-            self.assertEqual(parity.main(), 0)
+            self.assertEqual(quiet_main(parity.main)[0], 0)
 
     @staticmethod
     def discovered(name, **properties):
@@ -145,7 +189,7 @@ class Accounting(unittest.TestCase):
         `ctest -L integration-gpu -j 4` that entry and another Tcp case killed each other.
         The stub mirrors the real json-v1 shapes: the fixture's own setup entry, a sound Tcp
         case, the violator as it was registered, a Magma tcp entry that reaches the fixture
-        under another label, a labelled control with no fixture, and the device lane, whose
+        under another label, a labeled control with no fixture, and the device lane, whose
         lock is its own."""
         tally = module('junit_tally')
         parity = module('spawn_lane_parity')
@@ -182,17 +226,21 @@ class Accounting(unittest.TestCase):
             root = Path(directory)
             junit, discovery = root / 'junit.xml', root / 'lane.json'
             junit.write_text('<testsuite><testcase name="TcpLane.SupervisorProtocolControls" /></testsuite>')
-            for tests, rc in ((broken, 1), (sound, 0)):
+            for tests, rc, said in ((broken, 1, tus), (sound, 0, '')):
                 discovery.write_text(json.dumps({'tests': tests}))
                 with patch.object(sys, 'argv', ['junit_tally.py', str(junit), '--discovery', str(discovery),
                                                 '--require-entry-passed', 'TcpLane.SupervisorProtocolControls']):
-                    self.assertEqual(tally.main(), rc)
-        for tests, rc in ((broken, 1), (sound, 0)):
+                    status, text = quiet_main(tally.main)
+                self.assertEqual(status, rc)
+                self.assertIn(said, text)
+        for tests, rc, said in ((broken, 1, 'must hold RESOURCE_LOCK mobilegl-tcp'), (sound, 0, '')):
             with patch.object(parity, 'lane_cases', return_value={'TriangleScenario.Draw'}), \
                     patch.object(parity, 'lane_names', return_value=set()), \
                     patch.object(parity, 'whole_build_discovery', return_value={'tests': tests}), \
                     patch.object(sys, 'argv', ['spawn_lane_parity.py', 'unused']):
-                self.assertEqual(parity.main(), rc)
+                status, text = quiet_main(parity.main)
+            self.assertEqual(status, rc)
+            self.assertIn(said, text)
 
 
 class DeviceIdleExemption(unittest.TestCase):
@@ -339,7 +387,7 @@ class Supervisor(unittest.TestCase):
         Under inproc and spawn the server inherits the CLIENT's environment after
         HeadlessGL.cpp's EnsureHeadlessPlatform pinned EGL_PLATFORM=surfaceless and cleared
         DISPLAY/WAYLAND_DISPLAY. This supervisor is started by ctest from the job environment
-        instead, so on a WSLg workstation it bound Mesa's build-time default x11 platform and went
+        instead, so on a WSLg workstation it bound the host EGL's build-time default x11 platform and went
         green, and on a runner with no window system eglInitialize failed with "xcb_connect
         failed" for every session."""
         seen = self.started_server_environment(DISPLAY=':0', WAYLAND_DISPLAY='wayland-0', EGL_PLATFORM=None)

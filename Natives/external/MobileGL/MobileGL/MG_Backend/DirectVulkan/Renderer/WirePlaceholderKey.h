@@ -12,7 +12,6 @@
 // The pure half of UniformManager's wire placeholder cache (WirePlaceholderImages.inc): WHICH
 // placeholder a binding with no usable image takes. A unit test pins it
 // (MG_Test/Pipeline/PipelineQuirkTest.cpp); the Vulkan half that makes the image stays in the .inc.
-#if MOBILEGL_BUILD_DISAGGREGATED
 #include <MG_Pipe/MGPipeTypes.h>
 
 namespace MobileGL::MG_Backend::DirectVulkan {
@@ -38,7 +37,7 @@ namespace MobileGL::MG_Backend::DirectVulkan {
 
     // Every private placeholder is its own vkCreateImage + vkAllocateMemory, freed only at Shutdown.
     // (shape, unit) bounds them by shapes x kMGPipeMaxImageUnits, and a peer rotating formats and
-    // targets across the units could still walk that towards maxMemoryAllocationCount (4096 is the
+    // targets across the units could still walk that toward maxMemoryAllocationCount (4096 is the
     // spec minimum). So past this many, a NEW (shape, unit) takes its shape's SHARED placeholder - the
     // pre-fix aliasing, logged once by the caller - instead of another allocation; a unit that already
     // has its private placeholder keeps it. Two per unit is far past any real program.
@@ -59,4 +58,3 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         return key;
     }
 } // namespace MobileGL::MG_Backend::DirectVulkan
-#endif

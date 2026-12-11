@@ -55,9 +55,8 @@
 
 #include "Includes.h"
 #include <MG_Pipe/MGPipe.h>
-#if MOBILEGL_PIPE_PUSH
 #include <Config.h>
-// MOBILEGL_PIPE_POISON is DERIVED in the header below (PipeInputs.h:20-26) and nowhere
+// MOBILEGL_PIPE_POISON is DERIVED in the header below (PipeInputs.h) and nowhere
 // else, so a TU that tests it without this include silently reads it as 0. That is
 // invisible in a push build (where it really is 0) and in a verify build (where
 // -DMOBILEGL_PIPE_VERIFY=1 is on the command line); MOBILEGL_BUILD_DISAGGREGATED is the
@@ -79,7 +78,6 @@
 #endif
 
 #include <vector>
-#endif
 
 using namespace MobileGL;
 using namespace MobileGL::MG_Pipe;
@@ -112,11 +110,7 @@ namespace {
     // It is also the negative control for the registration itself. A Set that did not stick
     // would leave the family permanently dark, and nothing else in the tree would say so.
     TEST(ResourceEmit, TheResourceOpTableIsUnregisteredUntilABackendInstallsOne) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
-        ASSERT_EQ(MGPipeGetResourceOps(), nullptr)
-            << "something registered a resource op table in a unit-test process";
+        ASSERT_EQ(MGPipeGetResourceOps(), nullptr) << "something registered a resource op table in a unit-test process";
 
         static const MGPipeResourceOps ops{};
         MGPipeSetResourceOps(&ops);
@@ -129,7 +123,6 @@ namespace {
 
         MGPipeSetResourceOps(nullptr);
         EXPECT_EQ(MGPipeGetResourceOps(), nullptr);
-#endif
     }
 
     // =====================================================================================
@@ -149,7 +142,6 @@ namespace {
     // the split is contiguous, non-overlapping and reassembles has a pinned bound to split at.
     // =====================================================================================
 
-#if MOBILEGL_PIPE_PUSH
     // A fresh applier per case, and no table left installed behind one. Every case is its own
     // process under ctest, so this is belt and braces - but running the binary by hand must
     // give the same answers as running it under ctest, or a failure cannot be reproduced.
@@ -260,9 +252,10 @@ namespace {
         ++g_spy.Flushes;
         g_spy.LastHandle = res;
     }
-    void SpyReadback(MGPipeHandle res, const MGPReadback&) {
+    Bool SpyReadback(MGPipeHandle res, const MGPReadback&) {
         ++g_spy.Readbacks;
         g_spy.LastHandle = res;
+        return true;
     }
     void SpyDestroy(MGPipeHandle res) {
         ++g_spy.Destroys;
@@ -279,8 +272,8 @@ namespace {
         g_spy.LastHandle = res;
     }
 
-    const MGPipeResourceOps kSpyOps{SpyCreate,  SpyRespecify, SpySubData, SpyResident, SpyFlush,
-                                    SpyReadback, SpyDestroy,  SpyMap,     SpyUnmap};
+    const MGPipeResourceOps kSpyOps{SpyCreate,   SpyRespecify, SpySubData, SpyResident, SpyFlush,
+                                    SpyReadback, SpyDestroy,   SpyMap,     SpyUnmap};
 
 #if MGTEST_HAVE_FORK
     struct ChildResult {
@@ -311,7 +304,9 @@ namespace {
         return result;
     }
 
-    Bool DiedOfAbort(const ChildResult& r) { return WIFSIGNALED(r.Status) && WTERMSIG(r.Status) == SIGABRT; }
+    Bool DiedOfAbort(const ChildResult& r) {
+        return WIFSIGNALED(r.Status) && WTERMSIG(r.Status) == SIGABRT;
+    }
     std::string DescribeStatus(const ChildResult& r) {
         if (r.Status < 0) return "fork/waitpid failed";
         if (WIFEXITED(r.Status)) return "exited " + std::to_string(WEXITSTATUS(r.Status));
@@ -319,15 +314,11 @@ namespace {
         return "status " + std::to_string(r.Status);
     }
 #endif // MGTEST_HAVE_FORK
-#endif // MOBILEGL_PIPE_PUSH
 
     // A create is emitted from the buffer object's CONSTRUCTOR, so it defines no storage and
     // is not a mutation: it says a resource of this identity exists. Slot 0 is the reserved
     // null handle and never becomes live, whatever a record says.
     TEST(ResourceEmit, ACreateMarksTheSlotLiveAndCarriesItsDescriptor) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
         ApplierGuard guard;
         const MGPipeHandle res{7, 3};
         MGPipeApplyResourceCreate(BufferDesc(res, 0, 41));
@@ -349,16 +340,12 @@ namespace {
         // And the reserved handle is refused rather than made live.
         MGPipeApplyResourceCreate(BufferDesc(kMGPipeNullHandle, 4096, 0));
         EXPECT_FALSE(MGPipeApplier().Resources[0].Live);
-#endif
     }
 
     // The serial is the server-owned MGGen the backend twin compares against instead of
     // mirroring a frontend change serial. Exactly the four mutations move it; a readback and a
     // persistent-map acquisition do not, because neither changes what is in the store.
     TEST(ResourceEmit, ARespecifyReplacesTheDescriptorAndOnlyAMutationMovesTheSerial) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
         ApplierGuard guard;
         const MGPipeHandle res{7, 3};
         const Uint8 bytes[64] = {};
@@ -398,7 +385,6 @@ namespace {
         EXPECT_EQ(RecordOf(res.Slot).Serial, 5u);
         MGPipeApplyMapPersistent(BufferHandle(res), 512, bytes);
         EXPECT_EQ(RecordOf(res.Slot).Serial, 5u);
-#endif
     }
 
     // A destroy drops the record and keeps the generation, because the CLIENT allocator owns
@@ -406,9 +392,6 @@ namespace {
     // afterwards is nothing at all - including after the slot has been handed out again, which
     // is the ABA shape a raw address cannot express.
     TEST(ResourceEmit, ADestroyDropsTheRecordAndAStaleGenerationResolvesToNothing) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
         ApplierGuard guard;
         const MGPipeHandle first{7, 3};
         MGPipeApplyResourceCreate(BufferDesc(first, 0, 41));
@@ -445,7 +428,6 @@ namespace {
         EXPECT_EQ(RecordOf(second.Slot).Desc.Width, 0u);
         EXPECT_EQ(RecordOf(second.Slot).Desc.GlNameForDiag, 99u);
         EXPECT_EQ(RecordOf(second.Slot).Serial, 0u);
-#endif
     }
 
     // HasLiveHostWrites is ALWAYS false in this phase and is written by nobody: it exists so
@@ -453,9 +435,6 @@ namespace {
     // and a verify build refuses to let a producer land under it unannounced. This case walks
     // every path this phase has and pins that none of them is one.
     TEST(ResourceEmit, NoResourcePathInThisPhaseLeavesHostWritesLive) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
         ApplierGuard guard;
         const MGPipeHandle res{2, 1};
         const Uint8 bytes[64] = {};
@@ -485,7 +464,6 @@ namespace {
         // TheObjectRecordsSurviveAMakeCurrentAndOnlyTheWorkingStateIsReset.)
         MGPipeApplierReleaseObjectRecords();
         EXPECT_TRUE(MGPipeApplier().Resources.empty());
-#endif
     }
 
     // The buffer half of MGPSubData is a convention over a texture record's box, and
@@ -526,14 +504,11 @@ namespace {
         EXPECT_TRUE(MGPipeSetSubDataBufferRange(record, 0, 0xFFFFFFFFull));
     }
 
-    // BEHAVIOUR NEUTRALITY, ASSERTED RATHER THAN ASSUMED. Every dispatch in the family is a
+    // BEHAVIOR NEUTRALITY, ASSERTED RATHER THAN ASSUMED. Every dispatch in the family is a
     // null check that falls through while no backend has installed a table - which is what
     // lets the client half land without changing a single observable - and every one of them
     // hands the backend a HANDLE and a payload, never a frontend object.
     TEST(ResourceEmit, EveryResourceCallDispatchesByHandleThroughTheInstalledTableOnly) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
         ApplierGuard guard;
         const MGPipeHandle res{4, 9};
         const Uint8 bytes[64] = {};
@@ -545,7 +520,7 @@ namespace {
         MGPipeApplyResourceSubData(BufferWrite(res, 0, 64), bytes);
         MGPipeApplyBufferSubDataResident(BufferWrite(res, 64, 64), bytes);
         MGPipeApplyResourceFlushRange(MGPFlushRange{res, 0, 64, 0, 0}, bytes);
-        MGPipeApplyResourceReadback(MGPReadback{res, 0, 256});
+        EXPECT_FALSE(MGPipeApplyResourceReadback(MGPReadback{res, 0, 256}));
         EXPECT_EQ(MGPipeApplyMapPersistent(BufferHandle(res), 256, bytes), nullptr)
             << "an unregistered table declines every acquisition, which is a real answer";
         MGPipeApplyUnmapPersistent(BufferHandle(res));
@@ -568,7 +543,7 @@ namespace {
         EXPECT_EQ(g_spy.Residents, 1u);
         MGPipeApplyResourceFlushRange(MGPFlushRange{other, 0, 64, 0, 0}, bytes);
         EXPECT_EQ(g_spy.Flushes, 1u);
-        MGPipeApplyResourceReadback(MGPReadback{other, 0, 256});
+        EXPECT_TRUE(MGPipeApplyResourceReadback(MGPReadback{other, 0, 256}));
         EXPECT_EQ(g_spy.Readbacks, 1u);
         EXPECT_EQ(MGPipeApplyMapPersistent(BufferHandle(other), 256, bytes), &g_spyMapTarget)
             << "the donated pointer is the owner's answer and travels back unchanged";
@@ -586,7 +561,6 @@ namespace {
         MGPipeApplyResourceSubData(BufferWrite(res, 0, 64), bytes);
         EXPECT_EQ(g_spy.SubDatas, 1u);
         EXPECT_EQ(RecordOf(res.Slot).Serial, 5u);
-#endif
     }
 
     // map-persistent-roundtrips counts every ACQUISITION ATTEMPT, mint or decline, because
@@ -595,9 +569,6 @@ namespace {
     // defined this way the number is the same in both modes, is one per storage definition,
     // and is assertable today.
     TEST(ResourceEmit, MapPersistentCountsEveryAttemptWhetherItMintsOrDeclines) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
         ApplierGuard guard;
         const MGPipeHandle res{3, 2};
         const Uint8 bytes[64] = {};
@@ -610,7 +581,8 @@ namespace {
                                                                   "acquisition";
 
         // Three declines still cost three answers.
-        for (Uint32 i = 0; i < 3; ++i) EXPECT_EQ(MGPipeApplyMapPersistent(BufferHandle(res), 256, bytes), nullptr);
+        for (Uint32 i = 0; i < 3; ++i)
+            EXPECT_EQ(MGPipeApplyMapPersistent(BufferHandle(res), 256, bytes), nullptr);
         EXPECT_EQ(MGPipeApplier().MapPersistentRoundtrips, 3u);
 
         // A mint costs the same one.
@@ -629,7 +601,6 @@ namespace {
         // Per context, like every other member of the applier's state.
         MGPipeApplierReset();
         EXPECT_EQ(MGPipeApplier().MapPersistentRoundtrips, 0u);
-#endif
     }
 
     // THE BOUNDS GATE, AND THE REASON IT IS A TRIP WIRE RATHER THAN A DROPPED CALL: a record
@@ -643,9 +614,6 @@ namespace {
     // on from a defined state, so that build asserts the same line plus the fact that the
     // refused write moved nothing.
     TEST(ResourceEmit, AWriteOutsideTheDeclaredStorageIsRefusedNamingTheResource) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
         ApplierGuard guard;
         const MGPipeHandle res{7, 3};
         const Uint8 bytes[256] = {};
@@ -678,11 +646,12 @@ namespace {
         const std::string before = ReadLog();
         MGPipeApplyResourceSubData(pastTheEnd, bytes);
         EXPECT_EQ(RecordOf(res.Slot).Serial, 2u) << "a refused write must not move the serial";
-        EXPECT_NE(ReadLog().substr(before.size()).find("ProtocolCorruption resource_subdata {slot=7, gen=3, "
-                                                       "glName=41}"),
+        EXPECT_NE(ReadLog()
+                      .substr(before.size())
+                      .find("ProtocolCorruption resource_subdata {slot=7, gen=3, "
+                            "glName=41}"),
                   std::string::npos)
             << "the gate refused the write without saying which record it was";
-#endif
 #endif
     }
 
@@ -702,7 +671,6 @@ namespace {
     // arm all have a case here that fails by field or by name when they are removed.
     // =====================================================================================
 
-#if MOBILEGL_PIPE_PUSH
     MGPHandleOnly ElementsHandle(MGPipeHandle cso) {
         return MGPHandleOnly{cso, static_cast<Uint32>(MGPipeKind::VertexElementsCso), 0};
     }
@@ -821,7 +789,6 @@ namespace {
             << "the gate refused without saying what it refused; wanted \"" << tagged << "\"";
 #endif
     }
-#endif // MOBILEGL_PIPE_PUSH
 
     // C1. A make-current is NOT a teardown. MGPipeApplierReset runs at every change of the
     // current context - including a make-current back to a context that is still alive - and a
@@ -830,9 +797,6 @@ namespace {
     // storage after it, and the write that follows must land rather than resolve to nothing.
     // Only the applier's own teardown takes the records.
     TEST(ResourceEmit, TheObjectRecordsSurviveAMakeCurrentAndOnlyTheWorkingStateIsReset) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
         ApplierGuard guard;
         const MGPipeHandle res{7, 3};
         const MGPipeHandle cso{2, 1};
@@ -891,7 +855,59 @@ namespace {
         EXPECT_TRUE(MGPipeApplier().Resources.empty());
         EXPECT_TRUE(MGPipeApplier().VertexElementsCsos.empty());
         EXPECT_TRUE(MGPipeHandleIsNull(MGPipeApplier().BoundVertexElements));
-#endif
+    }
+
+    // P14: a vertex-elements record keeps the last vertex-buffer set and index binding applied
+    // while it was bound, and bind_vertex_elements re-applies them through the same two applies
+    // - every field and both serials move as if the records had arrived again. A re-create of
+    // the handle drops what it kept (the client drops its mirror at the same create).
+    TEST(ResourceEmit, AVertexElementsRecordKeepsItsBindingsAndABindReappliesThem) {
+        ApplierGuard guard;
+        const MGPipeHandle resA{7, 3};
+        const MGPipeHandle resB{8, 1};
+        const MGPipeHandle csoA{2, 1};
+        const MGPipeHandle csoB{3, 1};
+        const ElementsBlob elementsA = MakeElements(csoA, 2, 1, true);
+        const ElementsBlob elementsB = MakeElements(csoB, 2, 1, true);
+        MGPipeApplyCreateVertexElements(elementsA.Desc, elementsA.Data());
+        MGPipeApplyCreateVertexElements(elementsB.Desc, elementsB.Data());
+
+        const auto setBuffers = [](MGPipeHandle res, Uint32 stride, Uint32 baseInstance) {
+            MGPVertexBuffers hdr{};
+            hdr.Count = 1;
+            hdr.BaseInstance = baseInstance;
+            MGPVertexBuffer entry{};
+            entry.Res = res;
+            entry.Stride = stride;
+            MGPipeApplySetVertexBuffers(hdr, &entry);
+        };
+        MGPipeApplyBindVertexElements(ElementsHandle(csoA));
+        setBuffers(resA, 12, 0);
+        MGPipeApplySetIndexBuffer(MGPIndexBuffer{resA, 0, 0, 0});
+        MGPipeApplyBindVertexElements(ElementsHandle(csoB));
+        setBuffers(resB, 20, 0);
+        MGPipeApplySetIndexBuffer(MGPIndexBuffer{resB, 0, 0, 0});
+
+        // Back to A with nothing sent but the bind: A's own bindings come back.
+        const Uint64 vertexSerial = MGPipeApplier().VertexBuffersSerial;
+        const Uint64 indexSerial = MGPipeApplier().IndexBufferSerial;
+        MGPipeApplyBindVertexElements(ElementsHandle(csoA));
+        EXPECT_EQ(MGPipeApplier().VertexBufferCount, 1u);
+        EXPECT_EQ(MGPipeApplier().VertexBuffers[0].Res, resA);
+        EXPECT_EQ(MGPipeApplier().VertexBuffers[0].Stride, 12u);
+        EXPECT_EQ(MGPipeApplier().IndexBuffer.Res, resA);
+        EXPECT_GT(MGPipeApplier().VertexBuffersSerial, vertexSerial) << "a re-applied set must move its serial";
+        EXPECT_GT(MGPipeApplier().IndexBufferSerial, indexSerial);
+        MGPipeApplyBindVertexElements(ElementsHandle(csoB));
+        EXPECT_EQ(MGPipeApplier().VertexBuffers[0].Res, resB);
+        EXPECT_EQ(MGPipeApplier().IndexBuffer.Res, resB);
+
+        // A re-create drops what A kept: binding it again leaves B's bindings in place.
+        MGPipeApplyCreateVertexElements(elementsA.Desc, elementsA.Data());
+        MGPipeApplyBindVertexElements(ElementsHandle(csoA));
+        EXPECT_EQ(MGPipeApplier().VertexBuffers[0].Res, resB);
+        EXPECT_EQ(MGPipeApplier().IndexBuffer.Res, resB);
+        EXPECT_EQ(MGPipeApplier().RefusedVertexInputCalls, 0u);
     }
 
     // C1's observable. A call that names a record this applier does not have is a DEFINED
@@ -901,9 +917,6 @@ namespace {
     // what all three gate builds and every shipped build are, so a no-op alone would make a
     // dropped glBufferSubData invisible everywhere it matters. It is counted instead.
     TEST(ResourceEmit, ACallOnARecordTheApplierDoesNotHaveIsCountedRatherThanSilentlyDropped) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
         ApplierGuard guard;
         const MGPipeHandle res{7, 3};
         const MGPipeHandle cso{2, 1};
@@ -965,16 +978,12 @@ namespace {
         MGPipeApplierReset();
         EXPECT_EQ(MGPipeApplier().RefusedResourceCalls, 0u);
         EXPECT_EQ(MGPipeApplier().RefusedVertexInputCalls, 0u);
-#endif
     }
 
     // The blob unpack, over ALL 32 attribute and 32 binding-point slots, and the shrink that
     // has to leave nothing of the configuration before it. Deleting either memcpy, or the two
     // zeroing lines that precede them, fails this case by field name.
     TEST(ResourceEmit, AVertexElementsBlobRoundTripsAndAShrinkLeavesNothingOfTheOneBeforeIt) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
         ApplierGuard guard;
         const MGPipeHandle cso{3, 1};
         const ElementsBlob full = MakeElements(cso, kMGPipeMaxVertexAttribs, kMGPipeMaxVertexAttribs, true);
@@ -998,7 +1007,8 @@ namespace {
         EXPECT_EQ(ElementsOf(cso.Slot).ContentSerial, 2u) << "a re-create on the same handle counts up";
         EXPECT_EQ(ElementsOf(cso.Slot).AttributeCount, 2u);
         EXPECT_EQ(ElementsOf(cso.Slot).BindingPointCount, 1u);
-        for (Uint32 i = 0; i < 2; ++i) ExpectAttribEq(ElementsOf(cso.Slot).Attributes[i], AttribAt(i), i);
+        for (Uint32 i = 0; i < 2; ++i)
+            ExpectAttribEq(ElementsOf(cso.Slot).Attributes[i], AttribAt(i), i);
         ExpectBindingEq(ElementsOf(cso.Slot).BindingPoints[0], BindingAt(0), 0);
         const MGPVertexAttribWire zeroAttrib{};
         const MGPVertexBindingPointWire zeroBinding{};
@@ -1019,16 +1029,12 @@ namespace {
         EXPECT_EQ(ElementsOf(recycled.Slot).Gen, recycled.Gen);
         EXPECT_EQ(ElementsOf(recycled.Slot).ContentSerial, 1u) << "a recycled slot starts over";
         EXPECT_EQ(ElementsOf(recycled.Slot).AttributeCount, 1u);
-#endif
     }
 
     // The counts/blob gate, in both build arms, plus the half of the Blob rule that says a
     // record which declares NO length is not a fault: 0 means "this record does not declare
     // its blob", which is what a monolith emission is, and the counts are what bound the read.
     TEST(ResourceEmit, AVertexElementsRecordThatDoesNotDescribeItsOwnBlobIsRefusedNamingIt) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
         ApplierGuard guard;
         const MGPipeHandle cso{5, 2};
 
@@ -1054,30 +1060,24 @@ namespace {
         // And a count above the destination it would be unpacked into.
         MGPVertexElements tooManyAttributes = declared.Desc;
         tooManyAttributes.AttributeCount = kMGPipeMaxVertexAttribs + 1;
-        ExpectRefusedNaming("create_vertex_elements {slot=5, gen=2}: the declared attribute count is above "
-                            "GL's attribute limit",
-                            [&tooManyAttributes, blobBytes]() {
-                                MGPipeApplyCreateVertexElements(tooManyAttributes, blobBytes);
-                            });
+        ExpectRefusedNaming(
+            "create_vertex_elements {slot=5, gen=2}: the declared attribute count is above "
+            "GL's attribute limit",
+            [&tooManyAttributes, blobBytes]() { MGPipeApplyCreateVertexElements(tooManyAttributes, blobBytes); });
         MGPVertexElements tooManyBindings = declared.Desc;
         tooManyBindings.BindingPointCount = kMGPipeMaxVertexAttribs + 1;
-        ExpectRefusedNaming("create_vertex_elements {slot=5, gen=2}: the declared binding-point count is "
-                            "above GL's attribute limit",
-                            [&tooManyBindings, blobBytes]() {
-                                MGPipeApplyCreateVertexElements(tooManyBindings, blobBytes);
-                            });
+        ExpectRefusedNaming(
+            "create_vertex_elements {slot=5, gen=2}: the declared binding-point count is "
+            "above GL's attribute limit",
+            [&tooManyBindings, blobBytes]() { MGPipeApplyCreateVertexElements(tooManyBindings, blobBytes); });
         EXPECT_EQ(ElementsOf(cso.Slot).ContentSerial, 2u);
         EXPECT_EQ(ElementsOf(cso.Slot).AttributeCount, 3u);
-#endif
     }
 
     // set_vertex_buffers: the window is the bound, the entries land inside it and nowhere
     // else, and the base instance is stored RAW. Deleting the copy loop, or the window gate,
     // fails this case.
     TEST(ResourceEmit, TheVertexBufferWindowIsBoundedAndItsEntriesLandWhereItSays) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
         ApplierGuard guard;
         Array<MGPVertexBuffer, kMGPipeMaxVertexAttribs> wide{};
         for (Uint32 i = 0; i < kMGPipeMaxVertexAttribs; ++i) {
@@ -1146,16 +1146,12 @@ namespace {
                             "entries",
                             [&noEntries]() { MGPipeApplySetVertexBuffers(noEntries, nullptr); });
         EXPECT_EQ(MGPipeApplier().VertexBuffersSerial, serialBefore + 2);
-#endif
     }
 
     // set_index_buffer is an INDEPENDENT call and not a subset of the vertex-elements
     // configuration (D5), which is exactly what the backend's two separate compares need; and
     // the binding follows the handle, including the null one.
     TEST(ResourceEmit, SetIndexBufferMovesOnlyItsOwnSerialAndTheBindingFollowsTheHandle) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
         ApplierGuard guard;
         const MGPipeHandle cso{4, 1};
         const ElementsBlob elements = MakeElements(cso, 2, 1, true);
@@ -1200,7 +1196,6 @@ namespace {
         EXPECT_EQ(ElementsOf(cso.Slot).ContentSerial, 0u) << "0 means never created";
         EXPECT_EQ(ElementsOf(cso.Slot).AttributeCount, 0u);
         EXPECT_TRUE(MGPipeHandleIsNull(MGPipeApplier().BoundVertexElements));
-#endif
     }
 
     // The three refusals the sub-data case above does not reach, each on the call that owns
@@ -1208,9 +1203,6 @@ namespace {
     // and a buffer write whose declared blob length is not its own byte size. Removing any one
     // of those four gates leaves this case red.
     TEST(ResourceEmit, EveryContentCallsOwnBoundsGateRefusesAndNamesTheResource) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
         ApplierGuard guard;
         const MGPipeHandle res{6, 2};
         const Uint8 bytes[256] = {};
@@ -1250,7 +1242,6 @@ namespace {
                             "the record's own byte size",
                             [&lyingBlob, &bytes]() { MGPipeApplyResourceSubData(lyingBlob, bytes); });
         EXPECT_EQ(RecordOf(res.Slot).Serial, 3u) << "not one of the four refusals may move the serial";
-#endif
     }
 
     // D-A4's pin, with the producer this phase does not have. NoResourcePathInThisPhaseLeaves
@@ -1260,14 +1251,7 @@ namespace {
     // flag is set here by hand, which is exactly what the phase that pushes persistent-mapped
     // host writes will do, and map_persistent is the call it will do it on.
     TEST(ResourceEmit, TheLiveHostWritesWireFiresOnTheCallAPersistentMapProducerWouldSetItOn) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-        // MOBILEGL_PIPE_VERIFY alone, NOT `POISON || VERIFY`. PinNoLiveHostWrites is compiled
-        // under `#if MOBILEGL_PIPE_VERIFY` only (PipeApply.cpp:838-853), so in a split build -
-        // where POISON is armed by MOBILEGL_BUILD_DISAGGREGATED but VERIFY is off - the wire
-        // genuinely is compiled out and this case must skip. The wrong disjunction was masked
-        // until now by POISON being invisible in this TU at all (see the include at the top).
-#elif !MOBILEGL_PIPE_VERIFY
+#if !MOBILEGL_PIPE_VERIFY
         GTEST_SKIP() << "Fatal{PipeLiveHostWrites} is a MOBILEGL_PIPE_VERIFY wire and is compiled out here";
         // P5 b1: AND IT IS RETIRED IN A SPLIT BUILD, because this is the phase the wire was
         // waiting for. "HasLiveHostWrites is always false and is written by nobody" cannot
@@ -1278,63 +1262,11 @@ namespace {
         // always true) and the production-path probe pair in MG_Test/SanityTest.cpp and
         // MG_Test/Buffer/SplitBufferTest.cpp, both of which go red when the producer is
         // deleted. This skip is what the build-verify-split lane exists to make visible.
-#elif MOBILEGL_BUILD_DISAGGREGATED
-        GTEST_SKIP() << "P5 gave HasLiveHostWrites a producer, so the always-false wire is retired "
-                        "in a split build; PinLiveHostWritesNamesABuffer replaces it";
-#elif !MGTEST_HAVE_FORK
-        GTEST_SKIP() << "no fork on this platform; the wire's verdict is std::abort()";
 #else
-        ApplierGuard guard;
-        const MGPipeHandle res{8, 4};
-        const Uint8 bytes[64] = {};
-        MGPipeApplyResourceCreate(BufferDesc(res, 0, 55));
-        MGPipeApplyResourceRespecify(BufferDesc(res, 256, 55), nullptr);
-
-        // The negative control: with the flag clear the same call is silent and answers
-        // normally, so what follows is the flag firing and not the call.
-        EXPECT_EQ(MGPipeApplyMapPersistent(BufferHandle(res), 256, bytes), nullptr);
-        EXPECT_EQ(ReadLog().find("PipeLiveHostWrites"), std::string::npos);
-
-        struct Drive {
-            MGPipeHandle Res;
-            const char* Call;
-        };
-        const Drive drives[] = {
-            {res, "map_persistent"}, {res, "resource_respecify"}, {res, "resource_subdata"},
-            {res, "resource_flush_range"}, {res, "resource_readback"},
-        };
-        for (const Drive& drive : drives) {
-            const ChildResult child = RunInChild([&drive, &bytes]() {
-                // Set in the CHILD: the parent's applier must stay honest for the next drive.
-                MGPipeApplier().Resources[drive.Res.Slot].HasLiveHostWrites = true;
-                const String call = drive.Call;
-                if (call == "map_persistent") {
-                    MGPipeApplyMapPersistent(MGPHandleOnly{drive.Res, static_cast<Uint32>(MGPipeKind::Buffer), 0},
-                                             256, bytes);
-                } else if (call == "resource_respecify") {
-                    MGPResourceDesc desc{};
-                    desc.Resource = drive.Res;
-                    desc.Width = 256;
-                    desc.GlNameForDiag = 55;
-                    MGPipeApplyResourceRespecify(desc, nullptr);
-                } else if (call == "resource_subdata") {
-                    MGPSubData record{};
-                    record.Res = drive.Res;
-                    MGPipeSetSubDataBufferRange(record, 0, 64);
-                    MGPipeApplyResourceSubData(record, bytes);
-                } else if (call == "resource_flush_range") {
-                    MGPipeApplyResourceFlushRange(MGPFlushRange{drive.Res, 0, 64, 0, 0}, bytes);
-                } else {
-                    MGPipeApplyResourceReadback(MGPReadback{drive.Res, 0, 256});
-                }
-            });
-            EXPECT_TRUE(DiedOfAbort(child))
-                << drive.Call << ": " << DescribeStatus(child) << "; log: " << child.Log;
-            const std::string wanted =
-                std::string("Fatal{PipeLiveHostWrites} ") + drive.Call + " {slot=8, gen=4}";
-            EXPECT_NE(child.Log.find(wanted), std::string::npos)
-                << "wanted \"" << wanted << "\"; log: " << child.Log;
-        }
+        // P13 W5: the producer is the record arm's (BufferObject::NotePersistentMapStateChanged),
+        // so the wire is retired wherever that arm is built (PipeApply.cpp's pin follows it).
+        GTEST_SKIP() << "P5 gave HasLiveHostWrites a producer, so the always-false wire is retired "
+                        "wherever the record arm is built; PinLiveHostWritesNamesABuffer replaces it";
 #endif
     }
 
@@ -1355,7 +1287,6 @@ namespace {
     // The helpers are MOBILEGL_PIPE_PUSH-only, like the applier they read: a pull build compiles
     // these two cases as skips (gate G2 keeps the names in every build), and MGPipeApplier() is
     // not declared there.
-#if MOBILEGL_PIPE_PUSH
     MGPResourceDesc Tex2DDesc(MGPipeHandle res, Uint32 extent, Uint32 levels, Uint32 glName) {
         MGPResourceDesc desc{};
         desc.Resource = res;
@@ -1374,9 +1305,8 @@ namespace {
     // The packed (resource target, upload target) pair a Tex2D level's records carry. 0x0102 -
     // and it is the very number the split bring-up's Fatal printed, which is how this case is
     // known to be about the same shape.
-    const Uint16 kTex2DUpload = MGPipePackSubDataTarget(
-        static_cast<Uint32>(MGPipeResourceTarget::Tex2D),
-        static_cast<Uint32>(TextureUploadTarget::Texture2D));
+    const Uint16 kTex2DUpload = MGPipePackSubDataTarget(static_cast<Uint32>(MGPipeResourceTarget::Tex2D),
+                                                        static_cast<Uint32>(TextureUploadTarget::Texture2D));
 
     MGPSubData TextureWrite(MGPipeHandle res, Uint16 uploadTarget, Uint16 level, Uint32 extent) {
         MGPSubData record{};
@@ -1396,15 +1326,11 @@ namespace {
         }
         return false;
     }
-#endif // MOBILEGL_PIPE_PUSH
 
     // THE POSITIVE. A per-level producer that covers its declared range is accepted, and the
     // accumulated texels of every OTHER level survive it - which is the thing the pin was
     // standing in front of, checked rather than asserted.
     TEST(ResourceEmit, APerLevelRespecifyCoveringItsDeclaredRangeKeepsTheOtherLevelsTexels) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
         ApplierGuard guard;
         ScopedResourceOps consumer;
 
@@ -1433,7 +1359,6 @@ namespace {
             << "the level the call DID redefine has a new coordinate system, so its box goes";
         EXPECT_EQ(ReadLog().find("PipeRespecifyScope"), std::string::npos)
             << "the relaxed pin must be silent on a producer that covers its declaration";
-#endif
     }
 
     // THE NEGATIVE, and it is the whole reason the pin is relaxed rather than deleted. A
@@ -1442,9 +1367,7 @@ namespace {
     // naming a different pair erases the wrong key and keeps the one the client stopped owing.
     // Neither is visible as anything but missing pixels one frame later.
     TEST(ResourceEmit, APerLevelRespecifyThatDoesNotCoverItsDeclaredRangeIsRefusedByName) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#elif !MOBILEGL_PIPE_VERIFY
+#if !MOBILEGL_PIPE_VERIFY
         // MOBILEGL_PIPE_VERIFY alone, NOT `POISON || VERIFY`, for PinNoLiveHostWrites' reason
         // above: PinRespecifyScopeCoversItsDeclaration is compiled under `#if
         // MOBILEGL_PIPE_VERIFY` only, so in a plain split build the wire genuinely is compiled
@@ -1477,18 +1400,15 @@ namespace {
             const ChildResult child = RunInChild([&res, &drive]() {
                 MGPResourceDesc perLevel = Tex2DDesc(res, 4, 2, 92);
                 MGPipeSetRespecifiedLevel(perLevel, kTex2DUpload, 1, 2, 2, 1);
-                const MGPRespecifiedLevel named = MGPipeMakeRespecifiedLevel(drive.PointerTarget, drive.PointerLevel, 2, 2, 1);
-                MGPipeApplyResourceRespecify(perLevel, nullptr,
-                                             drive.HasPointer ? &named : nullptr);
+                const MGPRespecifiedLevel named =
+                    MGPipeMakeRespecifiedLevel(drive.PointerTarget, drive.PointerLevel, 2, 2, 1);
+                MGPipeApplyResourceRespecify(perLevel, nullptr, drive.HasPointer ? &named : nullptr);
             });
-            EXPECT_TRUE(DiedOfAbort(child))
-                << drive.What << ": " << DescribeStatus(child) << "; log: " << child.Log;
-            const std::string named =
-                "Fatal{PipeRespecifyScope} resource_respecify {slot=13, gen=2}";
+            EXPECT_TRUE(DiedOfAbort(child)) << drive.What << ": " << DescribeStatus(child) << "; log: " << child.Log;
+            const std::string named = "Fatal{PipeRespecifyScope} resource_respecify {slot=13, gen=2}";
             EXPECT_NE(child.Log.find(named), std::string::npos)
                 << drive.What << ": wanted \"" << named << "\"; log: " << child.Log;
-            EXPECT_NE(child.Log.find("declares a per-level respecify scope (target=258, level=1)"),
-                      std::string::npos)
+            EXPECT_NE(child.Log.find("declares a per-level respecify scope (target=258, level=1)"), std::string::npos)
                 << drive.What << ": the refusal must print the DECLARED range; log: " << child.Log;
             EXPECT_NE(child.Log.find(drive.Wanted), std::string::npos)
                 << drive.What << ": wanted \"" << drive.Wanted << "\"; log: " << child.Log;
@@ -1500,9 +1420,6 @@ namespace {
     // policed like every other: a slot outside the table's bound is Fatal{ProtocolCorruption}
     // and never a resize. Removing the bound turns this case into a multi-gigabyte allocation.
     TEST(ResourceEmit, ASlotOutsideTheRecordTablesBoundIsRefusedRatherThanAllocated) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
         ApplierGuard guard;
         // An ordinary slot is ordinary, and the table grows to it and no further.
         const MGPipeHandle ordinary{9, 1};
@@ -1532,7 +1449,6 @@ namespace {
                             "table's bound",
                             [&desc, blobBytes]() { MGPipeApplyCreateVertexElements(desc, blobBytes); });
         EXPECT_TRUE(MGPipeApplier().VertexElementsCsos.empty());
-#endif
     }
 
     // =====================================================================================
@@ -1541,13 +1457,12 @@ namespace {
     // The slot spaces of kinds Buffer, Texture and Renderbuffer are independent - the client
     // allocator is per kind - so one slot-indexed table would alias three live objects onto one
     // record. These cases are about the branch and nothing else: which table a call lands in,
-    // that the three do not see each other, and that a target or a kind the catalogue does not
+    // that the three do not see each other, and that a target or a kind the catalog does not
     // name is refused rather than routed to whichever table came first. The texture family's
-    // own behaviour (parameters, the sub-data validator, the pending-upload set) is in
+    // own behavior (parameters, the sub-data validator, the pending-upload set) is in
     // TextureEmitTest beside the emitter cases it belongs with.
     // =====================================================================================
 
-#if MOBILEGL_PIPE_PUSH
     MGPResourceDesc TargetedDesc(MGPipeHandle res, MGPipeResourceTarget target, Uint32 width, Uint32 glName) {
         MGPResourceDesc desc = BufferDesc(res, width, glName);
         desc.Target = static_cast<Uint8>(target);
@@ -1557,15 +1472,11 @@ namespace {
     MGPHandleOnly KindHandle(MGPipeHandle res, MGPipeKind kind) {
         return MGPHandleOnly{res, static_cast<Uint32>(kind), 0};
     }
-#endif
 
     // ONE SLOT NUMBER, THREE LIVE OBJECTS, THREE RECORDS. This is the case that fails the
     // instant the applier goes back to one table: every assertion below is about slot 7 being
     // three different things at once, which is exactly what the client allocator hands out.
     TEST(ResourceEmit, TheThreeResourceKindsKeepTheirOwnSlotSpaceAndDoNotSeeEachOther) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
         ApplierGuard guard;
         // The texture and renderbuffer rows below are P4a's, and P4a's belt declines those on a
         // backend that consumes none of them (ID-39) - so this case says which arm it is about.
@@ -1593,8 +1504,7 @@ namespace {
 
         // A renderbuffer restorage is the publication D-D2 asks for: the frontend raises no
         // version for it, so the emission IS the notice, and the applier holds the new extent.
-        MGPipeApplyResourceRespecify(TargetedDesc(shared, MGPipeResourceTarget::Renderbuffer, 1024, 33),
-                                     nullptr);
+        MGPipeApplyResourceRespecify(TargetedDesc(shared, MGPipeResourceTarget::Renderbuffer, 1024, 33), nullptr);
         EXPECT_EQ(MGPipeApplier().RenderbufferResources[7].Desc.Width, 1024u);
         EXPECT_EQ(MGPipeApplier().RenderbufferResources[7].Serial, 1u);
 
@@ -1605,7 +1515,6 @@ namespace {
         EXPECT_TRUE(MGPipeApplier().Resources[7].Live) << "a texture destroy dropped the buffer's record";
         EXPECT_TRUE(MGPipeApplier().RenderbufferResources[7].Live);
         EXPECT_EQ(MGPipeApplier().RefusedResourceCalls, 0u);
-#endif
     }
 
     // ID-39: THE APPLIER'S HALF OF THE "NO CONSUMER" RULE, over every P4a-family entry point.
@@ -1629,9 +1538,6 @@ namespace {
     // THE DEATH PATHS ARE DELIBERATELY NOT IN THE LIST and the second half of the case says so:
     // a destroy is idempotent cleanup that must keep working whatever the registration did.
     TEST(ResourceEmit, EveryP4aFamilyEntryPointDeclinesWhenNoBackendRegisteredTheConsumer) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
         ApplierGuard guard; // leaves the table UNREGISTERED, which is this half's whole point
         ASSERT_EQ(MGPipeGetResourceOps(), nullptr);
 
@@ -1679,8 +1585,7 @@ namespace {
 
         // ---- with no consumer: every one of them declines, and NOTHING is stored ----
         EXPECT_FALSE(MGPipeApplyResourceCreate(TargetedDesc(texture, MGPipeResourceTarget::Tex2D, 0, 22)));
-        EXPECT_FALSE(
-            MGPipeApplyResourceRespecify(TargetedDesc(texture, MGPipeResourceTarget::Tex2D, 64, 22), nullptr));
+        EXPECT_FALSE(MGPipeApplyResourceRespecify(TargetedDesc(texture, MGPipeResourceTarget::Tex2D, 64, 22), nullptr));
         EXPECT_FALSE(MGPipeApplyResourceSubData(upload, nullptr));
         MGPipeApplySetTextureParams(params);
         MGPipeApplySetFramebufferState(fboState);
@@ -1731,18 +1636,17 @@ namespace {
         EXPECT_TRUE(MGPipeHandleIsNull(MGPipeApplier().BoundShaderCso));
         EXPECT_TRUE(MGPipeHandleIsNull(MGPipeApplier().DrawProgram));
         EXPECT_TRUE(MGPipeHandleIsNull(MGPipeApplier().DispatchProgram));
-        EXPECT_TRUE(MGPipeHandleIsNull(
-            MGPipeApplier().BoundFramebuffer[static_cast<SizeT>(MGPipeFramebufferTarget::Draw)]));
+        EXPECT_TRUE(
+            MGPipeHandleIsNull(MGPipeApplier().BoundFramebuffer[static_cast<SizeT>(MGPipeFramebufferTarget::Draw)]));
 
         // ---- and with one, every one of them lands. Same records, same order ----
         {
             ScopedResourceOps consumer;
             const Uint64 refusalsBefore = MGPipeApplier().RefusedNoConsumer;
 
+            EXPECT_TRUE(MGPipeApplyResourceCreate(TargetedDesc(texture, MGPipeResourceTarget::Tex2D, 0, 22)));
             EXPECT_TRUE(
-                MGPipeApplyResourceCreate(TargetedDesc(texture, MGPipeResourceTarget::Tex2D, 0, 22)));
-            EXPECT_TRUE(MGPipeApplyResourceRespecify(
-                TargetedDesc(texture, MGPipeResourceTarget::Tex2D, 64, 22), nullptr));
+                MGPipeApplyResourceRespecify(TargetedDesc(texture, MGPipeResourceTarget::Tex2D, 64, 22), nullptr));
             MGPipeApplySetTextureParams(params);
             MGPipeApplySetFramebufferState(fboState);
             MGPipeApplyCreateSamplerState(samplerDesc, &samplerParams);
@@ -1763,8 +1667,7 @@ namespace {
             EXPECT_EQ(MGPipeApplier().TextureResources[7].Params.BuiltinSampler, cso);
             ASSERT_GT(MGPipeApplier().FramebufferRecords.size(), 4u);
             EXPECT_TRUE(MGPipeApplier().FramebufferRecords[4].Live);
-            EXPECT_EQ(MGPipeApplier().BoundFramebuffer[static_cast<SizeT>(MGPipeFramebufferTarget::Draw)],
-                      fbo);
+            EXPECT_EQ(MGPipeApplier().BoundFramebuffer[static_cast<SizeT>(MGPipeFramebufferTarget::Draw)], fbo);
             ASSERT_GT(MGPipeApplier().SamplerCsos.size(), 9u);
             EXPECT_TRUE(MGPipeApplier().SamplerCsos[9].Live);
             ASSERT_GT(MGPipeApplier().SamplerViewCsos.size(), 9u);
@@ -1794,16 +1697,12 @@ namespace {
             EXPECT_FALSE(MGPipeApplier().ShaderCsos[9].Live);
             EXPECT_FALSE(MGPipeApplier().TextureResources[7].Live);
         }
-#endif
     }
 
     // Neither branch may fall through to a table it was not named. A target or a kind outside
-    // the catalogue would otherwise land in whichever table the code happened to reach first,
+    // the catalog would otherwise land in whichever table the code happened to reach first,
     // and destroy a live object of a kind the call was never about.
-    TEST(ResourceEmit, AResourceTargetOrKindTheCatalogueDoesNotNameIsRefusedRatherThanRouted) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
+    TEST(ResourceEmit, AResourceTargetOrKindTheCatalogDoesNotNameIsRefusedRatherThanRouted) {
         ApplierGuard guard;
         const MGPipeHandle res{5, 1};
 
@@ -1840,7 +1739,6 @@ namespace {
 
         EXPECT_EQ(MGPipeApplier().RefusedResourceCalls, 0u)
             << "a corrupt record is not a dropped call and must not be counted as one";
-#endif
     }
 
     // A texture's resource calls reach NO backend function pointer, and that is the structural
@@ -1848,9 +1746,6 @@ namespace {
     // dispatches at GL-call time today, so the record IS the publication. A spy table that saw
     // one of them would mean P4a had grown an op-table path nobody designed.
     TEST(ResourceEmit, NoTextureOrRenderbufferResourceCallReachesTheBackendOpTable) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
         ApplierGuard guard;
         g_spy = SpyState{};
         MGPipeSetResourceOps(&kSpyOps);
@@ -1861,8 +1756,7 @@ namespace {
         MGPipeApplyResourceCreate(TargetedDesc(texture, MGPipeResourceTarget::Tex2D, 0, 55));
         MGPipeApplyResourceRespecify(TargetedDesc(texture, MGPipeResourceTarget::Tex2D, 8, 55), nullptr);
         MGPipeApplyResourceCreate(TargetedDesc(renderbuffer, MGPipeResourceTarget::Renderbuffer, 0, 66));
-        MGPipeApplyResourceRespecify(TargetedDesc(renderbuffer, MGPipeResourceTarget::Renderbuffer, 8, 66),
-                                     nullptr);
+        MGPipeApplyResourceRespecify(TargetedDesc(renderbuffer, MGPipeResourceTarget::Renderbuffer, 8, 66), nullptr);
         MGPSubData upload{};
         upload.Res = texture;
         upload.Target = static_cast<Uint16>(MGPipeResourceTarget::Tex2D);
@@ -1887,29 +1781,8 @@ namespace {
         EXPECT_EQ(g_spy.Respecifies, 1u);
         EXPECT_EQ(g_spy.SubDatas, 1u);
         EXPECT_EQ(g_spy.Destroys, 1u);
-#endif
     }
 
-#if !MOBILEGL_PIPE_PUSH
-    // G2 REQUIRES THE PULL AND PUSH ctest NAME SETS TO BE IDENTICAL, name for name, so a
-    // push-only case cannot be ABSENT from a pull build - it has to be there and SKIP. This
-    // list declares exactly the suite.name pairs the push build gets from the real cases
-    // below, the shape PipeInputsTest and TrackerTest established for the same reason.
-#define MGL_RESOURCE_EMIT_TEST_LIST(X)                                                             \
-    X(ResourceEmit, EveryBufferTargetSetsItsBindMaskBit)                                            \
-    X(ResourceEmit, ABindMaskBitIsStickyAcrossARespecifyThatDoesNotRebind)                          \
-    X(ResourceEmit, ADestroyedBufferReleasesItsSlotAndAStaleHandleResolvesToNothing)                \
-    X(ResourceEmit, AWholeBufferSubDataBeyondTheRecordBoundIsSplitIntoContiguousRecords)         \
-    X(ResourceEmit, ABufferCreatedBeforeAMakeCurrentStillLandsItsSubDataAfterOne)                \
-    X(ResourceEmit, ADrawTimeIndexBindingPublishesElementArrayEvenWhenTheRespecifyCannotSeeIt)   \
-    X(ResourceEmit, ADestroyFollowsTheCreateEvenIfTheOpTableWasUnregisteredMeanwhile)            \
-    X(ResourceEmit, ARespecifyPublishesTheCreateAHandleNeverGot)
-
-#define MGL_DECLARE_PULL_SKIP(Suite, Name)                                                         \
-    TEST(Suite, Name) { GTEST_SKIP() << "compiled only under MOBILEGL_PIPE_PUSH"; }
-    MGL_RESOURCE_EMIT_TEST_LIST(MGL_DECLARE_PULL_SKIP)
-#undef MGL_DECLARE_PULL_SKIP
-#else
     using GLContext = MG_State::GLState::GLContext;
     using MG_State::GLState::BufferObject;
 
@@ -1929,7 +1802,7 @@ namespace {
             m_previousPush = MG_Config::Features.PipePush;
             MG_Config::Features.PipePush |= kMGPipeSubsystemResources;
             MGPipeSetResourceOps(&m_ops);
-            m_previousContext = Move(MG_State::pGLContext);
+            m_previousContext = MG_State::pGLContext.Take();
             MG_State::pGLContext = MakeUnique<GLContext>();
         }
         ~PushArm() {
@@ -1946,12 +1819,16 @@ namespace {
 
         MGPipeResourceOps m_ops{};
         Uint64 m_previousPush = 0;
-        UniquePtr<GLContext> m_previousContext;
+        SharedPtr<GLContext> m_previousContext;
     };
 
-    GLContext& Ctx() { return *MG_State::pGLContext; }
+    GLContext& Ctx() {
+        return *MG_State::pGLContext;
+    }
 
-    const SharedPtr<BufferObject>& MakeBuffer(Uint name) { return Ctx().CreateBufferObject(name); }
+    const SharedPtr<BufferObject>& MakeBuffer(Uint name) {
+        return Ctx().CreateBufferObject(name);
+    }
 
     // Bind `buffer` to `target` the way the GL entry point for that target does. The index
     // target is the BOUND VAO's element slot, not one of BufferState's, which is why it
@@ -1985,23 +1862,23 @@ namespace {
     Uint32 LiteralBindMaskFor(BufferTarget target) {
         switch (target) {
         case BufferTarget::Vertex:
-            return 1u << 0;                        // VERTEX
+            return 1u << 0; // VERTEX
         case BufferTarget::Index:
-            return (1u << 1) | (1u << 11);         // INDEX | ELEMENT_ARRAY
+            return (1u << 1) | (1u << 11); // INDEX | ELEMENT_ARRAY
         case BufferTarget::Uniform:
-            return 1u << 2;                        // CONSTANT
+            return 1u << 2; // CONSTANT
         case BufferTarget::ShaderStorage:
-            return 1u << 3;                        // SHADER_BUFFER
+            return 1u << 3; // SHADER_BUFFER
         case BufferTarget::DispatchIndirect:
         case BufferTarget::DrawIndirect:
         case BufferTarget::Parameter:
-            return 1u << 4;                        // INDIRECT
+            return 1u << 4; // INDIRECT
         case BufferTarget::Texture:
-            return 1u << 5;                        // SAMPLER
+            return 1u << 5; // SAMPLER
         case BufferTarget::TransformFeedback:
-            return 1u << 9;                        // STREAM_OUTPUT
+            return 1u << 9; // STREAM_OUTPUT
         case BufferTarget::AtomicCounter:
-            return 1u << 10;                       // ATOMIC
+            return 1u << 10; // ATOMIC
         case BufferTarget::CopyRead:
         case BufferTarget::CopyWrite:
         case BufferTarget::PixelPack:
@@ -2009,7 +1886,7 @@ namespace {
         case BufferTarget::Query:
         case BufferTarget::BufferTargetCount:
         case BufferTarget::Unknown:
-            return 0u;                             // transfer and query targets bind nothing
+            return 0u; // transfer and query targets bind nothing
         }
         return 0xFFFFFFFFu;
     }
@@ -2020,7 +1897,7 @@ namespace {
     //
     // Every enumerator, one fresh buffer each, so the assertion is an EQUALITY rather than a
     // "has the bit": a target that maps to no bit at all (the transfer and query targets)
-    // must leave the mask empty, and a table row that leaked a neighbour's bit fails here.
+    // must leave the mask empty, and a table row that leaked a neighbor's bit fails here.
     //
     // ON CREATE the mask is necessarily empty and that is not a gap in the test: the create
     // is emitted from the buffer object's CONSTRUCTOR, and nothing can be bound to an object
@@ -2234,8 +2111,8 @@ namespace {
         // The same refusal through the reachable cap, which is what a transport will hit
         // first: a range whose later pieces cross the offset cap is refused whole.
         pieces.clear();
-        EXPECT_FALSE(MGPipeForEachSubDataRecordRange(kMGPipeSubDataMaxRecordOffset - kSegment,
-                                                     kSegment * 4, collect, kSegment));
+        EXPECT_FALSE(
+            MGPipeForEachSubDataRecordRange(kMGPipeSubDataMaxRecordOffset - kSegment, kSegment * 4, collect, kSegment));
         EXPECT_TRUE(pieces.empty());
     }
 
@@ -2244,7 +2121,7 @@ namespace {
     // is what PipeFill.cpp's two content walks pass - because the record's own 2^32-1 bound is
     // not the one a real upload meets first. One piece's bytes are staged WHOLE in SEG_STAGE, a
     // linear arena, and a blob larger than that arena is Fatal{RingOverrun, "SEG_STAGE"} at the
-    // encoder rather than a split (PipeWireCodec.cpp:856-864); measured on the CI traces, where
+    // encoder rather than a split (PipeWireEncoder::StageAllocate); measured on the CI traces, where
     // a 128 MiB arena's whole-buffer follow-up against a 32 MiB segment aborted there.
     //
     // A UNIT PROCESS HAS NO SESSION, so the live answer is 0 - "nothing to fit, keep the
@@ -2252,9 +2129,7 @@ namespace {
     // away. What makes the split reachable in a real lane is the clamp, and the clamp is a pure
     // function of the segment's size, which is what the walk below is driven at.
     TEST(ResourceEmit, AWideBufferSubDataSplitsAtTheStageChunkBytes) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#elif !MOBILEGL_BUILD_DISAGGREGATED
+#if !MOBILEGL_BUILD_DISAGGREGATED
         GTEST_SKIP() << "there is no stage segment to size a content chunk against without the "
                         "transport built in";
 #else
@@ -2263,7 +2138,7 @@ namespace {
                "bound rather than invent a cap";
         EXPECT_EQ(MG_Remote::Client::MGPipeStageChunkBytesFor(0), 0u);
 
-        // SessionRings.h:89's default segment, and the three shapes the clamp has to get right:
+        // SessionSegmentSizes::StageBytes' default segment, and the three shapes the clamp has to get right:
         // an ordinary arena, a segment below the floor, and a segment equal to it.
         constexpr Uint64 kStage = 32ull * 1024ull * 1024ull;
         constexpr Uint64 kChunk = kStage / 4;
@@ -2276,8 +2151,7 @@ namespace {
         std::vector<std::pair<Uint64, Uint64>> pieces;
         const auto collect = [&](Uint64 at, Uint64 length) { pieces.emplace_back(at, length); };
         const auto checkCoverage = [&](Uint64 whole, Uint64 cap) {
-            EXPECT_GE(pieces.size(), 4u) << "a range of " << whole << " bytes was not cut at a "
-                                         << cap << " byte cap";
+            EXPECT_GE(pieces.size(), 4u) << "a range of " << whole << " bytes was not cut at a " << cap << " byte cap";
             Uint64 covered = 0;
             Uint64 expectedAt = 0;
             for (const auto& piece : pieces) {
@@ -2289,8 +2163,8 @@ namespace {
                 // And every piece the walk produced has to be encodable by the record builder -
                 // a piece the box refuses is a record the applier's bounds gate would abort on.
                 MGPSubData record{};
-                EXPECT_TRUE(MGPipeBuildSubDataRecord(MGPipeHandle{1, 1}, piece.first, piece.second,
-                                                     record, /*verbatimShadow=*/true))
+                EXPECT_TRUE(MGPipeBuildSubDataRecord(MGPipeHandle{1, 1}, piece.first, piece.second, record,
+                                                     /*verbatimShadow=*/true))
                     << "a piece the splitter produced does not fit one record";
                 EXPECT_EQ(MGPipeSubDataBufferOffset(record), piece.first);
                 EXPECT_EQ(MGPipeSubDataBufferSize(record), piece.second);
@@ -2298,7 +2172,7 @@ namespace {
             EXPECT_EQ(covered, whole) << "the split covered the range more or less than exactly once";
         };
 
-        // Three chunks and a remainder: the smallest range that says the cap is being honoured
+        // Three chunks and a remainder: the smallest range that says the cap is being honored
         // rather than the record's own bound - and at that bound the same range is ONE record,
         // so what cuts it below is the stage chunk and nothing else.
         constexpr Uint64 kThreeChunks = kChunk * 3 + 7;
@@ -2336,7 +2210,7 @@ namespace {
     // are bytes to carry: MappedData() answers a NON-NULL pointer for a zero-byte store
     // (PipeResource.h:140-143 reserves one byte whatever the size). Reading it alone is what
     // sent this call down the split arm's respecify(nullptr)-plus-follow-up shape, whose walk
-    // emits NOTHING for a zero-length range (ResourceTracker.h:253), so the self-check that
+    // emits NOTHING for a zero-length range (MGPipeForEachSubDataRecordRange), so the self-check that
     // exists to prove the content followed aborted by name:
     //     Fatal{InitialBytesNotCarried, "resource_respecify"} ... 0 bytes
     // measured on the first glBufferData(target, 0, NULL, ...) of the bsl-esc-menu trace.
@@ -2351,9 +2225,7 @@ namespace {
     // aborts its own binary reports nothing. The child's three observations come back through a
     // probe file rather than through gtest, whose state a forked child must not be trusted with.
     TEST(ResourceEmit, AZeroByteRespecifyDefinesTheStoreAndCarriesNoContent) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#elif !MOBILEGL_BUILD_DISAGGREGATED
+#if !MOBILEGL_BUILD_DISAGGREGATED
         GTEST_SKIP() << "the arm that reads MappedData() as 'bytes to carry' is the split one; "
                         "without the transport the respecify has no follow-up to get wrong";
 #elif !MGTEST_HAVE_FORK
@@ -2376,8 +2248,7 @@ namespace {
             MG_Pipe::MGPCaps caps{};
             caps.CallMask = MG_Remote::MGCapsConsumerBits(MG_Pipe::kMGPipeSubsystemResources);
             MG_Remote::Client::CapsMirrorInstance().Adopt(caps, MG_Backend::FormatCapabilityCache{},
-                                                          MobileGL::RendererInfo{}, String{},
-                                                          BackendType::DirectGLES);
+                                                          MobileGL::RendererInfo{}, String{}, BackendType::DirectGLES);
             // The spy IS the applier's consumer here, so "no resource_subdata followed" is
             // counted rather than inferred from a missing log line.
             g_spy = SpyState{};
@@ -2457,8 +2328,7 @@ namespace {
             << "the first write after a make-current moved no serial - it was dropped";
         EXPECT_EQ(MGPipeApplier().RefusedResourceCalls, 0u)
             << "the write was refused because the applier had no record for it";
-        EXPECT_EQ(tracker.CreateCount(), 1u)
-            << "the client re-published a create for a record the applier still had";
+        EXPECT_EQ(tracker.CreateCount(), 1u) << "the client re-published a create for a record the applier still had";
     }
 
     // THE DSA HOLE, which is what makes the sampled mask insufficient on its own: an element
@@ -2481,8 +2351,7 @@ namespace {
         // The negative control FIRST, so the assertion below cannot pass because the bit is
         // set for everything: a respecify with nothing bound publishes an empty mask.
         indices->Respecify(64, nullptr);
-        ASSERT_EQ(tracker.LastDesc().BindMask, 0u)
-            << "a respecify with no binding at all published one";
+        ASSERT_EQ(tracker.LastDesc().BindMask, 0u) << "a respecify with no binding at all published one";
 
         // Bind, draw, unbind - the transient the sampler cannot see afterwards.
         Ctx().GetBoundVertexArray()->GetIndexBufferBindingSlot().Bind(indices);
@@ -2592,7 +2461,6 @@ namespace {
         EXPECT_EQ(RecordOf(handle.Slot).Desc.Width, 512u);
         EXPECT_EQ(MGPipeApplier().RefusedResourceCalls, refusalsBefore);
     }
-#endif // MOBILEGL_PIPE_PUSH
 } // namespace
 
 int main(int argc, char** argv) {

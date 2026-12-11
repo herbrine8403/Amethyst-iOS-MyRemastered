@@ -81,10 +81,11 @@ namespace MobileGL::MG_Backend {
         // DirectGLES consumes all thirteen migrated families (P2's 0..6, P3a's 7..8, P4a's
         // 9..12): it registers the resource op table in Initialize()
         // (BackendObject_DirectGLES.cpp:849) and reads every other family out of gPipeInputs.
-        // DirectVulkan registers NO resource ops - MGPipeSetResourceOps has exactly one caller
-        // in the whole tree and it is Managers.cpp:2594 - so bit 7 is CLEAR for it, which is
-        // the same fact ObjectSubsystemControlScenario already pins from the client side.
-        // P5e (MG_Remote/CONTRACT-P5E.md §6.2). THE ONE CONSTANT THE WHOLE PHASE HANGS ON.
+        // DirectVulkan registers its wire resource op table off monolith only
+        // (VkBufferManager::RegisterWireResourceOps, VkBufferManager.cpp): under a transport it
+        // owns buffer stores and claims bit 7 (the P4a mask, see ConsumedSubsystemsFor below);
+        // under monolith it registers none and its buffers keep the legacy BufferBackendOps path.
+        // P5e (§6.2). THE ONE CONSTANT THE WHOLE PHASE HANGS ON.
         //
         // kCapRunAheadApply says "this server applies an unbarriered record without reading
         // client memory". That is only true once EVERY per-draw family reads records instead
@@ -107,10 +108,12 @@ namespace MobileGL::MG_Backend {
         // itself establish run-ahead readiness: that has its separate gate below.
         Uint64 ConsumedSubsystemsFor(BackendType type) {
             switch (type) {
-            case BackendType::DirectGLES: return MG_Pipe::kMGPipeSubsystemsMigratedAtP5e;
+            case BackendType::DirectGLES:
+                return MG_Pipe::kMGPipeSubsystemsMigratedAtP5e;
             case BackendType::DirectVulkan:
                 return MG_Pipe::kMGPipeSubsystemsMigratedAtP4a | MG_Pipe::kMGPipeSubsystemBufferBindings;
-            default: return 0;
+            default:
+                return 0;
             }
         }
 
@@ -148,7 +151,7 @@ namespace MobileGL::MG_Backend {
         // question could never notice the swap - only the pointer can.
         const MG_Pipe::MGPipeResourceOps* g_resourceOpsAtStep2 = nullptr;
 
-        // The single hook (ARCHITECTURE.md:29). Returns false when the split could not be
+        // The single hook (ARCHITECTURE.md §1.3). Returns false when the split could not be
         // brought up, and the caller then REFUSES TO CONTINUE rather than falling back to the
         // switch below - a fallback here is "the split lane ran monolith and went green".
         // Steps 1 and 2 of the split bring-up: the server role's private backend
@@ -185,9 +188,9 @@ namespace MobileGL::MG_Backend {
             // ZERO IS THE EXPLICIT ANSWER FOR P5, not an omission (ServerSession.h's block):
             // every optional capability bit belongs to the package that owns its question, and
             // withholding one leaves the legacy path running, which is the safe direction.
-            // kCapNeedsHostIndexBytes and kCapNeedsHostUboBytes must be 0 for the whole of P5
-            // by ruling - they are the only two things that ask for an MGHostSpan, and 0 is
-            // what keeps every one of them out of the first IPC frame (contract table 0).
+            // kCapNeedsHostIndexBytes, kCapNeedsHostUboBytes and kCapViewportArray are RESERVED
+            // (P8-F) and never set here: the first two are the only things that ask for an
+            // MGHostSpan, and 0 keeps every one of them off the wire (contract table 0).
             //
             // P5b t2 (CONTRACT-P5B.md §6.5) PUBLISHES THE ONE BIT P5b ADDS, and this is the
             // only place that can: the question kCapBackendOwnsXfbCapture answers is "does the
@@ -200,8 +203,7 @@ namespace MobileGL::MG_Backend {
             // MGL_BACKEND_SLOT_CAP at GL_Drawing.cpp's FixupGsStripCaptureOrder.
             Uint64 capBits = 0;
             if (const MG_Backend::BackendObject* serverBackend = loop.Backend();
-                serverBackend != nullptr &&
-                serverBackend->GetBackendFunctions().GL.EndTransformFeedback != nullptr) {
+                serverBackend != nullptr && serverBackend->GetBackendFunctions().GL.EndTransformFeedback != nullptr) {
                 capBits |= MG_Pipe::kCapBackendOwnsXfbCapture;
             }
             if (const auto* backend = loop.Backend()) {
@@ -209,14 +211,13 @@ namespace MobileGL::MG_Backend {
                 // The query owner publishes only complete native query/reply paths.
                 // Timer hardware support is refreshed when caps are published after
                 // make-current; no CPU primitive-accounting preference is advertised.
-                if (gl.IsQueryResultAvailable && gl.GetQueryResult64 && gl.DeleteBackendQuery &&
-                    gl.FenceSync && gl.ClientWaitSync && gl.DeleteSync) {
+                if (gl.IsQueryResultAvailable && gl.GetQueryResult64 && gl.DeleteBackendQuery && gl.FenceSync &&
+                    gl.ClientWaitSync && gl.DeleteSync) {
                     if (gl.BeginXfbPrimitivesQuery && gl.EndXfbPrimitivesQuery)
                         capBits |= MG_Pipe::kCapXfbPrimitivesQuery;
-                    if (gl.BeginOcclusionQuery && gl.EndOcclusionQuery)
-                        capBits |= MG_Pipe::kCapOcclusionQuery;
-                    if (gl.IsTimerQuerySupported && gl.BeginTimeElapsedQuery &&
-                        gl.EndTimeElapsedQuery && gl.QueryCounterTimestamp)
+                    if (gl.BeginOcclusionQuery && gl.EndOcclusionQuery) capBits |= MG_Pipe::kCapOcclusionQuery;
+                    if (gl.IsTimerQuerySupported && gl.BeginTimeElapsedQuery && gl.EndTimeElapsedQuery &&
+                        gl.QueryCounterTimestamp)
                         capBits |= MG_Pipe::kCapTimerQuery;
                 }
             }
@@ -239,7 +240,7 @@ namespace MobileGL::MG_Backend {
             // a bit derived from `ActiveBackendType == ...` would keep claiming the capability
             // for a build, a flavour or a future backend whose table does not carry the arm -
             // which is exactly how 66 uploads were lost to a consumer bit that nobody could
-            // have honoured. `g_resourceOpsAtStep2` is the pointer this function just pinned,
+            // have honored. `g_resourceOpsAtStep2` is the pointer this function just pinned,
             // and step 5 already refuses a run where that pointer was swapped underneath us, so
             // reading the arm off it means the published bit and the table that has to answer
             // for it cannot come apart.
@@ -249,14 +250,15 @@ namespace MobileGL::MG_Backend {
             // Each backend has an independent implementation-readiness gate.
             // The runtime RunAhead knob can decline the feature, never create it.
             const Bool runAheadReady = MG_Config::ActiveBackendType == BackendType::DirectVulkan
-                ? kMGPipeMagmaRunAheadReady : kMGPipeP5eRunAheadReady;
+                                           ? kMGPipeMagmaRunAheadReady
+                                           : kMGPipeP5eRunAheadReady;
             capBits |= MG_Pipe::MGPipeRunAheadCapBitsFor(MG_Config::ActiveBackendType, runAheadReady);
             session.SetCapabilityBits(capBits);
             session.SetBackend(loop.Backend());
             return true;
         }
 
-        // The single hook (ARCHITECTURE.md:29) for the INPROC shape: both roles in
+        // The single hook (ARCHITECTURE.md §1.3) for the INPROC shape: both roles in
         // this process. The spawn shape runs InitServerRoleCommon in the child and
         // the client half here.
         Bool InitSplitRoles() {
@@ -337,27 +339,27 @@ namespace MobileGL::MG_Backend {
             // step-5 re-run's ability to catch a table REPLACED between accept and here, and
             // that is a question about one address space; it cannot be asked across two.
             if (MG_Config::Transport != MG_Config::TransportMode::Spawn) {
-            // m-6, re-worded per review v2 N-8. The honesty cross-check runs a SECOND time, now
-            // that step 4's pActiveBackendObject (the client's BackendObject_Remote) exists and
-            // its Initialize() has run inside InitSpecificBackendLibs. What the re-run CAN catch
-            // is a table that was REMOVED between step 2 and here (the claim would then be a lie
-            // again). What it cannot catch - and its first comment claimed it could - is a client
-            // object that REGISTERED a table of its own: that leaves "is a table registered"
-            // true. Only the pointer tells those apart, so the table is compared against the one
-            // step 2 saw and a swap is refused by name: the applier would otherwise dispatch the
-            // server's resource records into the CLIENT object's table under its feet.
-            AssertConsumerMaskIsHonest(ConsumedSubsystemsFor(MG_Config::ActiveBackendType));
-            if (MG_Pipe::MGPipeGetResourceOps() != g_resourceOpsAtStep2) {
-                MGLOG_F("MGPipe: Fatal{ConsumerMaskLie, \"resource ops table replaced\"} - the "
-                        "resource op table MGPipeGetResourceOps() answers with is not the one the "
-                        "server's backend registered at step 1 (%p now, %p then). Something between "
-                        "ServerSession::Accept and the client object's Initialize() registered its "
-                        "own table, and the applier would dispatch every resource record into it. A "
-                        "mask is a statement about the server's backend, and so is the table",
-                        static_cast<const void*>(MG_Pipe::MGPipeGetResourceOps()),
-                        static_cast<const void*>(g_resourceOpsAtStep2));
-                std::abort();
-            }
+                // m-6, re-worded per review v2 N-8. The honesty cross-check runs a SECOND time, now
+                // that step 4's pActiveBackendObject (the client's BackendObject_Remote) exists and
+                // its Initialize() has run inside InitSpecificBackendLibs. What the re-run CAN catch
+                // is a table that was REMOVED between step 2 and here (the claim would then be a lie
+                // again). What it cannot catch - and its first comment claimed it could - is a client
+                // object that REGISTERED a table of its own: that leaves "is a table registered"
+                // true. Only the pointer tells those apart, so the table is compared against the one
+                // step 2 saw and a swap is refused by name: the applier would otherwise dispatch the
+                // server's resource records into the CLIENT object's table under its feet.
+                AssertConsumerMaskIsHonest(ConsumedSubsystemsFor(MG_Config::ActiveBackendType));
+                if (MG_Pipe::MGPipeGetResourceOps() != g_resourceOpsAtStep2) {
+                    MGLOG_F("MGPipe: Fatal{ConsumerMaskLie, \"resource ops table replaced\"} - the "
+                            "resource op table MGPipeGetResourceOps() answers with is not the one the "
+                            "server's backend registered at step 1 (%p now, %p then). Something between "
+                            "ServerSession::Accept and the client object's Initialize() registered its "
+                            "own table, and the applier would dispatch every resource record into it. A "
+                            "mask is a statement about the server's backend, and so is the table",
+                            static_cast<const void*>(MG_Pipe::MGPipeGetResourceOps()),
+                            static_cast<const void*>(g_resourceOpsAtStep2));
+                    std::abort();
+                }
             }
             LogBackendInfo();
         }
@@ -410,7 +412,9 @@ namespace MobileGL::MG_Backend {
     // it: 2 symbols added, 1 removed, .text +16 bytes. The pull build's identity
     // is byte-for-byte, and "it returns false there" is not the same as "it is
     // not there".
-    Bool InitServerRoleForSpawn() { return InitServerRoleCommon(); }
+    Bool InitServerRoleForSpawn() {
+        return InitServerRoleCommon();
+    }
 #endif
 
     void Init() {

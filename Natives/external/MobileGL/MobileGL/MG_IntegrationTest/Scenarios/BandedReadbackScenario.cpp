@@ -58,8 +58,7 @@ namespace MGITest {
 
         // A texel that names its own position, so a misplaced band cannot match.
         std::array<GLubyte, 4> PatternRgba8(int x, int y) {
-            return {static_cast<GLubyte>(x & 0xFF),
-                    static_cast<GLubyte>(((x >> 8) & 0x0F) | (((y >> 8) & 0x0F) << 4)),
+            return {static_cast<GLubyte>(x & 0xFF), static_cast<GLubyte>(((x >> 8) & 0x0F) | (((y >> 8) & 0x0F) << 4)),
                     static_cast<GLubyte>(y & 0xFF), static_cast<GLubyte>((x * 3 + y * 5) & 0xFF)};
         }
 
@@ -115,8 +114,10 @@ namespace MGITest {
                 if (m_pbo != 0) glDeleteBuffers(1, &m_pbo);
                 glBindFramebuffer(GL_FRAMEBUFFER, 0);
                 if (m_fbo != 0) glDeleteFramebuffers(1, &m_fbo);
-                for (GLuint texture : m_textures) glDeleteTextures(1, &texture);
-                for (GLuint renderbuffer : m_renderbuffers) glDeleteRenderbuffers(1, &renderbuffer);
+                for (GLuint texture : m_textures)
+                    glDeleteTextures(1, &texture);
+                for (GLuint renderbuffer : m_renderbuffers)
+                    glDeleteRenderbuffers(1, &renderbuffer);
                 m_pbo = 0;
                 m_fbo = 0;
                 m_textures.clear();
@@ -135,8 +136,7 @@ namespace MGITest {
             }
 
             static void DrainErrors() {
-                for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i) {
-                }
+                for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; ++i) {}
             }
 
             // A texture holding the position pattern, attached as COLOR_ATTACHMENT0 and read.
@@ -203,7 +203,7 @@ namespace MGITest {
     // THE CTS SHAPE, byte for byte: KHR-GL46.direct_state_access.renderbuffers_storage reads a
     // 256x512 RGBA32F renderbuffer as GL_RGBA/GL_FLOAT - 2,097,152 bytes, sixteen more than a slot.
     // A renderbuffer cannot be uploaded, so it is painted with scissored clears: 16 row stripes x 2
-    // column halves, each its own colour (every value a multiple of 1/32, exact in float and inside
+    // column halves, each its own color (every value a multiple of 1/32, exact in float and inside
     // [0, 1] so no backend's clamping can move it). The last band is the single top row.
     TEST_F(BandedReadbackScenario, RenderbufferReadOfExactlyTwoMiBIsBandedNotRefused) {
         if (!Ready()) return;
@@ -221,7 +221,7 @@ namespace MGITest {
         glReadBuffer(GL_COLOR_ATTACHMENT0);
         ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
 
-        auto stripeColour = [](int x, int y) {
+        auto stripeColor = [](int x, int y) {
             const int stripe = y / 32;
             const int half = x / 128;
             return std::array<GLfloat, 4>{static_cast<GLfloat>(stripe) / 16.0f, static_cast<GLfloat>(half),
@@ -231,9 +231,9 @@ namespace MGITest {
         glEnable(GL_SCISSOR_TEST);
         for (int stripe = 0; stripe < kHeight / 32; ++stripe) {
             for (int half = 0; half < 2; ++half) {
-                const auto colour = stripeColour(half * 128, stripe * 32);
+                const auto color = stripeColor(half * 128, stripe * 32);
                 glScissor(half * 128, stripe * 32, 128, 32);
-                glClearColor(colour[0], colour[1], colour[2], colour[3]);
+                glClearColor(color[0], color[1], color[2], color[3]);
                 glClear(GL_COLOR_BUFFER_BIT);
             }
         }
@@ -247,12 +247,11 @@ namespace MGITest {
         std::string first;
         for (int y = 0; y < kHeight; ++y) {
             for (int x = 0; x < kWidth; ++x) {
-                const auto expected = stripeColour(x, y);
+                const auto expected = stripeColor(x, y);
                 const GLfloat* got = pixels.data() + (static_cast<std::size_t>(y) * kWidth + x) * 4;
                 if (std::memcmp(got, expected.data(), sizeof(expected)) != 0 && bad++ == 0) {
-                    first = "(" + std::to_string(x) + "," + std::to_string(y) + ") = " + std::to_string(got[0]) +
-                            "," + std::to_string(got[1]) + "," + std::to_string(got[2]) + "," +
-                            std::to_string(got[3]);
+                    first = "(" + std::to_string(x) + "," + std::to_string(y) + ") = " + std::to_string(got[0]) + "," +
+                            std::to_string(got[1]) + "," + std::to_string(got[2]) + "," + std::to_string(got[3]);
                 }
             }
         }
@@ -279,7 +278,7 @@ namespace MGITest {
     // offset box so every band's own box origin is exercised as well. PACK_ALIGNMENT 8 with an odd
     // ROW_LENGTH pads every row, SKIP_ROWS / SKIP_PIXELS move the first byte - and the bytes GL does
     // NOT name must keep their sentinel, which is what a band scattered on the wrong stride breaks.
-    TEST_F(BandedReadbackScenario, BandedReadsHonourPackAlignmentRowLengthAndSkips) {
+    TEST_F(BandedReadbackScenario, BandedReadsHonorPackAlignmentRowLengthAndSkips) {
         if (!Ready()) return;
         struct PackCase {
             PatternFormat format;
@@ -420,8 +419,7 @@ namespace MGITest {
                 const int y = static_cast<int>(i / kWidth);
                 if (std::fabs(depth[i] - depthAt(y)) > 1.0f / 4096.0f && bad++ == 0) firstBad = i;
             }
-            EXPECT_EQ(bad, 0u) << bad << " depth values wrong, first at pixel " << firstBad << " = "
-                               << depth[firstBad];
+            EXPECT_EQ(bad, 0u) << bad << " depth values wrong, first at pixel " << firstBad << " = " << depth[firstBad];
         }
         {
             struct D32fS8 {
@@ -442,9 +440,8 @@ namespace MGITest {
                     firstBad = i;
                 }
             }
-            EXPECT_EQ(bad, 0u) << bad << " packed depth/stencil pairs wrong, first at pixel " << firstBad
-                               << " = depth " << packed[firstBad].depth << " stencil "
-                               << (packed[firstBad].stencil & 0xFFu);
+            EXPECT_EQ(bad, 0u) << bad << " packed depth/stencil pairs wrong, first at pixel " << firstBad << " = depth "
+                               << packed[firstBad].depth << " stencil " << (packed[firstBad].stencil & 0xFFu);
         }
     }
 

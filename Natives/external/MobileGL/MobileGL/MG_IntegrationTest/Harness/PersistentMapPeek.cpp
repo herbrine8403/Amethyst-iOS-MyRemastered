@@ -23,21 +23,22 @@
 // build that never compiles MG_Remote, so keying on it would turn a healthy pull build into a
 // link error.
 #if defined(MGITEST_PERSISTENT_MAP_PEEK_LIVE) && defined(MGITEST_PERSISTENT_MAP_TRACKER)
-#include <MG_Remote/Client/PersistentMapTracker.h>
+#include <MG_State/GLState/BufferState/PersistentMapTracker.h>
 #define MGITEST_PERSISTENT_MAP_TRACKER_LIVE 1
 #endif
 
 namespace MGITest {
 
     bool PeekSeparateClientMapStats(unsigned long long* acquisitions, unsigned long long* pushedBytes) {
-#if defined(MGITEST_PERSISTENT_MAP_PEEK_LIVE) && MOBILEGL_BUILD_DISAGGREGATED && MOBILEGL_PIPE_PUSH
+#if defined(MGITEST_PERSISTENT_MAP_PEEK_LIVE) && MOBILEGL_BUILD_DISAGGREGATED
         if (MobileGL::MG_Config::Transport != MobileGL::MG_Config::TransportMode::Spawn) return false;
         namespace Stats = MobileGL::MG_Util::PipeStats;
         *acquisitions = Stats::TotalCalls(Stats::CallClass::MapPersistentRoundtrips);
         *pushedBytes = Stats::TotalBytes(Stats::ByteClass::PersistentMapPush);
         return true;
 #else
-        (void)acquisitions; (void)pushedBytes;
+        (void)acquisitions;
+        (void)pushedBytes;
         return false;
 #endif
     }
@@ -93,12 +94,35 @@ namespace MGITest {
         if (outLive == nullptr) return false;
         MobileGL::MG_State::GLState::BufferObject* buffer = FrontendBuffer(bufferName);
         if (buffer == nullptr) return false;
-        *outLive = static_cast<bool>(
-            MobileGL::MG_Remote::Client::PersistentMapTracker::IsLivePersistentMap(*buffer));
+        *outLive = static_cast<bool>(MobileGL::MG_Record::PersistentMapTracker::IsLivePersistentMap(*buffer));
         return true;
 #else
         (void)bufferName;
         (void)outLive;
+        return false;
+#endif
+    }
+
+    bool ForgetLivePersistentMap(unsigned int bufferName) {
+#if defined(MGITEST_PERSISTENT_MAP_TRACKER_LIVE)
+        MobileGL::MG_State::GLState::BufferObject* buffer = FrontendBuffer(bufferName);
+        if (buffer == nullptr) return false;
+        MobileGL::MG_Record::PersistentMapTracker::Instance().Forget(*buffer);
+        return true;
+#else
+        (void)bufferName;
+        return false;
+#endif
+    }
+
+    bool ReannounceLivePersistentMap(unsigned int bufferName) {
+#if defined(MGITEST_PERSISTENT_MAP_TRACKER_LIVE)
+        MobileGL::MG_State::GLState::BufferObject* buffer = FrontendBuffer(bufferName);
+        if (buffer == nullptr) return false;
+        buffer->NotePersistentMapStateChanged();
+        return true;
+#else
+        (void)bufferName;
         return false;
 #endif
     }

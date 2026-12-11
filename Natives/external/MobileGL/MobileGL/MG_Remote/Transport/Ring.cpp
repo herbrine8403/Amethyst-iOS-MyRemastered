@@ -9,6 +9,7 @@
 #include "Ring.h"
 
 #include "SessionRings.h"
+#include "LinkMetrics.h"
 #include "WireLog.h"
 
 #include <MG_Util/Debug/Log.h>
@@ -23,7 +24,9 @@ namespace MobileGL::MG_Remote::Transport {
             return (value + (kRingRecordAlignment - 1)) & ~(kRingRecordAlignment - 1);
         }
 
-        bool IsPowerOfTwo(std::uint64_t value) { return value != 0 && (value & (value - 1)) == 0; }
+        bool IsPowerOfTwo(std::uint64_t value) {
+            return value != 0 && (value & (value - 1)) == 0;
+        }
 
         std::atomic<std::uint64_t>& Head(RingControl& c, RingCursorSet which) {
             return which == RingCursorSet::Cmd ? c.cmdHead : c.stageHead;
@@ -53,8 +56,7 @@ namespace MobileGL::MG_Remote::Transport {
         control.ringGeneration.store(1, std::memory_order_relaxed);
     }
 
-    bool RingCursorsValid(const RingControl& control, RingCursorSet cursors,
-                          std::uint64_t capacityBytes) {
+    bool RingCursorsValid(const RingControl& control, RingCursorSet cursors, std::uint64_t capacityBytes) {
         const std::uint64_t head = Head(control, cursors).load(std::memory_order_acquire);
         const std::uint64_t applied = AppliedTail(control, cursors).load(std::memory_order_acquire);
         const std::uint64_t retired = RetiredTail(control, cursors).load(std::memory_order_acquire);
@@ -71,13 +73,12 @@ namespace MobileGL::MG_Remote::Transport {
         if (head != applied || applied != retired) {
             MGLOG_E("MG_Remote ring: hard drain refused, ring is not quiesced "
                     "(head=%llu applied=%llu retired=%llu)",
-                    static_cast<unsigned long long>(head),
-                    static_cast<unsigned long long>(applied),
+                    static_cast<unsigned long long>(head), static_cast<unsigned long long>(applied),
                     static_cast<unsigned long long>(retired));
             return MOBILEGL_ERR_INVALID_ARGUMENT;
         }
         // Cursors stay monotonic across the drain - only the generation moves,
-        // so any offset either side cached is now recognisably stale.
+        // so any offset either side cached is now recognizably stale.
         control.ringGeneration.fetch_add(1, std::memory_order_acq_rel);
         return MOBILEGL_OK;
     }
@@ -86,18 +87,16 @@ namespace MobileGL::MG_Remote::Transport {
     // Producer
     // -----------------------------------------------------------------------
 
-    RingProducer::RingProducer(RingControl* control, void* base, std::uint64_t capacityBytes,
-                               RingCursorSet cursors)
+    RingProducer::RingProducer(RingControl* control, void* base, std::uint64_t capacityBytes, RingCursorSet cursors)
         : m_control(control), m_base(static_cast<std::uint8_t*>(base)), m_capacity(capacityBytes),
           m_mask(capacityBytes - 1), m_cursors(cursors) {
-        if (control == nullptr || base == nullptr || !IsPowerOfTwo(capacityBytes) ||
-            capacityBytes < kMinRingCapacity || capacityBytes > kMaxRingCapacity) {
+        if (control == nullptr || base == nullptr || !IsPowerOfTwo(capacityBytes) || capacityBytes < kMinRingCapacity ||
+            capacityBytes > kMaxRingCapacity) {
             MGLOG_E("MG_Remote ring: producer rejected, capacity %llu must be a power of two "
                     "between %llu and %llu bytes over a non-null mapping (a record may be at most "
                     "half the ring, and the record header's size field is 32-bit, so a bigger ring "
                     "would truncate it)",
-                    static_cast<unsigned long long>(capacityBytes),
-                    static_cast<unsigned long long>(kMinRingCapacity),
+                    static_cast<unsigned long long>(capacityBytes), static_cast<unsigned long long>(kMinRingCapacity),
                     static_cast<unsigned long long>(kMaxRingCapacity));
             m_control = nullptr;
             m_base = nullptr;
@@ -123,15 +122,14 @@ namespace MobileGL::MG_Remote::Transport {
         return inFlight >= m_capacity ? 0 : m_capacity - inFlight;
     }
 
-    void* RingProducer::Reserve(std::uint16_t kind, std::uint16_t flags,
-                                std::uint64_t payloadBytes) {
+    void* RingProducer::Reserve(std::uint16_t kind, std::uint16_t flags, std::uint64_t payloadBytes) {
         if (m_control == nullptr) {
             return nullptr;
         }
         const std::uint64_t total = Align8(sizeof(RingRecordHeader) + payloadBytes);
         if (total > MaxRecordBytes()) {
             // A single record larger than HALF the ring is a caller bug: the
-            // record catalogue has to chunk oversized payloads (large subdata
+            // record catalog has to chunk oversized payloads (large subdata
             // becomes several records) rather than emit one giant record.
             //
             // Half, not the whole ring, because a record has to be placeable at
@@ -159,8 +157,7 @@ namespace MobileGL::MG_Remote::Transport {
         const bool needsPad = spaceToEnd < total;
         const std::uint64_t needed = needsPad ? spaceToEnd + total : total;
         if (FreeBytes() < needed) {
-            MGLOG_D("MG_Remote ring: full, %llu bytes free, %llu needed",
-                    static_cast<unsigned long long>(FreeBytes()),
+            MGLOG_D("MG_Remote ring: full, %llu bytes free, %llu needed", static_cast<unsigned long long>(FreeBytes()),
                     static_cast<unsigned long long>(needed));
             return nullptr;
         }
@@ -197,18 +194,16 @@ namespace MobileGL::MG_Remote::Transport {
     // Consumer
     // -----------------------------------------------------------------------
 
-    RingConsumer::RingConsumer(RingControl* control, void* base, std::uint64_t capacityBytes,
-                               RingCursorSet cursors)
-        : m_control(control), m_base(static_cast<const std::uint8_t*>(base)),
-          m_capacity(capacityBytes), m_mask(capacityBytes - 1), m_cursors(cursors) {
-        if (control == nullptr || base == nullptr || !IsPowerOfTwo(capacityBytes) ||
-            capacityBytes < kMinRingCapacity || capacityBytes > kMaxRingCapacity) {
+    RingConsumer::RingConsumer(RingControl* control, void* base, std::uint64_t capacityBytes, RingCursorSet cursors)
+        : m_control(control), m_base(static_cast<const std::uint8_t*>(base)), m_capacity(capacityBytes),
+          m_mask(capacityBytes - 1), m_cursors(cursors) {
+        if (control == nullptr || base == nullptr || !IsPowerOfTwo(capacityBytes) || capacityBytes < kMinRingCapacity ||
+            capacityBytes > kMaxRingCapacity) {
             MGLOG_E("MG_Remote ring: consumer rejected, capacity %llu must be a power of two "
                     "between %llu and %llu bytes over a non-null mapping (a record may be at most "
                     "half the ring, and the record header's size field is 32-bit, so a bigger ring "
                     "would truncate it)",
-                    static_cast<unsigned long long>(capacityBytes),
-                    static_cast<unsigned long long>(kMinRingCapacity),
+                    static_cast<unsigned long long>(capacityBytes), static_cast<unsigned long long>(kMinRingCapacity),
                     static_cast<unsigned long long>(kMaxRingCapacity));
             m_control = nullptr;
             m_base = nullptr;
@@ -232,8 +227,7 @@ namespace MobileGL::MG_Remote::Transport {
             if (available < sizeof(RingRecordHeader) || available > m_capacity) {
                 MGLOG_E("MG_Remote ring: %llu bytes between tail and head is impossible for a %llu "
                         "byte ring",
-                        static_cast<unsigned long long>(available),
-                        static_cast<unsigned long long>(m_capacity));
+                        static_cast<unsigned long long>(available), static_cast<unsigned long long>(m_capacity));
                 if (outCorrupt != nullptr) {
                     *outCorrupt = true;
                 }
@@ -248,13 +242,12 @@ namespace MobileGL::MG_Remote::Transport {
             // preceded by these bounds checks and a violation is fatal, never a
             // retry (plan section 6.3, runtime bounds discipline).
             const std::uint64_t size = header.size;
-            if (size < sizeof(RingRecordHeader) || (size % kRingRecordAlignment) != 0 ||
-                size > available || offset + size > m_capacity) {
+            if (size < sizeof(RingRecordHeader) || (size % kRingRecordAlignment) != 0 || size > available ||
+                offset + size > m_capacity) {
                 MGLOG_E("MG_Remote ring: corrupt record header at cursor %llu "
                         "(kind=%u flags=0x%04X size=%u available=%llu)",
-                        static_cast<unsigned long long>(m_localTail),
-                        static_cast<unsigned>(header.kind), static_cast<unsigned>(header.flags),
-                        header.size, static_cast<unsigned long long>(available));
+                        static_cast<unsigned long long>(m_localTail), static_cast<unsigned>(header.kind),
+                        static_cast<unsigned>(header.flags), header.size, static_cast<unsigned long long>(available));
                 if (outCorrupt != nullptr) {
                     *outCorrupt = true;
                 }
@@ -267,7 +260,7 @@ namespace MobileGL::MG_Remote::Transport {
             // skipped HERE, silently, with the record lost and nothing logged on
             // either side. A genuine filler is always kind kRingPadRecordKind -
             // Reserve writes it two dozen lines above - and a call record always
-            // carries a real opcode, because the catalogue starts at 1. Requiring
+            // carries a real opcode, because the catalog starts at 1. Requiring
             // the pair costs one comparison and turns that collision from a lost
             // record into a record the decoder gets and can reject by name.
             if ((header.flags & kRecPad) != 0 && header.kind == kRingPadRecordKind) {
@@ -278,7 +271,7 @@ namespace MobileGL::MG_Remote::Transport {
             out.kind = header.kind;
             out.flags = header.flags;
             out.payload = m_base + offset + sizeof(RingRecordHeader);
-            // Includes the alignment tail; the record catalogue knows the real
+            // Includes the alignment tail; the record catalog knows the real
             // payload length.
             out.payloadSize = size - sizeof(RingRecordHeader);
             out.cursor = m_localTail;
@@ -357,12 +350,11 @@ namespace MobileGL::MG_Remote::Transport {
             // makes every later advance a no-op and every WaitForApplied on
             // kWaitForever - the verb barrier and every reply wait - block for
             // ever. A hang with one ERROR line in the log is strictly worse than
-            // an abort at the instruction that caused it, and Ring.h:181-185
+            // an abort at the instruction that caused it, and RingCursorsValid (Ring.h)
             // already rules the same way for the cursor invariants on this page.
             // "Early" can only be caught at the call site, which is why every
             // advance below has exactly one caller and a named unit case.
-            void AdvanceMonotonic(std::atomic<std::uint64_t>& watermark, std::uint64_t to,
-                                  const char* name) {
+            void AdvanceMonotonic(std::atomic<std::uint64_t>& watermark, std::uint64_t to, const char* name) {
                 const std::uint64_t current = watermark.load(std::memory_order_relaxed);
                 if (to < current) {
                     // WireLogFatal, not MGLOG_F + abort: the line has to reach stderr
@@ -372,8 +364,7 @@ namespace MobileGL::MG_Remote::Transport {
                                  "cannot be un-resumed, and every later advance of this watermark "
                                  "would be a no-op, so the verb barrier and every reply wait would "
                                  "block for ever",
-                                 name, static_cast<unsigned long long>(current),
-                                 static_cast<unsigned long long>(to));
+                                 name, static_cast<unsigned long long>(current), static_cast<unsigned long long>(to));
                 }
                 if (to == current) {
                     return;
@@ -422,8 +413,8 @@ namespace MobileGL::MG_Remote::Transport {
         SetLink(link.Capabilities().PublishIsDelivery ? nullptr : &link);
     }
 
-    void SessionProducer::Attach(RingControl* control, RingProducer* cmd, Doorbell* peerBell,
-                                 Doorbell* selfBell, std::uint32_t spinUs) {
+    void SessionProducer::Attach(RingControl* control, RingProducer* cmd, Doorbell* peerBell, Doorbell* selfBell,
+                                 std::uint32_t spinUs) {
         m_control = control;
         m_cmd = cmd;
         m_peerBell = peerBell;
@@ -448,7 +439,7 @@ namespace MobileGL::MG_Remote::Transport {
         // RingCursorSet::Stage is driven by nobody (Ring.h's stage triple).
         m_cmd->Publish();
         // Kept locally as well as on the shared page: the shared watermark is
-        // allowed to lag (Ring.h:72-77), and teardown's drain must not.
+        // allowed to lag (Ring.h's header comment: late, never early), and teardown's drain must not.
         //
         // Clamped UP, not passed through. A caller that republishes an older
         // bound - teardown does exactly that, and so does any batched publisher
@@ -472,31 +463,53 @@ namespace MobileGL::MG_Remote::Transport {
         if (!Valid() || m_selfBell == nullptr) {
             return SessionWait::TimedOut;
         }
+        const auto transportStarted = LinkMetricsBeginTransportWait();
         // COUNTED BEFORE THE WAIT AND ONLY WHEN ONE REALLY HAPPENS - after the two refusals
         // above, which answer TimedOut without ever reaching the bell. See Waits()/Parks() in
         // the header for why the pair is the reading and either number alone is not.
-        if (m_link && m_link->Flush() != MOBILEGL_OK) return SessionWait::ShutDown;
+        if (m_link && m_link->Flush() != MOBILEGL_OK) {
+            LinkMetricsEndTransportWait(transportStarted);
+            return SessionWait::ShutDown;
+        }
         m_waits.fetch_add(1, std::memory_order_relaxed);
         // &m_parks is the OTHER half of the pair, and it is passed rather than read off the
         // bell: the bell is this endpoint's and the encoder waits on it too, so its own
         // ParkEntries() is not a subset of the waits counted one line above. See Parks() in
         // SessionRings.h.
         if (m_selfBell->Wait(m_control->producerParked, ready, m_spinUs, timeoutMs, &m_parks)) {
+            LinkMetricsEndTransportWait(transportStarted);
             return SessionWait::Reached;
         }
         // Wait == false && Dead() is "the session was shut down", and it is the
         // only thing that returns from a kWaitForever park. Anything else is the
         // deadline.
+        LinkMetricsEndTransportWait(transportStarted);
         return m_selfBell->Dead() ? SessionWait::ShutDown : SessionWait::TimedOut;
     }
+
+    // The wake target for the duration of one wait; 0 again afterwards, so a later wait that
+    // needs any progress (or one outside this class on the same flag) is rung as before.
+    namespace {
+        // A wake target with this bit names a present-ack serial rather than an appliedSeq.
+        // Neither counter comes near 2^63, so the tag cannot collide with a real sequence.
+        constexpr std::uint64_t kWakeTargetPresentAck = 1ull << 63;
+
+        struct ScopedWakeTarget {
+            std::atomic<std::uint64_t>& target;
+            ScopedWakeTarget(std::atomic<std::uint64_t>& t, std::uint64_t seq) : target(t) {
+                target.store(seq, std::memory_order_seq_cst);
+            }
+            ~ScopedWakeTarget() { target.store(0, std::memory_order_seq_cst); }
+        };
+    } // namespace
 
     SessionWait SessionProducer::WaitForApplied(std::uint64_t seq, std::uint32_t timeoutMs) {
         if (!Valid()) {
             return SessionWait::TimedOut;
         }
         RingControl* control = m_control;
-        return Park([control, seq] { return Watermark::Reached(control->Progress.appliedSeq, seq); },
-                    timeoutMs);
+        const ScopedWakeTarget wake(control->producerWakeSeq, seq);
+        return Park([control, seq] { return Watermark::Reached(control->Progress.appliedSeq, seq); }, timeoutMs);
     }
 
     SessionWait SessionProducer::WaitForPresentAck(std::uint64_t serial, std::uint32_t timeoutMs) {
@@ -514,12 +527,12 @@ namespace MobileGL::MG_Remote::Transport {
         return m_control != nullptr && m_control->eventRingFull.load(std::memory_order_acquire) != 0;
     }
 
-    SessionWait SessionProducer::WaitForAppliedOrEventBacklog(std::uint64_t seq,
-                                                              std::uint32_t timeoutMs) {
+    SessionWait SessionProducer::WaitForAppliedOrEventBacklog(std::uint64_t seq, std::uint32_t timeoutMs) {
         if (!Valid()) {
             return SessionWait::TimedOut;
         }
         RingControl* control = m_control;
+        const ScopedWakeTarget wake(control->producerWakeSeq, seq);
         return Park(
             [control, seq] {
                 return Watermark::Reached(control->Progress.appliedSeq, seq) ||
@@ -528,12 +541,15 @@ namespace MobileGL::MG_Remote::Transport {
             timeoutMs);
     }
 
-    SessionWait SessionProducer::WaitForPresentAckOrEventBacklog(std::uint64_t serial,
-                                                                 std::uint32_t timeoutMs) {
+    SessionWait SessionProducer::WaitForPresentAckOrEventBacklog(std::uint64_t serial, std::uint32_t timeoutMs) {
         if (!Valid()) {
             return SessionWait::TimedOut;
         }
         RingControl* control = m_control;
+        // P15: a present-credit wait is rung only by the credit (or a full event ring), not by
+        // every drain batch the server retires meanwhile - those were futile wake-ups of the
+        // GL thread and a futex syscall per batch on the apply thread (FCL inproc: 0.056 ms/frame).
+        const ScopedWakeTarget wake(control->producerWakeSeq, kWakeTargetPresentAck | serial);
         return Park(
             [control, serial] {
                 return Watermark::Reached(control->Progress.presentAckSerial, serial) ||
@@ -559,8 +575,8 @@ namespace MobileGL::MG_Remote::Transport {
         SetLink(link.Capabilities().PublishIsDelivery ? nullptr : &link);
     }
 
-    void SessionConsumer::Attach(RingControl* control, RingConsumer* cmd, Doorbell* peerBell,
-                                 Doorbell* selfBell, std::uint32_t spinUs) {
+    void SessionConsumer::Attach(RingControl* control, RingConsumer* cmd, Doorbell* peerBell, Doorbell* selfBell,
+                                 std::uint32_t spinUs) {
         m_control = control;
         m_cmd = cmd;
         m_peerBell = peerBell;
@@ -590,10 +606,8 @@ namespace MobileGL::MG_Remote::Transport {
         if (m_link && m_link->FlushProgress() != MOBILEGL_OK) return SessionWait::ShutDown;
         const bool woke = m_selfBell->Wait(
             control->consumerParked,
-            [control, cmd] {
-                return control->cmdHead.load(std::memory_order_acquire) != cmd->LocalTail();
-            },
-            m_spinUs, timeoutMs);
+            [control, cmd] { return control->cmdHead.load(std::memory_order_acquire) != cmd->LocalTail(); }, m_spinUs,
+            timeoutMs);
         if (woke) {
             return SessionWait::Reached;
         }
@@ -609,7 +623,7 @@ namespace MobileGL::MG_Remote::Transport {
         // into BOTH tails, i.e. it hands back every byte the consumer has popped
         // whether or not a record among them was borrowed into the GPU timeline.
         // That would defeat the whole reason the ring carries two tails
-        // (Ring.h:24-27) and would let the producer overwrite a slot the GPU is
+        // (Ring.h's header comment) and would let the producer overwrite a slot the GPU is
         // still reading. m_retirableCursor stops at the first borrowed record.
         m_cmd->PublishApplied();
         m_cmd->PublishRetiredUpTo(m_retirableCursor);
@@ -663,7 +677,21 @@ namespace MobileGL::MG_Remote::Transport {
     void SessionConsumer::NotifyClient() {
         if (m_link) m_link->ProgressChanged();
         if (m_control != nullptr && m_peerBell != nullptr) {
-            NotifyIfParked(*m_peerBell, m_control->producerParked);
+            // NotifyIfParked, narrowed by the client's wake target: a client parked for an
+            // applied sequence the server has not reached yet is not rung (unless the event
+            // ring filled, which that wait also wakes for).
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (m_control->producerParked.load(std::memory_order_acquire) == 0) return;
+            const std::uint64_t target = m_control->producerWakeSeq.load(std::memory_order_seq_cst);
+            const bool eventRingFull = m_control->eventRingFull.load(std::memory_order_acquire) != 0;
+            if ((target & kWakeTargetPresentAck) != 0) {
+                if (!Watermark::Reached(m_control->Progress.presentAckSerial, target & ~kWakeTargetPresentAck) &&
+                    !eventRingFull)
+                    return;
+            } else if (target != 0 && !Watermark::Reached(m_control->Progress.appliedSeq, target) && !eventRingFull) {
+                return;
+            }
+            m_peerBell->Notify();
         }
     }
 
@@ -687,7 +715,7 @@ namespace MobileGL::MG_Remote::Transport {
         mix(inputs.DynamicParamsSize);
         mix(inputs.CapsSize);
         mix(inputs.MemberLayout);
-        mix(inputs.CatalogueLayout);
+        mix(inputs.CatalogLayout);
         mix(inputs.RenderStateLayout);
         mix(inputs.FormatCapabilityTargets);
         mix(inputs.FormatCapabilityFormats);

@@ -17,10 +17,10 @@
 //      other made `address < base` true for EVERY fault, so the handler chained every fault
 //      on a page it had itself protected straight to debuggerd. No host produces a tagged
 //      pointer of its own, so the cases below hand the real predicate the two addresses the
-//      DEVICE produced (docs/Disaggregated/notes/p7/device-window-1,
+//      DEVICE produced (docs/archive/notes/p7/device-window-1,
 //      improved-transparency-minecraft-26.3 under inproc: x0 b4000073ac9a5000 against
 //      "fault addr 0x00000073ac9a5000"). That works on any host only because the
-//      normalisation is written without an architecture guard - masking bits 56-63 is the
+//      normalization is written without an architecture guard - masking bits 56-63 is the
 //      identity for every valid userspace address off arm64 - and that was a deliberate
 //      choice: an `#if defined(__aarch64__)` would have put the only gate that can catch
 //      this defect on the one platform CI never runs, which is how it reached the phone.
@@ -45,7 +45,7 @@
 // Neither revert can be hidden by the other, which is the property R-16 asks for.
 
 #include <Config.h>
-#include <MG_Remote/Client/PersistentMapTracker.h>
+#include <MG_State/GLState/BufferState/PersistentMapTracker.h>
 #include <MG_State/GLState/BufferState/PipeResource.h>
 #include <MG_Util/Debug/Log.h>
 
@@ -68,7 +68,7 @@ namespace {
     using MobileGL::SizeT;
     using MobileGL::Uint64;
     using MobileGL::Uint8;
-    using MobileGL::MG_Remote::Client::PersistentMapTracker;
+    using MobileGL::MG_Record::PersistentMapTracker;
     using MobileGL::MG_State::GLState::MapAlignedData;
     using MobileGL::MG_State::GLState::ShadowAllocationBytesFor;
 
@@ -89,52 +89,49 @@ namespace {
 // =====================================================================================
 
 // THE CASE THAT WOULD HAVE CAUGHT THE DEVICE CRASH ON A HOST, and it runs on every host:
-// both addresses are the device's literal ones and the normalisation they need is written
+// both addresses are the device's literal ones and the normalization they need is written
 // without an architecture guard precisely so this can be a gate rather than a phone-only
 // hope. The predicate must say the kernel's untagged fault address belongs to the slot a
 // bionic-tagged shadow pointer published.
 TEST(PersistentMapFaultOwnership, AKernelsUntaggedFaultAddressIsOwnedByATaggedShadowsSlot) {
     SizeT pageIndex = ~static_cast<SizeT>(0);
     EXPECT_TRUE(PersistentMapTracker::OwnershipProbeForTest(
-        kDeviceTaggedShadowBase, kDeviceTaggedShadowBase + kDeviceMappedBytes,
-        kDeviceKernelFaultAddress, &pageIndex))
+        kDeviceTaggedShadowBase, kDeviceTaggedShadowBase + kDeviceMappedBytes, kDeviceKernelFaultAddress, &pageIndex))
         << "the handler compared si_addr (untagged, as the kernel delivers it) against a base "
            "carrying bionic's 0xb4 heap tag, so it owned nothing and chained every fault";
     EXPECT_EQ(pageIndex, 0u) << "the fault is on the first page of the mapped range";
 }
 
 // The same row without needing the host to ignore a top byte at all: the predicate is fed a
-// composed slot, so it runs everywhere and goes red everywhere the normalisation is dropped.
+// composed slot, so it runs everywhere and goes red everywhere the normalization is dropped.
 // This is the case the gate rests on; the one above is the device's literal reproduction.
-TEST(PersistentMapFaultOwnership, TheOwnershipRowNormalisesBothSidesBeforeItCompares) {
+TEST(PersistentMapFaultOwnership, TheOwnershipRowNormalizesBothSidesBeforeItCompares) {
     SizeT pageIndex = ~static_cast<SizeT>(0);
     const uintptr_t base = PersistentMapTracker::UntagAddressForTest(kDeviceTaggedShadowBase);
     // Untagged base against untagged fault: owned, on this host and on the device alike.
-    EXPECT_TRUE(PersistentMapTracker::OwnershipProbeForTest(
-        base, base + kDeviceMappedBytes, kDeviceKernelFaultAddress, &pageIndex));
+    EXPECT_TRUE(PersistentMapTracker::OwnershipProbeForTest(base, base + kDeviceMappedBytes, kDeviceKernelFaultAddress,
+                                                            &pageIndex));
     EXPECT_EQ(pageIndex, 0u);
     // A fault one page in is owned, and names that page.
-    EXPECT_TRUE(PersistentMapTracker::OwnershipProbeForTest(
-        base, base + kDeviceMappedBytes, kDeviceKernelFaultAddress + kPageBytes + 7, &pageIndex));
+    EXPECT_TRUE(PersistentMapTracker::OwnershipProbeForTest(base, base + kDeviceMappedBytes,
+                                                            kDeviceKernelFaultAddress + kPageBytes + 7, &pageIndex));
     EXPECT_EQ(pageIndex, 1u);
     // And the narrow claim stays narrow: a byte before the base and the first byte past the
     // end are both foreign, so a genuinely broken access still crashes honestly.
-    EXPECT_FALSE(PersistentMapTracker::OwnershipProbeForTest(
-        base, base + kDeviceMappedBytes, kDeviceKernelFaultAddress - 1, nullptr));
-    EXPECT_FALSE(PersistentMapTracker::OwnershipProbeForTest(
-        base, base + kDeviceMappedBytes, kDeviceKernelFaultAddress + kDeviceMappedBytes, nullptr));
+    EXPECT_FALSE(PersistentMapTracker::OwnershipProbeForTest(base, base + kDeviceMappedBytes,
+                                                             kDeviceKernelFaultAddress - 1, nullptr));
+    EXPECT_FALSE(PersistentMapTracker::OwnershipProbeForTest(base, base + kDeviceMappedBytes,
+                                                             kDeviceKernelFaultAddress + kDeviceMappedBytes, nullptr));
     // A free slot (base 0) and one mid-setup (base 1) own nothing, whatever the address.
     EXPECT_FALSE(PersistentMapTracker::OwnershipProbeForTest(0, 0, kDeviceKernelFaultAddress, nullptr));
     EXPECT_FALSE(PersistentMapTracker::OwnershipProbeForTest(1, 0, kDeviceKernelFaultAddress, nullptr));
 }
 
 TEST(PersistentMapFaultOwnership, UntagAddressClearsTheTopByteAndNothingBelowIt) {
-    EXPECT_EQ(PersistentMapTracker::UntagAddressForTest(kDeviceTaggedShadowBase),
-              kDeviceKernelFaultAddress)
+    EXPECT_EQ(PersistentMapTracker::UntagAddressForTest(kDeviceTaggedShadowBase), kDeviceKernelFaultAddress)
         << "bionic's 0xb4 heap tag must come off, or the table and the kernel disagree";
-    EXPECT_EQ(PersistentMapTracker::UntagAddressForTest(kDeviceKernelFaultAddress),
-              kDeviceKernelFaultAddress)
-        << "normalising an already-normal address is the identity, or the handler would move "
+    EXPECT_EQ(PersistentMapTracker::UntagAddressForTest(kDeviceKernelFaultAddress), kDeviceKernelFaultAddress)
+        << "normalizing an already-normal address is the identity, or the handler would move "
            "a legitimate fault out of its own slot";
     // Bit 55 is ADDRESS, not tag: userspace lives in TTBR0 on arm64 and below TASK_SIZE_MAX
     // on x86-64, and both keep every bit under 56 meaningful.
@@ -145,6 +142,22 @@ TEST(PersistentMapFaultOwnership, UntagAddressClearsTheTopByteAndNothingBelowIt)
     MapAlignedData probe(kPageBytes);
     const auto real = reinterpret_cast<uintptr_t>(probe.data());
     EXPECT_EQ(PersistentMapTracker::UntagAddressForTest(real), real);
+}
+
+// An Adreno 619 (SM6375) kernel reported the application's write to a page the tracker had
+// protected as SEGV_MAPERR, with si_addr on that page. The handler has to consider both kernel
+// codes, and still never a fault raised from userspace.
+TEST(PersistentMapFaultOwnership, BothKernelFaultCodesAreConsideredAndUserRaisedOnesAreNot) {
+#if defined(__linux__) || defined(__ANDROID__)
+    EXPECT_TRUE(PersistentMapTracker::ClaimsFaultCodeForTest(SEGV_ACCERR));
+    EXPECT_TRUE(PersistentMapTracker::ClaimsFaultCodeForTest(SEGV_MAPERR))
+        << "a write to a protected page reported as SEGV_MAPERR was chained, which killed the process";
+    EXPECT_FALSE(PersistentMapTracker::ClaimsFaultCodeForTest(SI_USER));
+    EXPECT_FALSE(PersistentMapTracker::ClaimsFaultCodeForTest(SI_QUEUE));
+    EXPECT_FALSE(PersistentMapTracker::ClaimsFaultCodeForTest(SI_TKILL));
+#else
+    GTEST_SKIP() << "no mprotect arm on this platform";
+#endif
 }
 
 // =====================================================================================
@@ -177,8 +190,8 @@ namespace {
             if (hi <= first || lo > last) continue;
             if (perms[1] != 'w') {
                 writable = false;
-                detail = std::string("range [") + std::to_string(lo) + "," + std::to_string(hi) +
-                         ") is '" + perms + "'";
+                detail =
+                    std::string("range [") + std::to_string(lo) + "," + std::to_string(hi) + ") is '" + perms + "'";
                 break;
             }
             if (lo <= covered && hi > covered) covered = hi;
@@ -208,8 +221,8 @@ TEST(PersistentMapWritability, AMapHandsBackARangeWritableWithoutTheFaultHandler
     MapAlignedData store(kBytes);
     ASSERT_EQ(reinterpret_cast<uintptr_t>(store.data()) % kPageBytes, 0u);
     constexpr Uint64 kId = ~0ull - 21u;
-    const auto* slot = PersistentMapTracker::TrackForTest(kId, store.data(), 0, kBytes,
-                                                          ShadowAllocationBytesFor(store.capacity()));
+    const auto* slot =
+        PersistentMapTracker::TrackForTest(kId, store.data(), 0, kBytes, ShadowAllocationBytesFor(store.capacity()));
     ASSERT_NE(slot, nullptr) << "a page-aligned, page-granular shadow registers on the mprotect arm";
     ASSERT_EQ(slot->pageCount, 8u);
 
@@ -218,7 +231,7 @@ TEST(PersistentMapWritability, AMapHandsBackARangeWritableWithoutTheFaultHandler
     if (child == 0) {
         // No handler can rescue this process: the disposition is the default and the signal
         // is blocked in this thread, so a fault here is a kill, not a fault.
-        struct sigaction dfl {};
+        struct sigaction dfl{};
         dfl.sa_handler = SIG_DFL;
         ::sigemptyset(&dfl.sa_mask);
         ::sigaction(SIGSEGV, &dfl, nullptr);
@@ -257,8 +270,8 @@ TEST(PersistentMapWritability, RegistrationLeavesEveryPageOfTheRangeReadWrite) {
     constexpr SizeT kBytes = 8u * kPageBytes;
     MapAlignedData store(kBytes);
     constexpr Uint64 kId = ~0ull - 22u;
-    const auto* slot = PersistentMapTracker::TrackForTest(kId, store.data(), 0, kBytes,
-                                                          ShadowAllocationBytesFor(store.capacity()));
+    const auto* slot =
+        PersistentMapTracker::TrackForTest(kId, store.data(), 0, kBytes, ShadowAllocationBytesFor(store.capacity()));
     ASSERT_NE(slot, nullptr);
     std::string detail;
     EXPECT_TRUE(EveryPageIsWritable(store.data(), kBytes, detail))
@@ -277,8 +290,8 @@ TEST(PersistentMapWritability, AnArmedPageIsStillAnsweredByTheHandlerAndMadeWrit
     constexpr SizeT kBytes = 2u * kPageBytes;
     MapAlignedData store(kBytes);
     constexpr Uint64 kId = ~0ull - 23u;
-    const auto* slot = PersistentMapTracker::TrackForTest(kId, store.data(), 0, kBytes,
-                                                          ShadowAllocationBytesFor(store.capacity()));
+    const auto* slot =
+        PersistentMapTracker::TrackForTest(kId, store.data(), 0, kBytes, ShadowAllocationBytesFor(store.capacity()));
     ASSERT_NE(slot, nullptr);
     // Arm the first page the way the push does, and write through it: the fault must be
     // answered (the epoch moves) rather than chained (which would kill this process).
@@ -301,9 +314,8 @@ int main(int argc, char** argv) {
     // Before anything logs, for StagedTextureStoreTest's reason: the file sink caches its
     // FILE* on the first write and gtest_discover_tests runs every case as its own process.
     namespace fs = std::filesystem;
-    const fs::path path =
-        fs::temp_directory_path() /
-        ("mobilegl-persistentmapfault-test-" + std::to_string(static_cast<long long>(::getpid())) + ".log");
+    const fs::path path = fs::temp_directory_path() / ("mobilegl-persistentmapfault-test-" +
+                                                       std::to_string(static_cast<long long>(::getpid())) + ".log");
     std::error_code ec;
     fs::remove(path, ec);
     const std::string logPath = path.string();

@@ -10,7 +10,7 @@
 #include "DirectVulkanResourceState.h"
 #include "MG_Backend/BackendObjects.h"
 #include "MG_State/GLState/Core.h"
-#include <MG_Pipe/PipeInputsSwitch.h>
+#include <MG_Backend/MGPipe/PipeInputs.h>
 #include "MG_State/GLState/ErrorState/ErrorInfo.h"
 #include "MG_Impl/GLImpl/Framebuffer/GL_Framebuffer.h"
 #include "MG_Util/Converters/GLToMG/TextureEnumConverter.h"
@@ -21,13 +21,11 @@
 #include <Config.h>
 #include <MG_Remote/Server/ServerLoop.h>
 #include <MG_Pipe/PipeApply.h>
-#if MOBILEGL_PIPE_PUSH
 // P7 wave 2 package C (CONTRACT-P7 §5.5): Magma's own death-notice table. Both headers are
 // push-only and reached here for the same reason DirectGLES/Managers.cpp reaches them - the
 // notice is declared by the frontend and answered by whichever backend is running.
 #include <MG_Remote/Client/WireTables.h>
 #include <MG_State/GLState/StateObjectDeathNotice.h>
-#endif
 #endif
 #include <atomic>
 #include <bit>
@@ -35,20 +33,11 @@
 #include <spirv_reflect.h>
 
 namespace MobileGL::MG_Backend::DirectVulkan {
-    // Leak-at-exit storage; see GlobalObjects.cpp.
-    UniquePtr<VulkanRenderer>& pVulkanRenderer = *new UniquePtr<VulkanRenderer>();
+    // Per Magma session (MagmaSession.h); the process-wide session is leak-at-exit storage, see
+    // GlobalObjects.cpp.
+    RendererSlot pVulkanRenderer;
 
     namespace {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        void RejectWireLegacyBuffer() {
-            if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
-                MGLOG_F("MGPipe: Fatal{RoleViolation, \"buffer-legacy-arm\"} (Magma P7 buffer consumer)");
-                std::abort();
-            }
-        }
-#else
-        inline void RejectWireLegacyBuffer() {}
-#endif
         // Generation of the live VulkanRenderer instance, mirroring
         // DirectGLES's g_syncContextGeneration. BackendObject_DirectVulkan
         // bumps it (BumpRendererGeneration) wherever pVulkanRenderer is reset
@@ -59,13 +48,20 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         // current one (a new renderer restarts its frame-serial counter and
         // reuses pool indices). Atomic because handles may be polled from a
         // thread other than the EGL thread that recreates the renderer.
-        std::atomic<Uint64> g_rendererGeneration{1};
+        //
+        // One per Magma session, drawn from one process-wide source: a handle stamped by one
+        // session's renderer must read as stale against every other session's, never equal.
+        std::atomic<Uint64> g_rendererGenerationSource{1};
+        struct RendererGeneration {
+            std::atomic<Uint64> value{g_rendererGenerationSource.fetch_add(1, std::memory_order_acq_rel)};
+        };
+        SessionLocal<RendererGeneration> g_rendererGeneration;
     } // namespace
 
-#if MOBILEGL_BUILD_DISAGGREGATED && MOBILEGL_PIPE_PUSH
+#if MOBILEGL_BUILD_DISAGGREGATED
     namespace {
         // P7 wave 2 package C, CONTRACT-P7 §5.5: MAGMA'S MIRROR OF g_glesStateObjectDeathOps
-        // (DirectGLES/Managers.cpp:335), and the one arm of that table Magma has any work in.
+        // (in DirectGLES/Managers.cpp), and the one arm of that table Magma has any work in.
         //
         // WHAT THE NOTICE IS FOR HERE, and it is not what it is for on Espryt. Espryt's arm
         // destroys a BACKEND TWIN keyed by lifetime id; Magma keeps no such twin - its two
@@ -77,7 +73,7 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         // (MG_Remote::Client::EmitObjectDeathRecord, CONTRACT-P5C §5.2).
         //
         // WHY THAT MATTERS, measured rather than argued (package L's probe,
-        // notes/p7/magma-two-process-first-run.md §6): under SPAWN the client process has no
+        // the phase notes §6): under SPAWN the client process has no
         // DirectVulkan backend at all, so InstallClientWireTables' own emitter already
         // answered the notice and CtWireScenario's two death cases PASSED. Under INPROC the
         // server role's backend is a thread of this process, Transport is Split rather than
@@ -91,7 +87,8 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         // What leaked was the SERVER's twin: a framebuffer has NO wire delete opcode at all
         // (BRIEF-P4A D-I2), so `object_death` is its only death delivery, and without a
         // consumer here the server's record stayed Live for the life of the session.
-        void OnMagmaFrontendStateObjectDestroyed(MG_Pipe::MGPipeKind kind, Uint64 lifetimeId) {
+        void OnMagmaFrontendStateObjectDestroyed(MG_Pipe::MGPipeKind kind, Uint64 lifetimeId,
+                                                 MG_Pipe::MGPipeHandle /*handle*/) {
             // Monolith has no record to emit and no server twin to tell.
             if (MG_Config::Transport == MG_Config::TransportMode::Monolith) return;
             // Raised ON the apply thread: the server role destroying a frontend object it
@@ -120,64 +117,18 @@ namespace MobileGL::MG_Backend::DirectVulkan {
     Bool StateObjectDeathOpsInstalled() {
         return MG_State::GLState::GetStateObjectDeathOps() == &g_magmaStateObjectDeathOps;
     }
-#endif // MOBILEGL_BUILD_DISAGGREGATED && MOBILEGL_PIPE_PUSH
+#endif // MOBILEGL_BUILD_DISAGGREGATED
 
     Uint64 GetRendererGeneration() {
-        return g_rendererGeneration.load(std::memory_order_acquire);
+        return g_rendererGeneration->value.load(std::memory_order_acquire);
     }
 
     void BumpRendererGeneration() {
-        g_rendererGeneration.fetch_add(1, std::memory_order_acq_rel);
+        g_rendererGeneration->value.store(g_rendererGenerationSource.fetch_add(1, std::memory_order_acq_rel),
+                                          std::memory_order_release);
     }
 
     namespace {
-#if !MOBILEGL_BUILD_DISAGGREGATED
-        // P7 wave 2 package C, OQ-8: THE PULL BUILD'S HALF, VERBATIM. A disaggregated build
-        // answers GetShaderStorageBlock{Index,Binding} out of LinkArtifacts::storageBlocks
-        // instead (see those functions below), which retires this whole cache - the map, the
-        // SPIRV-Reflect rebuild, the teardown clear and the rehash hazard. It cannot be
-        // retired HERE because the archive member it reads is itself disaggregated-only, for
-        // G1: one more Vector in LinkArtifacts moves the pull build's .text, which is pinned
-        // byte-for-byte at 0xa52203.
-        //
-        // NOTHING OUTSIDE THIS FILE READS ANY OF IT (measured: BufferVariableResource,
-        // bufferVariables, activeVariables and StorageBlockResource have no reference anywhere
-        // else in the tree, and `dataSize` is written and never read - GL_BUFFER_VARIABLE and
-        // GL_ACTIVE_VARIABLES are answered by MG_Impl/GLImpl/Program/ProgramInterface.cpp out
-        // of glslang's own reflection, which is a different index space). So the two arms
-        // below differ in exactly the two functions their callers use, and in nothing else.
-        struct BufferVariableResource {
-            String name;
-            GLuint blockIndex = 0;
-            GLint offset = 0;
-            GLint size = 0;
-        };
-
-        struct StorageBlockResource {
-            String name;
-            GLuint binding = 0;
-            GLint dataSize = 0;
-            Vector<GLuint> activeVariables;
-        };
-
-        struct ProgramResourceCache {
-            // Lifetime id of the program the cached reflection belongs to. GL names are
-            // recycled (IndexGenerator hands freed indices straight back), and a
-            // recreated program's backendStateVersion restarts at the same small values,
-            // so the version alone can collide; the never-reused lifetime id makes the
-            // slot's ownership unambiguous.
-            Uint64 programLifetimeId = 0;
-            Uint32 backendStateVersion = 0;
-            // glShaderStorageBlockBinding deliberately does NOT bump the backend state
-            // version, and the pipeline composite is unnamed so the in-place patch in
-            // DirectVulkan::ShaderStorageBlockBinding can never reach its slot - the
-            // mirror replay bumps only the program's block-binding version. Without this
-            // key the composite's slot kept serving the pre-rebind block.binding.
-            Uint32 blockBindingVersion = 0;
-            Vector<StorageBlockResource> storageBlocks;
-            Vector<BufferVariableResource> bufferVariables;
-        };
-#endif // !MOBILEGL_BUILD_DISAGGREGATED
 
         struct DrawElementsIndirectCommand {
             Uint32 count = 0;
@@ -194,193 +145,38 @@ namespace MobileGL::MG_Backend::DirectVulkan {
             Uint32 baseInstance = 0;
         };
 
-#if !MOBILEGL_BUILD_DISAGGREGATED
-        // Keyed by GL program name so the freed-name reuse in IndexGenerator bounds the
-        // map at the peak-simultaneous-program high-water mark; each slot's ownership is
-        // checked against the program's lifetime id before it is served (see
-        // GetProgramResourceCache). Cleared wholesale at EGL teardown via
-        // ClearProgramResourceCaches.
-        UnorderedMap<GLuint, ProgramResourceCache> g_programResourceCaches;
-#endif
-
-        void ClearReadPixelsOutput(GLsizei width, GLsizei height, GLenum format, GLenum type, void* pixels) {
-            if (!pixels || width <= 0 || height <= 0) {
+        // The verb's handles identify server stores; never inspect a client binding.
+        //
+        // P8-D: THE GPU READS THE WORDS (VulkanRenderer::DrawWireIndirectNative, WireDraw.cpp), as
+        // on the monolith arm. The CPU expansion below is kept for the one shape the monolith arm
+        // also expands - a COUNT form the device cannot issue natively (no VK_KHR_draw_indirect_count,
+        // or maxdrawcount > 1 without multiDrawIndirect: VulkanRenderer.cpp's
+        // MultiDrawElementsIndirectCount) - where ReadWireBuffer orders GPU-produced command/count
+        // bytes before the expansion.
+        void DrawWireIndirect(GLenum mode, GLenum type, const void* indirect, GLsizei drawcount, GLsizei stride,
+                              Bool indexed, Bool counted = false, GLintptr countOffset = 0) {
+            if (drawcount <= 0 || countOffset < 0) return;
+            if (pVulkanRenderer->DrawWireIndirectNative(mode, type, reinterpret_cast<Uint64>(indirect), drawcount,
+                                                        stride, indexed, counted, static_cast<Uint64>(countOffset)))
                 return;
-            }
-            const auto inputFormat = MG_Util::ConvertGLEnumToTextureInputFormat(format);
-            const auto inputType = MG_Util::ConvertGLEnumToTexturePixelDataType(type);
-            const SizeT size = MG_Util::CalculateInputTextureImageSize(inputFormat, inputType,
-                                                                       IntVec3(width, height, 1));
-            if (size > 0) {
-                std::memset(pixels, 0, size);
-            }
-        }
-
-#if !MOBILEGL_BUILD_DISAGGREGATED
-        String NormalizeDescriptorName(const SpvReflectDescriptorBinding& binding) {
-            const char* rawName = binding.name;
-            if (binding.type_description != nullptr && binding.type_description->type_name != nullptr) {
-                rawName = binding.type_description->type_name;
-            }
-            if (rawName == nullptr) {
-                return {};
-            }
-            String name = rawName;
-            const auto arraySuffix = name.find("[0]");
-            if (arraySuffix != String::npos) {
-                name = name.substr(0, arraySuffix);
-            }
-            return name;
-        }
-
-        void AddBufferVariablesRecursive(const SpvReflectBlockVariable& variable, const String& prefix,
-                                         GLuint blockIndex, Vector<BufferVariableResource>& variables,
-                                         Vector<GLuint>& activeVariables) {
-            for (Uint32 memberIndex = 0; memberIndex < variable.member_count; ++memberIndex) {
-                const auto& member = variable.members[memberIndex];
-                String name = prefix;
-                if (!name.empty()) {
-                    name += ".";
-                }
-                name += member.name ? member.name : "";
-
-                if (member.member_count > 0) {
-                    AddBufferVariablesRecursive(member, name, blockIndex, variables, activeVariables);
-                    continue;
-                }
-
-                BufferVariableResource resource{};
-                resource.name = name;
-                resource.blockIndex = blockIndex;
-                resource.offset = static_cast<GLint>(member.offset);
-                resource.size = static_cast<GLint>(member.size);
-                const GLuint variableIndex = static_cast<GLuint>(variables.size());
-                variables.push_back(resource);
-                activeVariables.push_back(variableIndex);
-            }
-        }
-
-        ProgramResourceCache& GetProgramResourceCache(const MG_State::GLState::ProgramObject& program) {
-            auto& cache = g_programResourceCaches[program.GetExternalIndex()];
-            const Uint64 programLifetimeId = program.GetLifetimeId();
-            const Uint32 backendStateVersion = program.GetBackendStateVersion();
-            const Uint32 blockBindingVersion = program.GetBlockBindingVersion();
-            // The lifetime id must match too: a new program that reuses a deleted
-            // program's name and happens to land on the same backendStateVersion (both
-            // count from zero) would otherwise be served the dead program's reflection.
-            if (cache.programLifetimeId == programLifetimeId &&
-                cache.backendStateVersion == backendStateVersion &&
-                (!cache.storageBlocks.empty() || !cache.bufferVariables.empty())) {
-                if (cache.blockBindingVersion != blockBindingVersion) {
-                    // Only the block bindings moved (glShaderStorageBlockBinding, or the
-                    // pipeline composite's mirror replay - neither touches the backend
-                    // state version): the reflection itself is unchanged, so re-apply the
-                    // overrides by name instead of re-running spirv-reflect. Overrides
-                    // only ever accumulate, so a block without one still holds its
-                    // declared binding.
-                    for (auto& block : cache.storageBlocks) {
-                        const Int rebound = program.GetShaderStorageBlockBindingOverride(block.name);
-                        if (rebound >= 0) block.binding = static_cast<Uint32>(rebound);
-                    }
-                    cache.blockBindingVersion = blockBindingVersion;
-                }
-                return cache;
-            }
-
-            cache = {};
-            cache.programLifetimeId = programLifetimeId;
-            cache.backendStateVersion = backendStateVersion;
-            cache.blockBindingVersion = blockBindingVersion;
-
-            Vector<SpvReflectShaderModule> modules;
-            Vector<Bool> validModules;
-            const auto& spirvs = program.GetGeneratedSpirv();
-            for (const auto& spirv : spirvs) {
-                if (spirv.empty()) {
-                    continue;
-                }
-                SpvReflectShaderModule module{};
-                const SpvReflectResult result =
-                    spvReflectCreateShaderModule(spirv.size() * sizeof(Uint), spirv.data(), &module);
-                if (result != SPV_REFLECT_RESULT_SUCCESS) {
-                    continue;
-                }
-                modules.push_back(module);
-                validModules.push_back(true);
-            }
-
-            for (auto& module : modules) {
-                uint32_t bindingCount = 0;
-                SpvReflectResult result = spvReflectEnumerateDescriptorBindings(&module, &bindingCount, nullptr);
-                if (result != SPV_REFLECT_RESULT_SUCCESS || bindingCount == 0) {
-                    continue;
-                }
-                Vector<SpvReflectDescriptorBinding*> bindings(bindingCount);
-                result = spvReflectEnumerateDescriptorBindings(&module, &bindingCount, bindings.data());
-                if (result != SPV_REFLECT_RESULT_SUCCESS) {
-                    continue;
-                }
-                std::sort(bindings.begin(), bindings.end(), [](const auto* lhs, const auto* rhs) {
-                    const String lhsName = lhs ? NormalizeDescriptorName(*lhs) : String();
-                    const String rhsName = rhs ? NormalizeDescriptorName(*rhs) : String();
-                    if (lhsName != rhsName) return lhsName < rhsName;
-                    return lhs->binding < rhs->binding;
-                });
-                for (const auto* binding : bindings) {
-                    if (binding == nullptr ||
-                        binding->descriptor_type != SPV_REFLECT_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
-                        continue;
-                    }
-                    const String blockName = NormalizeDescriptorName(*binding);
-                    if (blockName.empty()) {
-                        continue;
-                    }
-                    const auto existing = std::find_if(
-                        cache.storageBlocks.begin(), cache.storageBlocks.end(),
-                        [&](const StorageBlockResource& block) { return block.name == blockName; });
-                    if (existing != cache.storageBlocks.end()) {
-                        continue;
-                    }
-
-                    StorageBlockResource block{};
-                    block.name = blockName;
-                    block.binding = binding->binding;
-                    // glShaderStorageBlockBinding survives every rebuild of this cache: the
-                    // authoritative record of a rebound block lives on the program (it is what
-                    // GL_BUFFER_BINDING reports), and only the shader's declared binding is
-                    // recoverable from the SPIR-V. Without this, any unrelated state-version
-                    // bump would silently revert the block to its declared binding.
-                    const Int rebound = program.GetShaderStorageBlockBindingOverride(blockName);
-                    if (rebound >= 0) block.binding = static_cast<Uint32>(rebound);
-                    block.dataSize = static_cast<GLint>(binding->block.size);
-                    const GLuint blockIndex = static_cast<GLuint>(cache.storageBlocks.size());
-                    AddBufferVariablesRecursive(binding->block, blockName, blockIndex, cache.bufferVariables,
-                                                block.activeVariables);
-                    cache.storageBlocks.push_back(block);
-                }
-            }
-
-            for (SizeT i = 0; i < modules.size(); ++i) {
-                if (validModules[i]) {
-                    spvReflectDestroyShaderModule(&modules[i]);
-                }
-            }
-            return cache;
-        }
-#endif // !MOBILEGL_BUILD_DISAGGREGATED
-
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // The verb's handles identify server stores. Readback orders GPU-produced
-        // command/count bytes before CPU tier expansion; never inspect a client binding.
-        void DrawWireIndirect(GLenum mode, GLenum type, const void* indirect, GLsizei drawcount,
-                              GLsizei stride, Bool indexed, Bool counted = false, GLintptr countOffset = 0) {
-            if (drawcount <= 0) return;
             auto& buffers = pVulkanRenderer->GetWireBufferManager();
             const auto& state = MG_Pipe::MGPipeApplier();
+            // P8-D: this call reads its words on the CPU; the waits those reads take are its own.
+            struct ExpansionCount {
+                VkBufferManager& buffers;
+                const Uint64 waitsBefore = buffers.GetWireHostWaitCount();
+                ~ExpansionCount() {
+                    if (!MG_Util::PipeStats::Enabled()) return;
+                    MG_Util::PipeStats::AddCalls(MG_Util::PipeStats::CallClass::WireIndirectCpuExpansions, 1);
+                    MG_Util::PipeStats::AddCalls(MG_Util::PipeStats::CallClass::WireHostWaitsIndirect,
+                                                 buffers.GetWireHostWaitCount() - waitsBefore);
+                }
+            } expansionCount{buffers};
             if (counted) {
                 Uint32 count = 0;
-                if (countOffset < 0 || !buffers.ReadWireBuffer(state.VerbIndirectParameterBuffer,
-                        static_cast<Uint64>(countOffset), sizeof(count), &count)) return;
+                if (!buffers.ReadWireBuffer(state.VerbIndirectParameterBuffer, static_cast<Uint64>(countOffset),
+                                            sizeof(count), &count))
+                    return;
                 drawcount = static_cast<GLsizei>(std::min<Uint32>(count, static_cast<Uint32>(drawcount)));
                 if (!drawcount) return;
             }
@@ -390,8 +186,9 @@ namespace MobileGL::MG_Backend::DirectVulkan {
             const Uint64 byteCount = static_cast<Uint64>(stride) * (drawcount - 1) + commandSize;
             if (byteCount > std::numeric_limits<SizeT>::max()) return;
             Vector<Uint8> bytes(static_cast<SizeT>(byteCount));
-            if (!buffers.ReadWireBuffer(state.VerbIndirectBuffer, reinterpret_cast<Uint64>(indirect),
-                    byteCount, bytes.data())) return;
+            if (!buffers.ReadWireBuffer(state.VerbIndirectBuffer, reinterpret_cast<Uint64>(indirect), byteCount,
+                                        bytes.data()))
+                return;
             if (indexed) {
                 const SizeT indexSize = MG_Util::GetGLTypeSize(type);
                 if (indexSize != 1 && indexSize != 2 && indexSize != 4) return;
@@ -404,12 +201,12 @@ namespace MobileGL::MG_Backend::DirectVulkan {
                 for (GLsizei i = 0; i < drawcount; ++i) {
                     DrawElementsIndirectCommand command{};
                     Memcpy(&command, bytes.data() + static_cast<SizeT>(i) * stride, sizeof(command));
-                    params[i] = {command.count, command.instanceCount, command.firstIndex,
-                                 command.baseVertex, std::bit_cast<Int32>(command.baseInstance)};
+                    params[i] = {command.count, command.instanceCount, command.firstIndex, command.baseVertex,
+                                 std::bit_cast<Int32>(command.baseInstance)};
                     const Uint64 end = (static_cast<Uint64>(command.firstIndex) + command.count) * indexSize;
                     if (end > std::numeric_limits<SizeT>::max()) return;
-                    payload.indexBufferView.indexByteSize = std::max<SizeT>(payload.indexBufferView.indexByteSize,
-                                                                          static_cast<SizeT>(end));
+                    payload.indexBufferView.indexByteSize =
+                        std::max<SizeT>(payload.indexBufferView.indexByteSize, static_cast<SizeT>(end));
                 }
                 pVulkanRenderer->MultiDrawElements(payload);
             } else {
@@ -429,46 +226,9 @@ namespace MobileGL::MG_Backend::DirectVulkan {
                 pVulkanRenderer->MultiDrawArrays(payload);
             }
         }
-#endif
-
-        MG_State::GLState::ProgramObject* TryGetDirectVulkanProgram(GLuint program) {
-            if (!MGB_CTX->ValidateProgramName(program)) {
-                return nullptr;
-            }
-            auto& programObject = MGB_CTX->GetProgramObject(program);
-            return programObject.get();
-        }
-
-        const Uint8* ResolveIndirectCommandBytes(const void* indirect, SizeT requiredBytes, const char* label) {
-            auto drawBuffer = MGB_CTX->GetBufferBindingSlot(BufferTarget::DrawIndirect).GetBoundObject();
-            if (drawBuffer) {
-                drawBuffer->SyncPersistentMappedRange();
-                // A command block a compute shader wrote is the case this whole shape exists
-                // for, and every caller here reads the words on the CPU - the per-command
-                // expansion, the baseInstance the shader emulation is fed, and the fetch
-                // range a client-memory vertex array's upload is bounded by. Reconciling the
-                // shadow first is what keeps those readings the real ones (a no-op unless a
-                // GPU write is pending).
-                drawBuffer->SyncGpuWrites();
-                const SizeT commandOffset = reinterpret_cast<SizeT>(indirect);
-                if (drawBuffer->MappedData() == nullptr || commandOffset + requiredBytes > drawBuffer->GetSize()) {
-                    MGLOG_E_ONCE("%s skipped: invalid GL_DRAW_INDIRECT_BUFFER binding or range", label);
-                    return nullptr;
-                }
-                return drawBuffer->MappedData() + commandOffset;
-            }
-
-            if (!indirect) {
-                MGLOG_E_ONCE("%s skipped: indirect pointer is null", label);
-                return nullptr;
-            }
-
-            return reinterpret_cast<const Uint8*>(indirect);
-        }
 
     } // namespace
 
-#if MOBILEGL_BUILD_DISAGGREGATED
     // P7 wave 2 package C, OQ-8 (CONTRACT-P7 §5.3): THE MONOLITH CONSUMER READS THE ARCHIVE
     // TOO, so one published list serves both of this backend's arms.
     //
@@ -478,7 +238,7 @@ namespace MobileGL::MG_Backend::DirectVulkan {
     // GetProgramResourceCache does it - over a multi-stage program with an arrayed SSBO and an
     // atomic-counter block, and asserts element-for-element equality with what the archive
     // published. That equivalence is what makes an #if here a build-time SELECTION rather than
-    // a behavioural fork, and it is the reason the case exists.
+    // a behavioral fork, and it is the reason the case exists.
     //
     // WHY AN #if AT ALL, AND WHAT IT COSTS. LinkArtifacts::storageBlocks is
     // MOBILEGL_BUILD_DISAGGREGATED-only, because one more Vector member changes the struct's
@@ -487,7 +247,7 @@ namespace MobileGL::MG_Backend::DirectVulkan {
     // SPIRV-Reflect rebuild and `ClearProgramResourceCaches`, verbatim; only this build drops
     // them - and with them the rehash hazard the ordering comment below the block-binding
     // setter documents. Retiring the pull half is the day the member stops needing its guard,
-    // which is a G1/P13 decision and not a wave-2 one; recorded in notes/p7/magma-c.md.
+    // which is a G1/P13 decision and not a wave-2 one; recorded in the phase notes.
     void ClearProgramResourceCaches() {
         // Nothing to clear: there is no cache in this build. Kept as an entry point so
         // BackendObject_DirectVulkan's two EGL-teardown call sites stay statement for
@@ -497,12 +257,13 @@ namespace MobileGL::MG_Backend::DirectVulkan {
     GLuint GetShaderStorageBlockIndex(const MG_State::GLState::ProgramObject& program, const String& name) {
         const auto& blocks = program.GetLinkReflection().storageBlocks;
         const auto find = [&blocks](const String& key) {
-            return std::find_if(blocks.begin(), blocks.end(),
+            return std::find_if(
+                blocks.begin(), blocks.end(),
                 [&](const MG_State::GLState::StorageBlockReflection& block) { return block.name == key; });
         };
         auto it = find(name);
         if (it == blocks.end()) {
-            // Archive names are normalised, so an arrayed block that GL enumerates per element
+            // Archive names are normalized, so an arrayed block that GL enumerates per element
             // - "B[0]", "B[1]" - is one entry here, spelled "B". Same second chance the cache
             // gave, for the same callers.
             const auto bracket = name.rfind('[');
@@ -528,214 +289,48 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         if (rebound >= 0) return static_cast<GLuint>(rebound);
         return blocks[blockIndex].binding;
     }
-#else
-    void ClearProgramResourceCaches() {
-        // Called from EGL teardown while the backend's m_eglStateMutex is held; GL
-        // calls are serialized in this codebase (contexts migrate threads but never
-        // run concurrently), so no other thread can be inside the unsynchronized map.
-        // Live programs in another context self-heal: their entry rebuilds from the
-        // retained generated SPIR-V on the next resource query.
-        g_programResourceCaches.clear();
-    }
-
-    GLuint GetShaderStorageBlockIndex(const MG_State::GLState::ProgramObject& program, const String& name) {
-        auto& cache = GetProgramResourceCache(program);
-        auto find = [&cache](const String& key) {
-            return std::find_if(cache.storageBlocks.begin(), cache.storageBlocks.end(),
-                [&](const StorageBlockResource& block) { return block.name == key; });
-        };
-        auto it = find(name);
-        if (it == cache.storageBlocks.end()) {
-            // Cache names are normalized (NormalizeDescriptorName drops the array suffix), so
-            // an arrayed block that GL enumerates per element - "B[0]", "B[1]" - is one entry
-            // here, spelled "B". Retry against the bare name before giving up.
-            const auto bracket = name.rfind('[');
-            if (bracket == String::npos || name.empty() || name.back() != ']') return GL_INVALID_INDEX;
-            it = find(name.substr(0, bracket));
-            if (it == cache.storageBlocks.end()) return GL_INVALID_INDEX;
-        }
-        return static_cast<GLuint>(std::distance(cache.storageBlocks.begin(), it));
-    }
-
-    GLuint GetShaderStorageBlockBinding(const MG_State::GLState::ProgramObject& program, GLuint blockIndex) {
-        auto& cache = GetProgramResourceCache(program);
-        if (blockIndex >= cache.storageBlocks.size()) {
-            return 0;
-        }
-        return cache.storageBlocks[blockIndex].binding;
-    }
-#endif
 
     void ClearBufferfi(GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil) {
         MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::ClearBufferfi called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::ClearBufferfi called with null GL context");
+        MOBILEGL_ASSERT(MG_Pipe::gPipeInputs->IsLive(), "DirectVulkan::ClearBufferfi called with null GL context");
         pVulkanRenderer->ClearBufferfi(buffer, drawbuffer, depth, stencil);
     }
 
     void ClearBufferfv(GLenum buffer, GLint drawbuffer, const GLfloat* value) {
         MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::ClearBufferfv called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::ClearBufferfv called with null GL context");
+        MOBILEGL_ASSERT(MG_Pipe::gPipeInputs->IsLive(), "DirectVulkan::ClearBufferfv called with null GL context");
         pVulkanRenderer->ClearBufferfv(buffer, drawbuffer, value);
     }
 
     void ClearBufferuiv(GLenum buffer, GLint drawbuffer, const GLuint* value) {
         MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::ClearBufferuiv called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::ClearBufferuiv called with null GL context");
+        MOBILEGL_ASSERT(MG_Pipe::gPipeInputs->IsLive(), "DirectVulkan::ClearBufferuiv called with null GL context");
         pVulkanRenderer->ClearBufferuiv(buffer, drawbuffer, value);
     }
 
     void ClearBufferiv(GLenum buffer, GLint drawbuffer, const GLint* value) {
         MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::ClearBufferiv called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::ClearBufferiv called with null GL context");
+        MOBILEGL_ASSERT(MG_Pipe::gPipeInputs->IsLive(), "DirectVulkan::ClearBufferiv called with null GL context");
         pVulkanRenderer->ClearBufferiv(buffer, drawbuffer, value);
     }
 
-    void ClearNamedFramebufferfv(const SharedPtr<MG_State::GLState::FramebufferObject>& framebuffer, GLenum buffer,
-                                 GLint drawbuffer, const GLfloat* value) {
-        MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::ClearNamedFramebufferfv called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::ClearNamedFramebufferfv called with null GL context");
-        pVulkanRenderer->ClearNamedFramebufferfv(framebuffer, buffer, drawbuffer, value);
-    }
-
-    void ClearNamedFramebufferiv(const SharedPtr<MG_State::GLState::FramebufferObject>& framebuffer, GLenum buffer,
-                                 GLint drawbuffer, const GLint* value) {
-        MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::ClearNamedFramebufferiv called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::ClearNamedFramebufferiv called with null GL context");
-        pVulkanRenderer->ClearNamedFramebufferiv(framebuffer, buffer, drawbuffer, value);
-    }
-
-    void ClearNamedFramebufferuiv(const SharedPtr<MG_State::GLState::FramebufferObject>& framebuffer, GLenum buffer,
-                                  GLint drawbuffer, const GLuint* value) {
-        MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::ClearNamedFramebufferuiv called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::ClearNamedFramebufferuiv called with null GL context");
-        pVulkanRenderer->ClearNamedFramebufferuiv(framebuffer, buffer, drawbuffer, value);
-    }
-
-    void ClearNamedFramebufferfi(const SharedPtr<MG_State::GLState::FramebufferObject>& framebuffer, GLenum buffer,
-                                 GLint drawbuffer, GLfloat depth, GLint stencil) {
-        MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::ClearNamedFramebufferfi called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::ClearNamedFramebufferfi called with null GL context");
-        pVulkanRenderer->ClearNamedFramebufferfi(framebuffer, buffer, drawbuffer, depth, stencil);
-    }
-
     void MultiDrawElementsIndirect(GLenum mode, GLenum type, const void* indirect, GLsizei drawcount, GLsizei stride) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
-            DrawWireIndirect(mode, type, indirect, drawcount, stride, true);
-            return;
-        }
-#endif
-        MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::MultiDrawElementsIndirect called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::MultiDrawElementsIndirect called with null GL context");
-        pVulkanRenderer->MultiDrawElementsIndirect(mode, type, indirect, drawcount, stride);
+        DrawWireIndirect(mode, type, indirect, drawcount, stride, true);
+        return;
     }
     void MultiDrawArraysIndirect(GLenum mode, const void* indirect, GLsizei drawcount, GLsizei stride) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
-            DrawWireIndirect(mode, 0, indirect, drawcount, stride, false);
-            return;
-        }
-#endif
-        MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::MultiDrawArraysIndirect called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::MultiDrawArraysIndirect called with null GL context");
-
-        if (drawcount <= 0) {
-            return;
-        }
-
-        // With a bound GL_DRAW_INDIRECT_BUFFER the command parameters may be GPU-written
-        // (e.g. by a compute shader), so consume them natively on the GPU.
-        auto drawBuffer = MGB_CTX->GetBufferBindingSlot(BufferTarget::DrawIndirect).GetBoundObject();
-        if (drawBuffer) {
-            pVulkanRenderer->MultiDrawArraysIndirect(mode, indirect, drawcount, stride);
-            return;
-        }
-
-        if (stride == 0) {
-            stride = sizeof(DrawArraysIndirectCommand);
-        }
-        if (stride < static_cast<GLsizei>(sizeof(DrawArraysIndirectCommand))) {
-            MGLOG_E_ONCE("MultiDrawArraysIndirect skipped: stride %d is smaller than command size %zu",
-                    stride, sizeof(DrawArraysIndirectCommand));
-            return;
-        }
-
-        // No indirect buffer bound: the pointer refers to client memory.
-        const auto* commandBytes = ResolveIndirectCommandBytes(
-            indirect,
-            static_cast<SizeT>(stride) * static_cast<SizeT>(drawcount - 1) + sizeof(DrawArraysIndirectCommand),
-            "MultiDrawArraysIndirect");
-        if (!commandBytes) {
-            return;
-        }
-
-        for (GLsizei i = 0; i < drawcount; ++i) {
-            DrawArraysIndirectCommand cmd{};
-            std::memcpy(&cmd, commandBytes + static_cast<SizeT>(i) * stride, sizeof(cmd));
-            if (cmd.count == 0 || cmd.instanceCount == 0) {
-                continue;
-            }
-
-            DrawCmd payload{};
-            payload.mode = mode;
-            payload.params.vertexCount = cmd.count;
-            payload.params.instanceCount = cmd.instanceCount;
-            payload.params.firstVertex = cmd.first;
-            payload.params.firstInstance = cmd.baseInstance;
-            pVulkanRenderer->DrawArrays(payload);
-        }
+        DrawWireIndirect(mode, 0, indirect, drawcount, stride, false);
+        return;
     }
     void MultiDrawElementsIndirectCount(GLenum mode, GLenum type, const void* indirect, GLintptr drawcount,
                                         GLsizei maxdrawcount, GLsizei stride) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
-            DrawWireIndirect(mode, type, indirect, maxdrawcount, stride, true, true, drawcount);
-            return;
-        }
-#endif
-        MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::MultiDrawElementsIndirectCount called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::MultiDrawElementsIndirectCount called with null GL context");
-        pVulkanRenderer->MultiDrawElementsIndirectCount(mode, type, indirect, drawcount, maxdrawcount, stride);
+        DrawWireIndirect(mode, type, indirect, maxdrawcount, stride, true, true, drawcount);
+        return;
     }
-    void MultiDrawArraysIndirectCount(GLenum mode, const void* indirect, GLintptr drawcount,
-                                      GLsizei maxdrawcount, GLsizei stride) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
-            DrawWireIndirect(mode, 0, indirect, maxdrawcount, stride, false, true, drawcount);
-            return;
-        }
-#endif
-        MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::MultiDrawArraysIndirectCount called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::MultiDrawArraysIndirectCount called with null GL context");
-
-        if (maxdrawcount <= 0) {
-            return;
-        }
-        if (stride == 0) {
-            stride = sizeof(DrawArraysIndirectCommand);
-        }
-        if (stride < static_cast<GLsizei>(sizeof(DrawArraysIndirectCommand))) {
-            MGLOG_E_ONCE("MultiDrawArraysIndirectCount skipped: stride %d is smaller than command size %zu",
-                    stride, sizeof(DrawArraysIndirectCommand));
-            return;
-        }
-
-        auto parameterBuffer = MGB_CTX->GetBufferBindingSlot(BufferTarget::Parameter).GetBoundObject();
-        if (!parameterBuffer || drawcount < 0 || static_cast<SizeT>(drawcount) + sizeof(Uint32) > parameterBuffer->GetSize()) {
-            MGLOG_E_ONCE("MultiDrawArraysIndirectCount skipped: invalid GL_PARAMETER_BUFFER binding or range");
-            return;
-        }
-
-        parameterBuffer->SyncPersistentMappedRange();
-        if (parameterBuffer->MappedData() == nullptr) {
-            MGLOG_E_ONCE("MultiDrawArraysIndirectCount skipped: CPU fallback cannot read parameter buffer");
-            return;
-        }
-
-        Uint32 actualDrawCount = 0;
-        std::memcpy(&actualDrawCount, parameterBuffer->MappedData() + drawcount, sizeof(actualDrawCount));
-        actualDrawCount = std::min<Uint32>(actualDrawCount, static_cast<Uint32>(maxdrawcount));
-        MultiDrawArraysIndirect(mode, indirect, static_cast<GLsizei>(actualDrawCount), stride);
+    void MultiDrawArraysIndirectCount(GLenum mode, const void* indirect, GLintptr drawcount, GLsizei maxdrawcount,
+                                      GLsizei stride) {
+        DrawWireIndirect(mode, 0, indirect, maxdrawcount, stride, false, true, drawcount);
+        return;
     }
     void DrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type,
                                      const void* indices, GLint basevertex) {
@@ -750,8 +345,10 @@ namespace MobileGL::MG_Backend::DirectVulkan {
     }
     void DrawElementsInstancedBaseVertexBaseInstance(GLenum mode, GLsizei count, GLenum type, const void* indices,
                                                      GLsizei instancecount, GLint basevertex, GLuint baseinstance) {
-        MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::DrawElementsInstancedBaseVertexBaseInstance called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::DrawElementsInstancedBaseVertexBaseInstance called with null GL context");
+        MOBILEGL_ASSERT(pVulkanRenderer,
+                        "DirectVulkan::DrawElementsInstancedBaseVertexBaseInstance called with null VulkanRenderer");
+        MOBILEGL_ASSERT(MG_Pipe::gPipeInputs->IsLive(),
+                        "DirectVulkan::DrawElementsInstancedBaseVertexBaseInstance called with null GL context");
 
         DrawIndexedCmd payload{};
         payload.mode = mode;
@@ -777,58 +374,15 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         DrawElementsInstancedBaseVertexBaseInstance(mode, count, type, indices, instancecount, 0, 0);
     }
     void DrawElementsIndirect(GLenum mode, GLenum type, const void* indirect) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
-            DrawWireIndirect(mode, type, indirect, 1, 0, true);
-            return;
-        }
-#endif
-        MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::DrawElementsIndirect called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::DrawElementsIndirect called with null GL context");
-
-        const SizeT indexSize = MG_Util::GetGLTypeSize(type);
-        if (indexSize == 0) {
-            MGLOG_E_ONCE("DrawElementsIndirect skipped: unsupported index type 0x%x", type);
-            return;
-        }
-
-        // With a bound GL_DRAW_INDIRECT_BUFFER the command parameters may be GPU-written
-        // (e.g. by a compute shader), so consume them natively on the GPU.
-        auto drawBuffer = MGB_CTX->GetBufferBindingSlot(BufferTarget::DrawIndirect).GetBoundObject();
-        if (drawBuffer) {
-            pVulkanRenderer->MultiDrawElementsIndirect(mode, type, indirect, 1, 0);
-            return;
-        }
-
-        // No indirect buffer bound: the pointer refers to client memory.
-        const auto* commandBytes =
-            ResolveIndirectCommandBytes(indirect, sizeof(DrawElementsIndirectCommand), "DrawElementsIndirect");
-        if (!commandBytes) {
-            return;
-        }
-
-        DrawElementsIndirectCommand cmd{};
-        std::memcpy(&cmd, commandBytes, sizeof(cmd));
-        if (cmd.count == 0 || cmd.instanceCount == 0) {
-            return;
-        }
-
-        DrawIndexedCmd payload{};
-        payload.mode = mode;
-        payload.indexBufferView.indexType = type;
-        payload.indexBufferView.indexByteOffset = static_cast<SizeT>(cmd.firstIndex) * indexSize;
-        payload.indexBufferView.indexByteSize = static_cast<SizeT>(cmd.count) * indexSize;
-        payload.params.indexCount = cmd.count;
-        payload.params.instanceCount = cmd.instanceCount;
-        payload.params.firstIndex = 0;
-        payload.params.vertexOffset = cmd.baseVertex;
-        payload.params.firstInstance = static_cast<Int32>(cmd.baseInstance);
-        pVulkanRenderer->DrawElements(payload);
+        DrawWireIndirect(mode, type, indirect, 1, 0, true);
+        return;
     }
     void DrawArraysInstancedBaseInstance(GLenum mode, GLint first, GLsizei count, GLsizei instancecount,
                                          GLuint baseinstance) {
-        MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::DrawArraysInstancedBaseInstance called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::DrawArraysInstancedBaseInstance called with null GL context");
+        MOBILEGL_ASSERT(pVulkanRenderer,
+                        "DirectVulkan::DrawArraysInstancedBaseInstance called with null VulkanRenderer");
+        MOBILEGL_ASSERT(MG_Pipe::gPipeInputs->IsLive(),
+                        "DirectVulkan::DrawArraysInstancedBaseInstance called with null GL context");
 
         DrawCmd payload{};
         payload.mode = mode;
@@ -842,98 +396,53 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         DrawArraysInstancedBaseInstance(mode, first, count, instancecount, 0);
     }
     void DrawArraysIndirect(GLenum mode, const void* indirect) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
-            DrawWireIndirect(mode, 0, indirect, 1, 0, false);
-            return;
-        }
-#endif
-        MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::DrawArraysIndirect called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::DrawArraysIndirect called with null GL context");
-
-        // With a bound GL_DRAW_INDIRECT_BUFFER the command parameters may be GPU-written
-        // (e.g. by a compute shader), so consume them natively on the GPU.
-        auto drawBuffer = MGB_CTX->GetBufferBindingSlot(BufferTarget::DrawIndirect).GetBoundObject();
-        if (drawBuffer) {
-            pVulkanRenderer->MultiDrawArraysIndirect(mode, indirect, 1, 0);
-            return;
-        }
-
-        // No indirect buffer bound: the pointer refers to client memory.
-        const auto* commandBytes =
-            ResolveIndirectCommandBytes(indirect, sizeof(DrawArraysIndirectCommand), "DrawArraysIndirect");
-        if (!commandBytes) {
-            return;
-        }
-
-        DrawArraysIndirectCommand cmd{};
-        std::memcpy(&cmd, commandBytes, sizeof(cmd));
-        if (cmd.count == 0 || cmd.instanceCount == 0) {
-            return;
-        }
-
-        DrawCmd payload{};
-        payload.mode = mode;
-        payload.params.vertexCount = cmd.count;
-        payload.params.instanceCount = cmd.instanceCount;
-        payload.params.firstVertex = cmd.first;
-        payload.params.firstInstance = cmd.baseInstance;
-        pVulkanRenderer->DrawArrays(payload);
+        DrawWireIndirect(mode, 0, indirect, 1, 0, false);
+        return;
     }
     void CopyTexImage2D(GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei width,
                         GLsizei height, GLint border) {
         MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::CopyTexImage2D called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::CopyTexImage2D called with null GL context");
+        MOBILEGL_ASSERT(MG_Pipe::gPipeInputs->IsLive(), "DirectVulkan::CopyTexImage2D called with null GL context");
         pVulkanRenderer->CopyTexSubImage2D(target, level, 0, 0, x, y, width, height);
     }
     void CopyTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width,
                            GLsizei height) {
         MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::CopyTexSubImage2D called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::CopyTexSubImage2D called with null GL context");
+        MOBILEGL_ASSERT(MG_Pipe::gPipeInputs->IsLive(), "DirectVulkan::CopyTexSubImage2D called with null GL context");
         pVulkanRenderer->CopyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height);
     }
-    void CopyImageSubData(const CopyImageEndpoint& src,
-                          GLenum srcTarget, GLint srcLevel, GLint srcX, GLint srcY, GLint srcZ,
-                          const CopyImageEndpoint& dst,
-                          GLenum dstTarget, GLint dstLevel, GLint dstX, GLint dstY, GLint dstZ,
-                          GLsizei srcWidth, GLsizei srcHeight, GLsizei srcDepth) {
+    void CopyImageSubData(const CopyImageEndpoint& src, GLenum srcTarget, GLint srcLevel, GLint srcX, GLint srcY,
+                          GLint srcZ, const CopyImageEndpoint& dst, GLenum dstTarget, GLint dstLevel, GLint dstX,
+                          GLint dstY, GLint dstZ, GLsizei srcWidth, GLsizei srcHeight, GLsizei srcDepth) {
         MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::CopyImageSubData called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::CopyImageSubData called with null GL context");
-        pVulkanRenderer->CopyImageSubData(src, srcTarget, srcLevel, srcX, srcY, srcZ,
-                                          dst, dstTarget, dstLevel, dstX, dstY, dstZ,
-                                          srcWidth, srcHeight, srcDepth);
+        MOBILEGL_ASSERT(MG_Pipe::gPipeInputs->IsLive(), "DirectVulkan::CopyImageSubData called with null GL context");
+        pVulkanRenderer->CopyImageSubData(src, srcTarget, srcLevel, srcX, srcY, srcZ, dst, dstTarget, dstLevel, dstX,
+                                          dstY, dstZ, srcWidth, srcHeight, srcDepth);
     }
     void GenerateMipmap(GLenum target) {
         MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::GenerateMipmap called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::GenerateMipmap called with null GL context");
+        MOBILEGL_ASSERT(MG_Pipe::gPipeInputs->IsLive(), "DirectVulkan::GenerateMipmap called with null GL context");
         pVulkanRenderer->GenerateMipmap(target);
     }
 
     void DispatchCompute(GLuint numGroupsX, GLuint numGroupsY, GLuint numGroupsZ) {
         MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::DispatchCompute called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::DispatchCompute called with null GL context");
+        MOBILEGL_ASSERT(MG_Pipe::gPipeInputs->IsLive(), "DirectVulkan::DispatchCompute called with null GL context");
         pVulkanRenderer->DispatchCompute(numGroupsX, numGroupsY, numGroupsZ);
     }
 
     void DispatchComputeIndirect(GLintptr indirect) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
-            Uint32 groups[3]{};
-            if (indirect >= 0 && pVulkanRenderer->GetWireBufferManager().ReadWireBuffer(
-                    MG_Pipe::MGPipeApplier().VerbDispatchIndirectBuffer,
-                    static_cast<Uint64>(indirect), sizeof(groups), groups))
-                pVulkanRenderer->DispatchCompute(groups[0], groups[1], groups[2]);
-            return;
-        }
-#endif
-        MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::DispatchComputeIndirect called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::DispatchComputeIndirect called with null GL context");
+        // P8-SV: THE GPU READS THE GROUP COUNTS on the wire arm too - VulkanRenderer's
+        // DispatchComputeIndirect takes its transport branch into DispatchWireComputeIndirect
+        // (WireDraw.cpp), which issues vkCmdDispatchIndirect from the verb's store. The CPU read
+        // that was here (ReadWireBuffer, a whole-GPU wait once a shader had written the store) is gone.
         pVulkanRenderer->DispatchComputeIndirect(indirect);
+        return;
     }
 
     void MemoryBarrier(GLbitfield barriers) {
         MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::MemoryBarrier called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::MemoryBarrier called with null GL context");
+        MOBILEGL_ASSERT(MG_Pipe::gPipeInputs->IsLive(), "DirectVulkan::MemoryBarrier called with null GL context");
         pVulkanRenderer->MemoryBarrier(barriers);
     }
 
@@ -987,51 +496,22 @@ namespace MobileGL::MG_Backend::DirectVulkan {
     }
 
     void ShaderStorageBlockBinding(GLuint program, const GLchar* storageBlockName, GLuint storageBlockBinding) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
-            auto& state = MG_Pipe::MGPipeApplier();
-            const auto handle = state.VerbStorageBlockProgram;
-            if (handle.Slot >= state.ShaderCsos.size() || !state.ShaderCsos[handle.Slot].Live ||
-                state.ShaderCsos[handle.Slot].Gen != handle.Gen || !storageBlockName) {
-                MGLOG_F("MGPipe: Fatal{UnmigratedVerb, \"Magma:storage-block-program-record\"}");
-                std::abort();
-            }
-            auto& record = state.ShaderCsos[handle.Slot];
-            auto found = std::find_if(record.StorageOverrides.begin(), record.StorageOverrides.end(),
-                [&](const auto& entry) { return entry.Name == storageBlockName; });
-            if (found == record.StorageOverrides.end())
-                record.StorageOverrides.push_back({storageBlockName, static_cast<Int32>(storageBlockBinding)});
-            else found->Binding = static_cast<Int32>(storageBlockBinding);
-            ++record.BindingsSerial;
-            return;
+        auto& state = MG_Pipe::MGPipeApplier();
+        const auto handle = state.VerbStorageBlockProgram;
+        if (handle.Slot >= state.ShaderCsos.size() || !state.ShaderCsos[handle.Slot].Live ||
+            state.ShaderCsos[handle.Slot].Gen != handle.Gen || !storageBlockName) {
+            MGLOG_F("MGPipe: Fatal{UnmigratedVerb, \"Magma:storage-block-program-record\"}");
+            std::abort();
         }
-#endif
-        auto* programObject = TryGetDirectVulkanProgram(program);
-        if (!programObject || storageBlockName == nullptr) return;
-        const Int maxBindings =
-#if MOBILEGL_BUILD_DISAGGREGATED
-            // P5c (hd, CONTRACT-P5C §3.7): with an active transport the dynamic parameters are
-            // the SERVER's own backend's - the client caps mirror (pActiveBackendObject) is
-            // client memory the apply thread may not name (rule E). Monolith reads the mirror
-            // as it always did.
-            MG_Config::Transport != MG_Config::TransportMode::Monolith
-                ? (MG_Remote::Server::ServerLoopInstance().Backend() != nullptr
-                       ? static_cast<Int>(MG_Remote::Server::ServerLoopInstance().Backend()
-                                              ->GetDynamicParameters()
-                                              .MaxShaderStorageBufferBindings)
-                       : 0)
-                :
-#endif
-            pActiveBackendObject
-                ? pActiveBackendObject->GetDynamicParameters().MaxShaderStorageBufferBindings
-                : 0;
-        if (storageBlockBinding >= static_cast<GLuint>(maxBindings)) {
-            MGB_CTX->RecordError(
-                ErrorCode::InvalidValue,
-                MakeUnique<GenericErrorInfo>("DirectVulkan", __func__, "Shader storage binding is out of range."));
-            return;
-        }
-#if MOBILEGL_BUILD_DISAGGREGATED
+        auto& record = state.ShaderCsos[handle.Slot];
+        auto found = std::find_if(record.StorageOverrides.begin(), record.StorageOverrides.end(),
+                                  [&](const auto& entry) { return entry.Name == storageBlockName; });
+        if (found == record.StorageOverrides.end())
+            record.StorageOverrides.push_back({storageBlockName, static_cast<Int32>(storageBlockBinding)});
+        else
+            found->Binding = static_cast<Int32>(storageBlockBinding);
+        ++record.BindingsSerial;
+        return;
         // P7 wave 2 package C, OQ-8: NOTHING LEFT TO PATCH, and the hazard goes with it.
         //
         // The frontend has already recorded the new binding on the program, and that record is
@@ -1051,46 +531,14 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         // cache is the retirement. The pull build below keeps both.
         (void)storageBlockBinding;
     }
-#else
-        // The frontend already validated that the name denotes an active block, and has
-        // already recorded the new binding on the program - which is what reseeds this cache
-        // whenever it is rebuilt. Writing the entry here as well keeps an ALREADY-BUILT cache
-        // (the common case: the very next draw reads it) from having to be thrown away.
-        //
-        // Resolve the index BEFORE taking the reference, and bounds-check the way the
-        // sibling getter does. GetShaderStorageBlockIndex re-enters GetProgramResourceCache,
-        // which indexes g_programResourceCaches and can therefore insert - and that map is
-        // open-addressed, so a rehash MOVES its entries and a reference taken before the
-        // call is left dangling. Binding a program's storage block
-        // while another program's entry was still absent from the cache was a reproducible
-        // segfault (ProgramPipelineScenario's two storage-block cases, in one process).
-        const GLuint blockIndex = GetShaderStorageBlockIndex(*programObject, storageBlockName);
-        if (blockIndex == GL_INVALID_INDEX) return;
-        auto& cache = GetProgramResourceCache(*programObject);
-        if (blockIndex >= cache.storageBlocks.size()) return;
-        cache.storageBlocks[blockIndex].binding = storageBlockBinding;
-    }
-#endif
     void ReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void* pixels) {
         MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::ReadPixels called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::ReadPixels called with null GL context");
+        MOBILEGL_ASSERT(MG_Pipe::gPipeInputs->IsLive(), "DirectVulkan::ReadPixels called with null GL context");
         pVulkanRenderer->ReadPixels(x, y, width, height, format, type, pixels);
     }
-    void GetTexImage(GLenum target, GLint level, GLenum format, GLenum type, GLvoid* pixels) {
-        MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::GetTexImage called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::GetTexImage called with null GL context");
-        pVulkanRenderer->GetTexImage(target, level, format, type, pixels);
-    }
-    void GetTextureImage(const SharedPtr<MG_State::GLState::ITextureObject>& texture, TextureUploadTarget uploadTarget,
-                         GLint level, GLenum format, GLenum type, GLsizei bufSize, GLvoid* pixels) {
-        MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::GetTextureImage called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::GetTextureImage called with null GL context");
-        pVulkanRenderer->GetTextureImage(texture, uploadTarget, level, format, type, bufSize, pixels);
-    }
-
     void Clear(GLbitfield mask) {
         MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::Clear called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::Clear called with null GL context");
+        MOBILEGL_ASSERT(MG_Pipe::gPipeInputs->IsLive(), "DirectVulkan::Clear called with null GL context");
         pVulkanRenderer->Clear(mask);
     }
 
@@ -1113,59 +561,24 @@ namespace MobileGL::MG_Backend::DirectVulkan {
     // memory) into uint32 values with the loop-closing first index appended.
     static Bool BuildClosedLineLoopIndices(GLsizei count, GLenum type, const void* indices,
                                            Vector<Uint32>& outIndices) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
-            const SizeT width = MG_Util::GetGLTypeSize(type);
-            if ((width != 1 && width != 2 && width != 4) || count < 2) return false;
-            const auto& bound = MG_Pipe::MGPipeApplier().IndexBuffer;
-            Vector<Uint8> owned;
-            const Uint8* bytes = static_cast<const Uint8*>(indices);
-            if (!MG_Pipe::MGPipeHandleIsNull(bound.Res)) {
-                owned.resize(static_cast<SizeT>(count) * width);
-                const Uint64 offset = bound.Offset + reinterpret_cast<Uint64>(indices);
-                if (offset < bound.Offset || !pVulkanRenderer->GetWireBufferManager().ReadWireBuffer(
-                        bound.Res, offset, owned.size(), owned.data())) return false;
-                bytes = owned.data();
-            }
-            if (!bytes) return false;
-            outIndices.resize(static_cast<SizeT>(count) + 1);
-            for (GLsizei i = 0; i < count; ++i) {
-                outIndices[i] = 0;
-                Memcpy(&outIndices[i], bytes + static_cast<SizeT>(i) * width, width);
-            }
-            outIndices[count] = outIndices[0];
-            return true;
-        }
-#endif
-        const SizeT indexSize = MG_Util::GetGLTypeSize(type);
-        if (indexSize == 0 || count < 2) {
-            return false;
-        }
-        const Uint8* indexBytes = nullptr;
-        const auto& vao = *MGB_CTX->GetBoundVertexArray();
-        const auto& indexBufferShared = vao.GetIndexBufferBindingSlot().GetBoundObject();
-        if (indexBufferShared != nullptr) {
-            const SizeT offset = reinterpret_cast<SizeT>(indices);
-            const SizeT bufferSize = indexBufferShared->GetSize();
-            if (indexBufferShared->MappedData() == nullptr || offset > bufferSize ||
-                static_cast<SizeT>(count) * indexSize > bufferSize - offset) {
+        const SizeT width = MG_Util::GetGLTypeSize(type);
+        if ((width != 1 && width != 2 && width != 4) || count < 2) return false;
+        const auto& bound = MG_Pipe::MGPipeApplier().IndexBuffer;
+        Vector<Uint8> owned;
+        const Uint8* bytes = static_cast<const Uint8*>(indices);
+        if (!MG_Pipe::MGPipeHandleIsNull(bound.Res)) {
+            owned.resize(static_cast<SizeT>(count) * width);
+            const Uint64 offset = bound.Offset + reinterpret_cast<Uint64>(indices);
+            if (offset < bound.Offset ||
+                !pVulkanRenderer->GetWireBufferManager().ReadWireBuffer(bound.Res, offset, owned.size(), owned.data()))
                 return false;
-            }
-            indexBufferShared->SyncPersistentMappedRange();
-            indexBytes = indexBufferShared->MappedData() + offset;
-        } else {
-            indexBytes = static_cast<const Uint8*>(indices);
-            if (indexBytes == nullptr) {
-                return false;
-            }
+            bytes = owned.data();
         }
+        if (!bytes) return false;
         outIndices.resize(static_cast<SizeT>(count) + 1);
         for (GLsizei i = 0; i < count; ++i) {
-            switch (indexSize) {
-            case 1: outIndices[i] = indexBytes[i]; break;
-            case 2: outIndices[i] = reinterpret_cast<const Uint16*>(indexBytes)[i]; break;
-            default: outIndices[i] = reinterpret_cast<const Uint32*>(indexBytes)[i]; break;
-            }
+            outIndices[i] = 0;
+            Memcpy(&outIndices[i], bytes + static_cast<SizeT>(i) * width, width);
         }
         outIndices[count] = outIndices[0];
         return true;
@@ -1173,7 +586,7 @@ namespace MobileGL::MG_Backend::DirectVulkan {
 
     void DrawArrays(GLenum mode, GLint first, GLsizei count) {
         MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::DrawArrays called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::DrawArrays called with null GL context");
+        MOBILEGL_ASSERT(MG_Pipe::gPipeInputs->IsLive(), "DirectVulkan::DrawArrays called with null GL context");
 
         if (mode == GL_LINE_LOOP) {
             if (count < 2) {
@@ -1198,7 +611,7 @@ namespace MobileGL::MG_Backend::DirectVulkan {
 
     void DrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
         MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::DrawElements called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::DrawElements called with null GL context");
+        MOBILEGL_ASSERT(MG_Pipe::gPipeInputs->IsLive(), "DirectVulkan::DrawElements called with null GL context");
 
         if (mode == GL_LINE_LOOP) {
             Vector<Uint32> closedIndices;
@@ -1222,30 +635,13 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         // batch that command buffer belongs to - the handle SetupDraw is holding goes stale, and
         // the next vkCmd* records into a command buffer that is no longer the frame's. Reconciling
         // HERE, before SetupDraw starts recording, keeps the wait out of the recording.
-        if (MG_Config::Transport == MG_Config::TransportMode::Monolith) {
-            const auto& currentVAO = MGB_CTX->GetBoundVertexArray();
-            Bool clientArray = false;
-            if (currentVAO) {
-                for (const auto& attribute : currentVAO->GetAllAttributes()) {
-                    if (attribute.Enabled && !attribute.Buffer) {
-                        clientArray = true;
-                        break;
-                    }
-                }
-            }
-            if (clientArray) {
-                if (const auto& elementBuffer = currentVAO->GetIndexBufferBindingSlot().GetBoundObject()) {
-                    elementBuffer->SyncGpuWrites();
-                }
-            }
-        }
 
         pVulkanRenderer->DrawElements(payload);
     }
 
     void MultiDrawArrays(GLenum mode, const GLint* first, const GLsizei* count, GLsizei drawcount) {
         MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::MultiDrawArrays called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::MultiDrawArrays called with null GL context");
+        MOBILEGL_ASSERT(MG_Pipe::gPipeInputs->IsLive(), "DirectVulkan::MultiDrawArrays called with null GL context");
         if (drawcount <= 0) {
             return;
         }
@@ -1254,7 +650,7 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         payload.mode = mode;
 
         // TODO: allocate draw cmd buf elsewhere
-        static Vector<DrawCmdParam> params;
+        static thread_local Vector<DrawCmdParam> params;
         params.clear();
         params.resize(drawcount);
 
@@ -1291,21 +687,13 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         // MultiDrawIndexedCmd left the client-memory shape addressing a view whose byte
         // offset is a hardcoded 0, so UploadAndBindIndexBuffer saw a null client pointer,
         // declined the whole batch and painted nothing.)
-#if MOBILEGL_BUILD_DISAGGREGATED
-        const Bool noIndexBuffer = MG_Config::Transport != MG_Config::TransportMode::Monolith
-            ? MG_Pipe::MGPipeHandleIsNull(MG_Pipe::MGPipeApplier().IndexBuffer.Res)
-            : MGB_CTX->GetBoundVertexArray()->GetIndexBufferBindingSlot().GetBoundObject() == nullptr;
+        const Bool noIndexBuffer = MG_Pipe::MGPipeHandleIsNull(MG_Pipe::MGPipeApplier().IndexBuffer.Res);
         if (noIndexBuffer) {
-#else
-        const auto& vao = *MGB_CTX->GetBoundVertexArray();
-        if (vao.GetIndexBufferBindingSlot().GetBoundObject() == nullptr) {
-#endif
             for (GLsizei i = 0; i < drawcount; ++i) {
                 if (count[i] <= 0) {
                     continue;
                 }
-                DrawElementsBaseVertex(mode, count[i], type, indices[i],
-                                       basevertex != nullptr ? basevertex[i] : 0);
+                DrawElementsBaseVertex(mode, count[i], type, indices[i], basevertex != nullptr ? basevertex[i] : 0);
             }
             return;
         }
@@ -1327,7 +715,7 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         const Uint32 indexSizeShift = static_cast<Uint32>(std::countr_zero(indexSize));
 
         // TODO: allocate draw cmd buf elsewhere
-        static Vector<DrawIndexedCmdParam> params;
+        static thread_local Vector<DrawIndexedCmdParam> params;
         params.clear();
         params.resize(drawcount);
 
@@ -1339,9 +727,8 @@ namespace MobileGL::MG_Backend::DirectVulkan {
             // TODO: this index view needs a redesign, now there's a lotta redundant uploads
 
             payload.indexBufferView.indexByteOffset = 0;
-            payload.indexBufferView.indexByteSize =
-                    std::max(reinterpret_cast<SizeT>(indices[i]) + count[i] * indexSize,
-                             payload.indexBufferView.indexByteSize);
+            payload.indexBufferView.indexByteSize = std::max(reinterpret_cast<SizeT>(indices[i]) + count[i] * indexSize,
+                                                             payload.indexBufferView.indexByteSize);
 
             auto& param = params[i];
 
@@ -1356,16 +743,10 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         pVulkanRenderer->MultiDrawElements(payload);
     }
 
-    void MultiDrawElements(GLenum mode, const GLsizei* count, GLenum type, const GLvoid* const* indices,
-                           GLsizei drawcount) {
-        MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::MultiDrawElements called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::MultiDrawElements called with null GL context");
-        MultiDrawElementsImpl(mode, count, type, indices, drawcount, nullptr);
-    }
-
     void DrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices, GLint basevertex) {
         MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::DrawElementsBaseVertex called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::DrawElementsBaseVertex called with null GL context");
+        MOBILEGL_ASSERT(MG_Pipe::gPipeInputs->IsLive(),
+                        "DirectVulkan::DrawElementsBaseVertex called with null GL context");
         if (mode == GL_LINE_LOOP) {
             Vector<Uint32> closedIndices;
             if (BuildClosedLineLoopIndices(count, type, indices, closedIndices)) {
@@ -1389,24 +770,16 @@ namespace MobileGL::MG_Backend::DirectVulkan {
     void MultiDrawElementsBaseVertex(GLenum mode, const GLsizei* count, GLenum type, const GLvoid* const* indices,
                                      GLsizei drawcount, const GLint* basevertex) {
         MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::MultiDrawElementsBaseVertex called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::MultiDrawElementsBaseVertex called with null GL context");
+        MOBILEGL_ASSERT(MG_Pipe::gPipeInputs->IsLive(),
+                        "DirectVulkan::MultiDrawElementsBaseVertex called with null GL context");
         MultiDrawElementsImpl(mode, count, type, indices, drawcount, basevertex);
     }
 
     void BlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1,
                          GLint dstY1, GLbitfield mask, GLenum filter) {
         MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::BlitFramebuffer called with null VulkanRenderer");
-        MOBILEGL_ASSERT(MGB_CTX_LIVE, "DirectVulkan::BlitFramebuffer called with null GL context");
+        MOBILEGL_ASSERT(MG_Pipe::gPipeInputs->IsLive(), "DirectVulkan::BlitFramebuffer called with null GL context");
         pVulkanRenderer->BlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
-    }
-
-    void BlitNamedFramebuffer(const SharedPtr<MG_State::GLState::FramebufferObject>& readFramebuffer,
-                              const SharedPtr<MG_State::GLState::FramebufferObject>& drawFramebuffer,
-                              GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0,
-                              GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter) {
-        MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::BlitNamedFramebuffer called with null VulkanRenderer");
-        pVulkanRenderer->BlitNamedFramebuffer(readFramebuffer, drawFramebuffer, srcX0, srcY0, srcX1, srcY1, dstX0,
-                                              dstY0, dstX1, dstY1, mask, filter);
     }
 
     namespace {
@@ -1424,6 +797,8 @@ namespace MobileGL::MG_Backend::DirectVulkan {
             // old renderer's GPU work is long complete, and the index must
             // not be compared against the new renderer's restarted counter.
             Uint64 rendererGeneration = 0;
+            // P13 W4: status polls answered "not yet" while the batch was still unsubmitted.
+            mutable Uint32 unsubmittedPolls = 0;
         };
     } // namespace
 
@@ -1450,8 +825,7 @@ namespace MobileGL::MG_Backend::DirectVulkan {
             pVulkanRenderer->FlushForSyncPoint(sync->submitIndex);
         }
         if (timeout == 0) {
-            return pVulkanRenderer->IsSubmitIndexComplete(sync->submitIndex) ? GL_ALREADY_SIGNALED
-                                                                             : GL_TIMEOUT_EXPIRED;
+            return pVulkanRenderer->IsSubmitIndexComplete(sync->submitIndex) ? GL_ALREADY_SIGNALED : GL_TIMEOUT_EXPIRED;
         }
         // Blocking wait: flush even without the flush bit - the sync's batch
         // can only be submitted from this thread, so waiting on an unflushed
@@ -1482,7 +856,21 @@ namespace MobileGL::MG_Backend::DirectVulkan {
             return true;
         }
         // Pure status read (glGetSynciv must not flush).
-        return pVulkanRenderer->IsSubmitIndexComplete(sync->submitIndex);
+        if (pVulkanRenderer->IsSubmitIndexComplete(sync->submitIndex)) return true;
+        // P13 W4: A STATUS POLL THAT CAN NEVER BE ANSWERED. On the record arm a frame's draws stay
+        // in one command buffer (and one render pass) until something submits it, so a client that
+        // only polls - glGetSynciv in a loop, no flush bit, no swap - waits for work nothing will
+        // ever hand the GPU. Under split the apply thread submits when it goes idle (the server's
+        // fence report, one ClientWaitSync(FLUSH, 0)); monolith has no idle moment, so a poller that
+        // keeps asking the same unsubmitted fence is that moment. The threshold keeps an ordinary
+        // once-a-frame status read from splitting the frame it is polled in.
+        constexpr Uint32 kPollsBeforeIdleFlush = 64;
+        if (MG_Config::RecordArmAliasesFrontend() && ++sync->unsubmittedPolls >= kPollsBeforeIdleFlush) {
+            sync->unsubmittedPolls = 0;
+            pVulkanRenderer->FlushForSyncPoint(sync->submitIndex);
+            return pVulkanRenderer->IsSubmitIndexComplete(sync->submitIndex);
+        }
+        return false;
     }
 
     namespace {
@@ -1491,7 +879,12 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         // records are shared (SharedPtr) with the owning pool's pending list,
         // so deleting the query while results are still in flight is safe.
         struct VulkanTimerQuery {
-            enum class Kind : Uint8 { Timer, Occlusion, XfbWritten, XfbGenerated };
+            enum class Kind : Uint8 {
+                Timer,
+                Occlusion,
+                XfbWritten,
+                XfbGenerated
+            };
             Kind kind = Kind::Timer;
             SharedPtr<VkTimerQueryManager::TimestampRecord> begin;
             SharedPtr<VkTimerQueryManager::TimestampRecord> end;
@@ -1620,22 +1013,20 @@ namespace MobileGL::MG_Backend::DirectVulkan {
             *outNanoseconds = samples;
             return true;
         }
-        if (query->kind == VulkanTimerQuery::Kind::XfbWritten ||
-            query->kind == VulkanTimerQuery::Kind::XfbGenerated) {
+        if (query->kind == VulkanTimerQuery::Kind::XfbWritten || query->kind == VulkanTimerQuery::Kind::XfbGenerated) {
             Uint64 primitives = 0;
             if (!pVulkanRenderer->ResolveXfbQueryResult(query->occlusionSlots, query->rerouteSlots,
                                                         query->kind == VulkanTimerQuery::Kind::XfbGenerated,
                                                         primitives)) {
                 return false;
             }
-            if (query->kind == VulkanTimerQuery::Kind::XfbGenerated &&
-                !query->pausedPrimitivesCountedByGpu &&
+            if (query->kind == VulkanTimerQuery::Kind::XfbGenerated && !query->pausedPrimitivesCountedByGpu &&
 #if MOBILEGL_BUILD_DISAGGREGATED
                 MG_Config::Transport == MG_Config::TransportMode::Monolith &&
 #endif
-                MGB_CTX_LIVE) {
-                primitives += MGB_CTX->GetTransformFeedbackPausedPrimitiveCounter() -
-                              query->pausedPrimitiveSnapshot;
+                MG_Pipe::gPipeInputs->IsLive()) {
+                primitives +=
+                    MG_Pipe::gPipeInputs->GetTransformFeedbackPausedPrimitiveCounter() - query->pausedPrimitiveSnapshot;
             }
             *outNanoseconds = primitives;
             return true;
@@ -1684,7 +1075,9 @@ namespace MobileGL::MG_Backend::DirectVulkan {
 #if MOBILEGL_BUILD_DISAGGREGATED
             MG_Config::Transport == MG_Config::TransportMode::Monolith &&
 #endif
-            MGB_CTX_LIVE ? MGB_CTX->GetTransformFeedbackPausedPrimitiveCounter() : 0;
+                    MG_Pipe::gPipeInputs->IsLive()
+                ? MG_Pipe::gPipeInputs->GetTransformFeedbackPausedPrimitiveCounter()
+                : 0;
         // Read AFTER StartXfbQueryCapture, which is where a failed reroute-pool creation
         // disarms: the answer is then what this span will actually do for every draw.
         query->pausedPrimitivesCountedByGpu = generated && pVulkanRenderer->ArePausedDrawsGpuCounted();
@@ -1697,9 +1090,8 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         if (query == nullptr || query->rendererGeneration != GetRendererGeneration()) {
             return;
         }
-        pVulkanRenderer->StopXfbQueryCapture(
-            query->kind == VulkanTimerQuery::Kind::XfbGenerated ? 1u : 0u, query->occlusionSlots,
-            query->rerouteSlots);
+        pVulkanRenderer->StopXfbQueryCapture(query->kind == VulkanTimerQuery::Kind::XfbGenerated ? 1u : 0u,
+                                             query->occlusionSlots, query->rerouteSlots);
     }
 
     BackendQueryHandle BeginOcclusionQuery() {
@@ -1731,7 +1123,12 @@ namespace MobileGL::MG_Backend::DirectVulkan {
     }
 
     void Present() {
-        MOBILEGL_ASSERT(pVulkanRenderer, "DirectVulkan::Present called with null VulkanRenderer");
+        // A served session's renderer is gone once its client released its resources; a present
+        // that still reaches it has nothing to show and is dropped rather than dereferenced.
+        if (!pVulkanRenderer) {
+            MGLOG_E_ONCE("DirectVulkan: a present reached a session whose renderer is already released; dropped");
+            return;
+        }
         pVulkanRenderer->Present();
         // THE frame boundary for the MGPipe counters, at the backend entry point rather
         // than inside VulkanRenderer::Present: that function has an early return for the
@@ -1740,5 +1137,54 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         if (MG_Util::PipeStats::Enabled()) {
             MG_Util::PipeStats::OnPresent();
         }
+    }
+
+    namespace {
+        // Per session: each client asks for its own interval.
+        SessionLocal<Optional<Int>> g_requestedSwapInterval;
+    } // namespace
+
+    void SetSwapInterval(Int interval) {
+        *g_requestedSwapInterval = interval;
+        if (pVulkanRenderer) {
+            pVulkanRenderer->SetSwapInterval(interval);
+        }
+    }
+
+    Optional<Int> GetRequestedSwapInterval() {
+        return *g_requestedSwapInterval;
+    }
+
+#if MOBILEGL_BUILD_DISAGGREGATED
+    void ForgetRequestedSwapInterval() {
+        g_requestedSwapInterval->reset();
+    }
+#endif
+
+    DescriptorPoolCensus GetDescriptorPoolCensus() {
+#if MOBILEGL_BUILD_DISAGGREGATED
+        // P11 M2: UNDER A TRANSPORT THE POOLS ARE THE SERVER RENDERER'S, and its apply thread
+        // grows, rewinds and trims them while the test thread would be reading - a census taken
+        // after a swap the client ran ahead of, or mid-burst, walks a set cache BeginFrame may be
+        // clearing. Inproc, the server is a thread of this process: the read is posted to it as
+        // the test probe, which runs between drain batches, so it sees every record published
+        // before it and none half-applied - without waiting on the GPU, which is the point of the
+        // trim case (it gives a burst back with other slots' work in flight). Spawn and tcp keep
+        // their pools in another process; the client has no renderer and answers unavailable.
+        if (MG_Config::Transport != MG_Config::TransportMode::Monolith &&
+            !MG_Remote::Server::ServerLoop::OnApplyThread()) {
+            if (MG_Config::Transport != MG_Config::TransportMode::InProcess) return DescriptorPoolCensus{};
+            DescriptorPoolCensus census{};
+            const MobileGLResult result = MG_Remote::Server::ServerLoopInstance().RunProbeOnApplyThreadForTesting(
+                +[](void* user) -> MobileGLResult {
+                    *static_cast<DescriptorPoolCensus*>(user) =
+                        pVulkanRenderer ? pVulkanRenderer->GetDescriptorPoolCensus() : DescriptorPoolCensus{};
+                    return MOBILEGL_OK;
+                },
+                &census);
+            return result == MOBILEGL_OK ? census : DescriptorPoolCensus{};
+        }
+#endif
+        return pVulkanRenderer ? pVulkanRenderer->GetDescriptorPoolCensus() : DescriptorPoolCensus{};
     }
 } // namespace MobileGL::MG_Backend::DirectVulkan

@@ -16,30 +16,31 @@
 
 #include <MG_Backend/MGPipe/PipeInputs.h>
 
-#if MOBILEGL_BUILD_DISAGGREGATED
 // MGPipeUnmigratedEmulation's split arm reads MG_Config::Transport, which is what tells an
 // emulation site whether it is running inside a server or in the monolith it was written for.
 #include <Config.h>
-#endif
 
 #if MOBILEGL_PIPE_VERIFY
 // THE ONE PLACE THE PROGRAM ARCHIVE'S CODEC IS CALLED, and it is compiled into the VERIFY
 // build only. In monolith the archive does not travel - MGPProgramDesc's seven blob refs are
 // declared with Size 0 and the two structs ride beside the record through the entry point's
 // companion pointers - so a push build pays nothing for it and the header keeps its forward
-// declarations. The verify build serialises, deserialises and compares before storing, which
+// declarations. The verify build serializes, deserializes and compares before storing, which
 // makes the codec LIVE CODE WITH A GATE rather than dead code with a unit test.
 #include <MG_State/GLState/ProgramState/ProgramArtifactsCodec.h>
 #endif
 
-#if MOBILEGL_BUILD_DISAGGREGATED
 // P7 wave 0: the seam the Magma wire funnels in MG_Backend die through. Declared in MG_Pipe and
-// DEFINED below, so MG_Backend names no MG_Remote symbol of its own to reach Session::Fail.
+// DEFINED below, so MG_Backend names no MG_Remote symbol of its own to reach Session::Fail. P13 W5:
+// in every build, for the record arm's fail / latch half.
 #include <MG_Pipe/PipeSessionFail.h>
+#include <MG_Pipe/PipeClientSeam.h>
+#if MOBILEGL_BUILD_DISAGGREGATED
 // R-6's tier gate. One spelling, asked at the one place the decline is decided. Outside the
 // MOBILEGL_PIPE_VERIFY block above on purpose: the tier is a property of the BUILD, not of the
 // comparator, and a split build without the comparator still declines every acquisition.
-#include <MG_Remote/Client/PersistentMapTracker.h>
+#include <MG_State/GLState/BufferState/PersistentMapTracker.h>
+#include <MG_Remote/Client/AdoptTierChoice.h>
 // P5c (ct), CONTRACT-P5C.md §6 layer 2: MGPipeApplierReset's role guard asks
 // ServerLoop::OnApplyThread() - the one predicate that tells the GL thread from the thread
 // that owns g_applier under an active transport - and ClientSession::Active(), which is what
@@ -48,11 +49,13 @@
 #include <MG_Remote/Client/ClientSession.h>
 #include <MG_Remote/Server/ServerLoop.h>
 #include <MG_Remote/Server/ServerSession.h>
-#include <MG_Remote/Server/StagedTextureStore.h>
 #include <MG_Remote/CapsCodec.h>
 #endif
+#include <MG_Backend/Record/StagedTextureStore.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -114,7 +117,106 @@
 
 namespace MobileGL::MG_Pipe {
 
-#if MOBILEGL_BUILD_DISAGGREGATED
+    // ----------------------------------------------------------------------------
+    // P13 W5: THE RECORD ARM'S FAIL / LATCH SEAM (PipeSessionFail.h). Constant-initialized
+    // pointers, so a registration made during another translation unit's static init (FatalFunnel.cpp)
+    // is never overwritten by this one's.
+    namespace {
+        constinit MGPipeRecordFailHook g_recordFailHook = nullptr;
+        constinit MGPipeRecordLatchHook g_recordLatchHook = nullptr;
+        constinit MGPipeRecordLatchedHook g_recordLatchedHook = nullptr;
+
+        void FormatRecordLine(char (&line)[512], const char* fmt, va_list args) {
+            const int written = std::vsnprintf(line, sizeof(line), fmt, args);
+            if (written < 0) {
+                std::snprintf(line, sizeof(line), "MGPipe: unformattable Fatal diagnostic (format=%s)", fmt);
+            }
+        }
+
+        [[noreturn]] void RecordDeath(MGFatalFamily family, const char* line) {
+            if (g_recordFailHook != nullptr) g_recordFailHook(family, line);
+            // NO HOOK (no MG_Remote in this library): the line, its stderr echo - the logger's
+            // console sink is off and a gtest death matcher reads the child's stderr - and the abort.
+            MGLOG_F("%s", line);
+            std::fputs(line, stderr);
+            std::fputc('\n', stderr);
+            std::fflush(stderr);
+            std::abort();
+        }
+    } // namespace
+
+    void MGPipeInstallRecordFailHooks(MGPipeRecordFailHook fail, MGPipeRecordLatchHook latch,
+                                      MGPipeRecordLatchedHook latched) {
+        g_recordFailHook = fail;
+        g_recordLatchHook = latch;
+        g_recordLatchedHook = latched;
+    }
+
+    void MGPipeRecordFail(MGFatalFamily family, const char* fmt, ...) {
+        char line[512];
+        va_list args;
+        va_start(args, fmt);
+        FormatRecordLine(line, fmt, args);
+        va_end(args);
+        RecordDeath(family, line);
+    }
+
+    bool MGPipeRecordLatch(MGFatalFamily family, const char* fmt, ...) {
+        char line[512];
+        va_list args;
+        va_start(args, fmt);
+        FormatRecordLine(line, fmt, args);
+        va_end(args);
+        if (g_recordLatchHook != nullptr) return g_recordLatchHook(family, line);
+        RecordDeath(family, line);
+    }
+
+    bool MGPipeRecordLatched() {
+        return g_recordLatchedHook != nullptr && g_recordLatchedHook();
+    }
+
+    void MGPipeProtocolFatal(const char* what, const char* detail) {
+        MGPipeRecordFail(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"%s\"} %s", what,
+                         detail != nullptr ? detail : "");
+    }
+
+    void MGPipeProtocolFatalAt(const char* what, Uint64 got, Uint64 expected) {
+        MGPipeRecordFail(MGFatalFamily::ProtocolCorruption,
+                         "MGPipe: Fatal{ProtocolCorruption, \"%s\"} got=%llu expected=%llu", what,
+                         static_cast<unsigned long long>(got), static_cast<unsigned long long>(expected));
+    }
+
+    MGPipeRecordFailHook MGPipeRecordFailHookInstalled() {
+        return g_recordFailHook;
+    }
+    MGPipeRecordLatchHook MGPipeRecordLatchHookInstalled() {
+        return g_recordLatchHook;
+    }
+    MGPipeRecordLatchedHook MGPipeRecordLatchedHookInstalled() {
+        return g_recordLatchedHook;
+    }
+
+    // P13 W5: the client session's device-loss answer (PipeClientSeam.h). Constant-initialized for
+    // the same static-init reason as the hooks above.
+    namespace {
+        constinit MGPipeClientDeviceLostProbe g_clientDeviceLostProbe = nullptr;
+    } // namespace
+    void MGPipeSetClientDeviceLostProbe(MGPipeClientDeviceLostProbe probe) {
+        g_clientDeviceLostProbe = probe;
+    }
+    Bool MGPipeClientDeviceLost() {
+        return g_clientDeviceLostProbe != nullptr && g_clientDeviceLostProbe();
+    }
+    namespace {
+        constinit MGPipeClientLossConfirmer g_clientLossConfirmer = nullptr;
+    } // namespace
+    void MGPipeSetClientLossConfirmer(MGPipeClientLossConfirmer confirmer) {
+        g_clientLossConfirmer = confirmer;
+    }
+    Bool MGPipeClientConfirmLossAfterDecline(Uint32 waitMs) {
+        return g_clientLossConfirmer != nullptr && g_clientLossConfirmer(waitMs);
+    }
+
     // ----------------------------------------------------------------------------
     // THE BACKEND-SIDE SESSION-FAIL SEAM (P7 wave 0). PipeSessionFail.h holds the argument;
     // this is the whole implementation.
@@ -129,9 +231,13 @@ namespace MobileGL::MG_Pipe {
         MGPipeSessionFailHook g_sessionFailHook = nullptr;
     } // namespace
 
-    void MGPipeInstallSessionFailHook(MGPipeSessionFailHook hook) { g_sessionFailHook = hook; }
+    void MGPipeInstallSessionFailHook(MGPipeSessionFailHook hook) {
+        g_sessionFailHook = hook;
+    }
 
-    MGPipeSessionFailHook MGPipeSessionFailHookInstalled() { return g_sessionFailHook; }
+    MGPipeSessionFailHook MGPipeSessionFailHookInstalled() {
+        return g_sessionFailHook;
+    }
 
     void MGPipeSessionFail(MGPipeFatalFamily family, const char* fmt, ...) {
         // The same 512-byte buffer and the same fallback SessionFail and WireLogFatal use, so a
@@ -142,8 +248,7 @@ namespace MobileGL::MG_Pipe {
         const int written = std::vsnprintf(line, sizeof(line), fmt, args);
         va_end(args);
         if (written < 0) {
-            std::snprintf(line, sizeof(line),
-                          "MGPipe: unformattable Fatal diagnostic (format=%s)", fmt);
+            std::snprintf(line, sizeof(line), "MGPipe: unformattable Fatal diagnostic (format=%s)", fmt);
         }
         if (g_sessionFailHook != nullptr) g_sessionFailHook(family, line);
         // NO HOOK: exactly what the three funnels did before this seam existed - the line, then
@@ -154,7 +259,38 @@ namespace MobileGL::MG_Pipe {
         MGLOG_F("%s", line);
         std::abort();
     }
-#endif
+
+    namespace {
+        MGPipeSessionLatchHook g_sessionLatchHook = nullptr;
+        MGPipeSessionLatchArmedHook g_sessionLatchArmedHook = nullptr;
+    } // namespace
+
+    void MGPipeInstallSessionLatchHook(MGPipeSessionLatchHook hook, MGPipeSessionLatchArmedHook armed) {
+        g_sessionLatchHook = hook;
+        g_sessionLatchArmedHook = armed;
+    }
+
+    MGPipeSessionLatchHook MGPipeSessionLatchHookInstalled() {
+        return g_sessionLatchHook;
+    }
+
+    bool MGPipeSessionLatchArmed() {
+        return g_sessionLatchArmedHook != nullptr && g_sessionLatchArmedHook();
+    }
+
+    bool MGPipeSessionLatch(MGPipeFatalFamily family, const char* fmt, ...) {
+        char line[512];
+        va_list args;
+        va_start(args, fmt);
+        const int written = std::vsnprintf(line, sizeof(line), fmt, args);
+        va_end(args);
+        if (written < 0) {
+            std::snprintf(line, sizeof(line), "MGPipe: unformattable Fatal diagnostic (format=%s)", fmt);
+        }
+        if (g_sessionLatchHook != nullptr) return g_sessionLatchHook(family, line);
+        // NO HOOK: no session to latch, so the death the fail seam would have given.
+        MGPipeSessionFail(family, "%s", line);
+    }
 
     namespace {
         // ----------------------------------------------------------------------------
@@ -184,8 +320,7 @@ namespace MobileGL::MG_Pipe {
         // DeriveCapability's sources: the 25 plain bools, plus the three masks/arrays the
         // three special arms read.
 #define MGP_CAPABILITY_CHUNKS(capability) | MGP_CHUNKS_OF(capability##Enabled)
-        constexpr Uint32 kChunksCapabilityWalk = MGP_CHUNKS_OF(BlendStates) |
-                                                 MGP_CHUNKS_OF(ScissorTestEnabledMask) |
+        constexpr Uint32 kChunksCapabilityWalk = MGP_CHUNKS_OF(BlendStates) | MGP_CHUNKS_OF(ScissorTestEnabledMask) |
                                                  MGP_CHUNKS_OF(ClipDistanceEnabledMask)
                                                      MGP_PLAIN_CAPABILITY_LIST(MGP_CAPABILITY_CHUNKS);
 #undef MGP_CAPABILITY_CHUNKS
@@ -193,8 +328,7 @@ namespace MobileGL::MG_Pipe {
         // The patch trio's chunk, which is what arms the set_patch_state trip wire: the
         // question that wire asks is whether the chunk-P0 bytes in the working block are the
         // APPLIER'S, and only a scatter puts them there.
-        constexpr Uint32 kChunksPatchTrio = MGP_CHUNKS_OF(PatchVertices) |
-                                            MGP_CHUNKS_OF(PatchDefaultOuterLevel) |
+        constexpr Uint32 kChunksPatchTrio = MGP_CHUNKS_OF(PatchVertices) | MGP_CHUNKS_OF(PatchDefaultOuterLevel) |
                                             MGP_CHUNKS_OF(PatchDefaultInnerLevel);
 
         // Which chunks ONE capability's answer is read out of - the same sources
@@ -258,8 +392,7 @@ namespace MobileGL::MG_Pipe {
         static void SetRenderStateParametersVersion(PipeInputs& inputs, Uint parameters) {
             inputs.m_renderStateParametersVersion = parameters;
         }
-        static void SetPatchState(PipeInputs& inputs, Uint vertices, const FloatVec4& outer,
-                                  const FloatVec2& inner) {
+        static void SetPatchState(PipeInputs& inputs, Uint vertices, const FloatVec4& outer, const FloatVec2& inner) {
             inputs.m_patchVertices = vertices;
             inputs.m_patchDefaultOuterLevel = outer;
             inputs.m_patchDefaultInnerLevel = inner;
@@ -272,8 +405,7 @@ namespace MobileGL::MG_Pipe {
             inputs.m_activeTextureUnit = static_cast<Int>(values.ActiveTextureUnit);
             inputs.m_maxTouchedTextureUnit = static_cast<Int>(values.MaxTouchedTextureUnit);
             for (SizeT i = 0; i < PipeInputs::kBufferTargetCount; ++i) {
-                inputs.m_touchedBindingPointCount[i] =
-                    static_cast<SizeT>(values.TouchedBufferBindingPointCount[i]);
+                inputs.m_touchedBindingPointCount[i] = static_cast<SizeT>(values.TouchedBufferBindingPointCount[i]);
             }
             inputs.m_transformFeedbackActive = values.IsTransformFeedbackActive != 0;
             inputs.m_transformFeedbackPaused = values.IsTransformFeedbackPaused != 0;
@@ -283,21 +415,11 @@ namespace MobileGL::MG_Pipe {
         }
 
         // ----------------------------------------------------------------------------
-        // D5: the 29 PipeInputs fields that are PURE FUNCTIONS of RenderStateParameters.
-        //
-        // Once bind_render_state / set_dynamic_state have assembled the working block,
-        // copying these out of GLContext a second time would be exactly the per-verb pull
-        // P2 exists to remove - so the applier DERIVES them instead. Each line below is a
-        // transcription of the RenderState getter of the same name (RenderState.cpp);
-        // GLContext's accessors are one-line forwards to those, so this block and the pull
-        // path answer the same question from the same bytes.
-        //
-        // This departs from P1 brief D4's "no derivation logic is re-implemented in
-        // PipeInputs", deliberately and with a guard: MOBILEGL_PIPE_VERIFY's compare-at-read
-        // re-reads every one of these from the live context AT EVERY BACKEND READ and
-        // compares field-wise, so a transcription error is caught on the first draw that
-        // reads it. RenderStateSpansTest.DerivationMatchesTheFrontendGetters walks every
-        // setter and checks all 29 against GLContext on top of that.
+        // The PipeInputs fields that are pure functions of RenderStateParameters. The applier
+        // derives them from the assembled working block instead of copying them from GLContext:
+        // each line transcribes the RenderState getter of the same name (RenderState.cpp), which
+        // GLContext's accessors forward to. MOBILEGL_PIPE_VERIFY's compare-at-read and
+        // RenderStateSpans.DerivationMatchesTheFrontendGetters catch a transcription error.
         // ----------------------------------------------------------------------------
 
         // RenderState::IsCapabilityEnabled, transcribed against the assembled block. One of
@@ -474,14 +596,233 @@ namespace MobileGL::MG_Pipe {
         static_assert(sizeof(kCapabilityNames) / sizeof(kCapabilityNames[0]) == kCapabilityCount,
                       "CapabilityInput gained a value; name it here or the residual trip wire "
                       "cannot say which capability diverged");
-        static_assert(kCapabilityCount <= 64,
-                      "ResidualValueBlock::CapabilityBits is a Uint64; 35 bits fit, 65 would not");
 
+        // ============================================================================
+        // P14 S5: THE APPLIER REGISTRY.
+        // ============================================================================
+        //
         // A REFERENCE TO A NEVER-DESTROYED BLOCK, for MGPipeSlots()' reason
         // (MG_Impl/Pipe/SlotAllocator.cpp): resource_destroy and delete_vertex_elements are
         // raised from ~BufferObject / ~VertexArrayObject, and those objects are released by
         // exit handlers that run after this translation unit's own globals are gone.
-        MGPipeApplierState& g_applier = *new MGPipeApplierState{};
+        //
+        // THE DEFAULT IS THE OLD SINGLETON, unrenamed in what it means: the applier of a thread
+        // that belongs to nobody - the client process, the monolith, the inproc one-process
+        // shape, every unit case. Its object records are the group it owns alone.
+        MGPipeObjectRecords& g_defaultObjects = *new MGPipeObjectRecords{};
+        MGPipeApplierState& g_defaultApplier = *new MGPipeApplierState(g_defaultObjects);
+
+        // Installed once by the session registry (MG_Remote/Server/SessionRuntime.cpp), never
+        // replaced. Null in every process that serves no session, which is what keeps the
+        // monolith's `MGPipeApplier()` a load and a branch.
+        MGPipeApplierKeyResolver g_applierKeyResolver = nullptr;
+
+        // One served session's appliers. Groups own object records; Contexts own working state
+        // and point at their group. Both are held through UniquePtr so a table's ADDRESS is
+        // stable across a rehash - MGPipeApplierState binds its group by reference - and the
+        // maps are std::unordered_map rather than the house UnorderedMap (a flat hash map) for
+        // that same reason at the map level: a reference into it may not be invalidated by an
+        // insert somewhere else in the same call.
+        struct ApplierSession {
+            std::unordered_map<Uint64, UniquePtr<MGPipeObjectRecords>> Groups;
+            std::unordered_map<Uint64, UniquePtr<MGPipeApplierState>> Contexts;
+            std::unordered_map<Uint64, Uint64> ContextGroup;
+            std::unordered_map<Uint64, Uint32> GroupContexts;
+        };
+        std::unordered_map<Uint64, ApplierSession> g_applierSessions;
+        std::mutex g_applierSessionsMutex;
+        // Bumped by EVERY registry mutation. A thread's cached applier pointer is only trusted
+        // while it was bound at this generation, which is what makes "a context was destroyed on
+        // another thread" unable to leave a dangling cache behind.
+        std::atomic<Uint64> g_applierRegistryGeneration{1};
+
+        // A context that started its own share group is keyed by its own token, in a namespace
+        // of its own: the frontend mints share-group tokens and context tokens from separate
+        // counters, so without this a group 7 and a context 7 would be one group.
+        constexpr Uint64 kMGPipeOwnShareGroupBit = Uint64{1} << 63;
+
+        // `shareGroupToken` 0 means "this context started its own group" - the sentinel S1's
+        // ContextRuntime documents and the one a caller that frames a context by hand (a test,
+        // the in-process server helpers) leaves behind.
+        Uint64 ApplierShareGroupKey(Uint64 contextToken, Uint64 shareGroupToken) {
+            return shareGroupToken != 0 ? shareGroupToken : (contextToken | kMGPipeOwnShareGroupBit);
+        }
+
+        // The three tables of the applier this thread's records are being applied through.
+        // `generation` is the registry's, read here so a caller can bind a pointer under one
+        // generation and publish it under the same one.
+        MGPipeApplierState* FindApplierForKey(const MGPipeApplierKey& key) {
+            std::lock_guard<std::mutex> guard(g_applierSessionsMutex);
+            ApplierSession& session = g_applierSessions[key.SessionKey];
+            const auto found = session.Contexts.find(key.ContextToken);
+            if (found != session.Contexts.end() && found->second) return found->second.get();
+            // A context the session never registered - a token that predates the first
+            // CreateContext, or the 0 of a session that has not bound one yet. It gets the same
+            // shape as any other: a working state in a group of its own.
+            const Uint64 groupKey = ApplierShareGroupKey(key.ContextToken, 0);
+            auto group = session.Groups.find(groupKey);
+            if (group == session.Groups.end()) {
+                group = session.Groups.emplace(groupKey, MakeUnique<MGPipeObjectRecords>()).first;
+            }
+            auto applier = MakeUnique<MGPipeApplierState>(*group->second);
+            MGPipeApplierState* const raw = applier.get();
+            session.Contexts.emplace(key.ContextToken, std::move(applier));
+            session.ContextGroup.emplace(key.ContextToken, groupKey);
+            ++session.GroupContexts[groupKey];
+            return raw;
+        }
+
+        // Every share group's object records in the session the calling thread's records are
+        // applied for, or nothing on a thread that serves no session (the process-wide applier is
+        // then the only one). The pointers stay valid after the lock is dropped: a group's records
+        // are held by UniquePtr, and only this session's own apply thread adds or drops its groups.
+        Vector<MGPipeObjectRecords*> BoundSessionGroups() {
+            Vector<MGPipeObjectRecords*> groups;
+            const MGPipeApplierKeyResolver resolve = g_applierKeyResolver;
+            MGPipeApplierKey key;
+            if (resolve == nullptr || !resolve(&key)) return groups;
+            std::lock_guard<std::mutex> guard(g_applierSessionsMutex);
+            const auto session = g_applierSessions.find(key.SessionKey);
+            if (session == g_applierSessions.end()) return groups;
+            for (auto& [groupKey, records] : session->second.Groups) {
+                (void)groupKey;
+                if (records) groups.push_back(records.get());
+            }
+            return groups;
+        }
+
+        // One block, so a hit is one TLS address computation rather than four (P15).
+        struct ApplierCache {
+            MGPipeApplierState* Applier = nullptr;
+            Uint64 Session = 0;
+            Uint64 Context = 0;
+            Uint64 Generation = 0;
+        };
+        constinit thread_local ApplierCache t_applierCache;
+    } // namespace
+
+    Uint64 MGPipeNextApplierSerialBase() {
+        // Constant-initialized, so the default applier's static construction may already use it.
+        static std::atomic<Uint64> appliers{0};
+        return (appliers.fetch_add(1, std::memory_order_relaxed) + 1) << 40;
+    }
+
+    namespace {
+        std::atomic<MGPipeCompileEnvChangedHook> g_compileEnvChangedHook{nullptr};
+    } // namespace
+
+    void MGPipeSetCompileEnvChangedHook(MGPipeCompileEnvChangedHook hook) {
+        g_compileEnvChangedHook.store(hook, std::memory_order_release);
+    }
+
+    void MGPipeNotifyCompileEnvChanged() {
+        if (const auto hook = g_compileEnvChangedHook.load(std::memory_order_acquire)) hook();
+    }
+
+    namespace Detail {
+        void* g_applierResolverInstalled = nullptr;
+        MGPipeApplierState* g_processApplier = &g_defaultApplier;
+    } // namespace Detail
+
+    MGPipeApplierState& MGPipeApplierForSession() {
+        const MGPipeApplierKeyResolver resolve = g_applierKeyResolver;
+        if (resolve == nullptr) return g_defaultApplier;
+        MGPipeApplierKey key;
+        if (!resolve(&key)) return g_defaultApplier;
+        // THE FAST PATH, and the reason this is a cache rather than a lookup: this function is
+        // called from the backend per state read. A hit is one TLS block, one atomic load and
+        // the compares; a miss is the registry, which only moves when a context is created,
+        // destroyed or made current.
+        const Uint64 generation = g_applierRegistryGeneration.load(std::memory_order_acquire);
+        ApplierCache& cache = t_applierCache;
+        if (cache.Applier != nullptr && cache.Generation == generation && cache.Session == key.SessionKey &&
+            cache.Context == key.ContextToken) {
+            return *cache.Applier;
+        }
+        MGPipeApplierState* const applier = FindApplierForKey(key);
+        cache = {applier, key.SessionKey, key.ContextToken, generation};
+        return *applier;
+    }
+
+    void MGPipeSetApplierKeyResolver(MGPipeApplierKeyResolver resolver) {
+        g_applierKeyResolver = resolver;
+        Detail::g_applierResolverInstalled = reinterpret_cast<void*>(resolver);
+    }
+
+    void MGPipeApplierRegisterContext(Uint64 sessionKey, Uint64 contextToken, Uint64 shareGroupToken) {
+        std::lock_guard<std::mutex> guard(g_applierSessionsMutex);
+        ApplierSession& session = g_applierSessions[sessionKey];
+        const Uint64 groupKey = ApplierShareGroupKey(contextToken, shareGroupToken);
+        auto group = session.Groups.find(groupKey);
+        if (group == session.Groups.end()) {
+            group = session.Groups.emplace(groupKey, MakeUnique<MGPipeObjectRecords>()).first;
+        }
+        const auto existing = session.Contexts.find(contextToken);
+        if (existing != session.Contexts.end() && existing->second) {
+            // Idempotent: the same token registered twice keeps the state it already has. The
+            // session refuses a duplicate CreateContext before reaching here, so this arm is a
+            // caller that re-registers deliberately.
+            g_applierRegistryGeneration.fetch_add(1, std::memory_order_acq_rel);
+            return;
+        }
+        session.Contexts.emplace(contextToken, MakeUnique<MGPipeApplierState>(*group->second));
+        session.ContextGroup[contextToken] = groupKey;
+        ++session.GroupContexts[groupKey];
+        g_applierRegistryGeneration.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    void MGPipeApplierUnregisterContext(Uint64 sessionKey, Uint64 contextToken) {
+        std::lock_guard<std::mutex> guard(g_applierSessionsMutex);
+        const auto sessionIt = g_applierSessions.find(sessionKey);
+        if (sessionIt == g_applierSessions.end()) return;
+        ApplierSession& session = sessionIt->second;
+        const auto context = session.Contexts.find(contextToken);
+        if (context == session.Contexts.end()) return;
+        const auto groupIt = session.ContextGroup.find(contextToken);
+        const Uint64 groupKey = groupIt != session.ContextGroup.end() ? groupIt->second : 0;
+        // The OBJECT RECORDS GO WITH THE LAST CONTEXT OF THE GROUP, which is the per-group
+        // spelling of MGPipeApplierReleaseObjectRecords' scope. A surviving context of the same
+        // group keeps every record - that is what sharing means.
+        const auto refs = session.GroupContexts.find(groupKey);
+        const Bool lastOfGroup = refs != session.GroupContexts.end() && refs->second <= 1;
+        session.Contexts.erase(context);
+        if (groupIt != session.ContextGroup.end()) session.ContextGroup.erase(groupIt);
+        if (lastOfGroup) {
+            if (refs != session.GroupContexts.end()) session.GroupContexts.erase(refs);
+            const auto group = session.Groups.find(groupKey);
+            if (group != session.Groups.end()) session.Groups.erase(group);
+        } else if (refs != session.GroupContexts.end()) {
+            --refs->second;
+        }
+        if (session.Contexts.empty()) g_applierSessions.erase(sessionIt);
+        g_applierRegistryGeneration.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    void MGPipeApplierReleaseSession(Uint64 sessionKey) {
+        std::lock_guard<std::mutex> guard(g_applierSessionsMutex);
+        if (g_applierSessions.erase(sessionKey) == 0) return;
+        g_applierRegistryGeneration.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    Uint64 MGPipeApplierShareGroupCountForTesting(Uint64 sessionKey) {
+        std::lock_guard<std::mutex> guard(g_applierSessionsMutex);
+        const auto sessionIt = g_applierSessions.find(sessionKey);
+        return sessionIt == g_applierSessions.end() ? 0 : static_cast<Uint64>(sessionIt->second.Groups.size());
+    }
+
+    Uint64 MGPipeApplierShareGroupKeyFor(Uint64 sessionKey, Uint64 contextToken) {
+        std::lock_guard<std::mutex> guard(g_applierSessionsMutex);
+        const auto sessionIt = g_applierSessions.find(sessionKey);
+        if (sessionIt != g_applierSessions.end()) {
+            const auto groupIt = sessionIt->second.ContextGroup.find(contextToken);
+            if (groupIt != sessionIt->second.ContextGroup.end()) return groupIt->second;
+        }
+        // Not registered - the same fallback FindApplierForKey takes, spelled by the same one
+        // function so the two cannot drift.
+        return ApplierShareGroupKey(contextToken, 0);
+    }
+
+    namespace {
 
         // The installed handle-shaped resource table. Null until a backend registers one,
         // which is what makes the client half landable on its own: with nothing here every
@@ -490,14 +831,13 @@ namespace MobileGL::MG_Pipe {
         const MGPipeResourceOps* g_resourceOps = nullptr;
 
         MGPipeRenderStateCsoRecord* FindCso(MGPipeHandle handle) {
-            if (handle.Slot >= g_applier.RenderStateCsos.size()) return nullptr;
-            MGPipeRenderStateCsoRecord& record = g_applier.RenderStateCsos[handle.Slot];
+            if (handle.Slot >= MGPipeApplier().RenderStateCsos.size()) return nullptr;
+            MGPipeRenderStateCsoRecord& record = MGPipeApplier().RenderStateCsos[handle.Slot];
             if (!record.Live || record.Gen != handle.Gen) return nullptr;
             return &record;
         }
 
-        constexpr Uint32 kAllPipelineChunks =
-            static_cast<Uint32>((Uint64{1} << kMGPipePipelineChunkCount) - 1);
+        constexpr Uint32 kAllPipelineChunks = static_cast<Uint32>((Uint64{1} << kMGPipePipelineChunkCount) - 1);
 
         // ----------------------------------------------------------------------------
         // P3a: resolving a handle, growing a slot table, and the bounds gate.
@@ -527,15 +867,15 @@ namespace MobileGL::MG_Pipe {
         // that is not live, or a handle whose generation has moved on because the slot was
         // recycled under it. FindCso above is the same three questions for the CSO store.
         MGPipeResourceRecord* FindResource(MGPipeHandle res) {
-            if (res.Slot >= g_applier.Resources.size()) return nullptr;
-            MGPipeResourceRecord& record = g_applier.Resources[res.Slot];
+            if (res.Slot >= MGPipeApplier().Resources.size()) return nullptr;
+            MGPipeResourceRecord& record = MGPipeApplier().Resources[res.Slot];
             if (!record.Live || record.Gen != res.Gen) return nullptr;
             return &record;
         }
 
         MGPipeVertexElementsRecord* FindVertexElements(MGPipeHandle cso) {
-            if (cso.Slot >= g_applier.VertexElementsCsos.size()) return nullptr;
-            MGPipeVertexElementsRecord& record = g_applier.VertexElementsCsos[cso.Slot];
+            if (cso.Slot >= MGPipeApplier().VertexElementsCsos.size()) return nullptr;
+            MGPipeVertexElementsRecord& record = MGPipeApplier().VertexElementsCsos[cso.Slot];
             if (!record.Live || record.Gen != cso.Gen) return nullptr;
             return &record;
         }
@@ -557,20 +897,20 @@ namespace MobileGL::MG_Pipe {
             return &record;
         }
 
-        // Null means "this is not a resource target this catalogue names", which is a corrupt
+        // Null means "this is not a resource target this catalog names", which is a corrupt
         // descriptor rather than an unknown object: acting on the wrong table would create,
         // respecify or destroy an unrelated LIVE object that happens to hold the same slot in
         // another kind's space, and that is the "act outside its own storage" class.
         Vector<MGPipeResourceRecord>* ResourceTableForTarget(Uint8 target) {
-            if (target == kMGPipeResourceTargetBuffer) return &g_applier.Resources;
+            if (target == kMGPipeResourceTargetBuffer) return &MGPipeApplier().Resources;
             if (target == static_cast<Uint8>(MGPipeResourceTarget::Renderbuffer)) {
-                return &g_applier.RenderbufferResources;
+                return &MGPipeApplier().RenderbufferResources;
             }
             if (target < static_cast<Uint8>(MGPipeResourceTarget::Count)) {
                 // Every remaining enumerator is a texture target, and they share one table
                 // because they share one kind: MGPipeKind::Texture. Tex1D..TexCubeArray,
                 // Tex2DMS/MSArray, TexBuffer and TexRect are all one slot space.
-                return &g_applier.TextureResources;
+                return &MGPipeApplier().TextureResources;
             }
             return nullptr;
         }
@@ -579,11 +919,11 @@ namespace MobileGL::MG_Pipe {
         Vector<MGPipeResourceRecord>* ResourceTableForKind(Uint32 kind) {
             switch (static_cast<MGPipeKind>(kind)) {
             case MGPipeKind::Buffer:
-                return &g_applier.Resources;
+                return &MGPipeApplier().Resources;
             case MGPipeKind::Texture:
-                return &g_applier.TextureResources;
+                return &MGPipeApplier().TextureResources;
             case MGPipeKind::Renderbuffer:
-                return &g_applier.RenderbufferResources;
+                return &MGPipeApplier().RenderbufferResources;
             default:
                 return nullptr;
             }
@@ -611,45 +951,20 @@ namespace MobileGL::MG_Pipe {
         // ID-12 says it does, and c0c's own static_assert is what keeps the two readings in
         // step: a buffer record's Target is exactly kMGPipeResourceTargetBuffer.
 
-        // ID-18 M4: DOES THIS RESPECIFY REDEFINE ANY STORAGE, OR IS IT CARRYING METADATA?
-        //
-        // The question exists because a sticky BindMask / ImageBindableHint bit has exactly one
-        // way onto the wire - a respecify - and an IMMUTABLE texture has no further respecify to
-        // ride on. So B re-publishes the descriptor when the mask moves, and the applier has to
-        // tell that call apart from a real redefinition: the first must NOT drop the pending
-        // uploads standing against the storage (nothing replaced them), the second must.
-        //
-        // THE COMPARISON IS FIELD BY FIELD AND NOT A memcmp. MGPResourceDesc carries Pad0/Pad1
-        // and neither side of this comparison is guaranteed to have written them - the client
-        // fills a stack descriptor field by field - so a byte comparison of 88 bytes is a coin
-        // flip on padding, which is the defect clientsp's SamplerParameters cache already paid
-        // for once.
-        //
-        // WHAT IS NOT COMPARED IS THE SHORT LIST AND IT IS THE DEFINITION: BindMask and
-        // ImageBindableHint (the two this call exists to carry), GlNameForDiag (diagnostics, and
-        // never an identity - section 4.2.1) and the two padding words. EVERYTHING ELSE IS
-        // COMPARED, which is deliberately WIDER than "the fields that define an allocation":
-        // being wide can only mis-classify a metadata update as a redefinition, whose cost is
-        // one level's pending upload dropped by a call B does not emit; being narrow would
-        // mis-classify a REDEFINITION as metadata and keep boxes in a coordinate system that no
-        // longer exists, which is an upload past the end of the new level. The asymmetry decides
-        // the direction.
-        //
-        // A BUFFER IS NEVER METADATA-ONLY, and that is a rule rather than a consequence.
-        // glBufferData at an unchanged size is the canonical ORPHANING idiom - a real
-        // reallocation whose whole purpose is that the old store is gone - and glBufferStorage
-        // is the one entry point in the catalogue allowed a synchronous acknowledgement
-        // (MGPipeResourceRespecifyNeedsAck). Excluding the target here is what makes ID-18 M4's
-        // "no reallocation ack" true by construction instead of by a second suppression rule,
-        // and it costs nothing: the mask that M4 is about is a TEXTURE's (and a renderbuffer's),
-        // and a buffer has no pending upload for the arm to protect anyway.
+        // True when a non-buffer respecify carries only metadata: every storage-defining field
+        // (the set listed beside MGPipeResourceRespecifyNeedsAck in MGPipeTypes.h) equals the
+        // stored descriptor. The client resends the descriptor when a sticky BindMask /
+        // ImageBindableHint bit moves (for an immutable texture the only way the bit reaches the
+        // server), and that call must not drop pending uploads. Compared field by field because
+        // padding is not reliably written. The set is wide on purpose: too wide can only drop
+        // uploads on a call the client never sends, too narrow keeps boxes for a level that no
+        // longer exists. A buffer is never metadata-only: same-size glBufferData orphans its store.
         Bool RespecifyRedefinesNoStorage(const MGPResourceDesc& stored, const MGPResourceDesc& next) {
             if (next.Target == kMGPipeResourceTargetBuffer) return false;
             if (stored.Target != next.Target) return false;
             if (stored.StorageKind != next.StorageKind) return false;
             if (stored.InternalFormat != next.InternalFormat) return false;
-            if (stored.Width != next.Width || stored.Height != next.Height ||
-                stored.Depth != next.Depth) {
+            if (stored.Width != next.Width || stored.Height != next.Height || stored.Depth != next.Depth) {
                 return false;
             }
             if (stored.ArrayLayers != next.ArrayLayers || stored.Levels != next.Levels ||
@@ -669,38 +984,14 @@ namespace MobileGL::MG_Pipe {
             return true;
         }
 
-        // WHY A DEAD HANDLE IS NOT A TRIP WIRE HERE, and the bounds faults below are - and
-        // why it is nonetheless COUNTED rather than silently dropped.
-        //
-        // A make-current no longer takes the records with it (MGPipeApplierReset), so the
-        // shared-store case that used to arrive here every context switch does not arrive at
-        // all: a buffer that outlives a switch keeps its record and its writes keep landing.
-        // What is left is (a) a genuine protocol error - an unknown slot, a stale generation -
-        // and (b) ONE legal sequence, which is why this is still a no-op and not a wire:
-        //
-        //     the served context is torn down
-        //       -> MGPipeApplierReleaseObjectRecords()          (the applier goes away with it)
-        //       -> ~BufferObject / ~VertexArrayObject for every object the context still owns
-        //       -> resource_destroy / delete_vertex_elements, each naming a record that the
-        //          line above has already dropped.
-        //
-        // Every one of those death notices is legal, unavoidable and arrives after the
-        // records are gone, and a wire here would abort a verify lane on the ordinary shutdown
-        // of a context. So the refusal stays a DEFINED no-op - nothing stored, nothing
-        // dispatched, no serial moved, and the debug assertion names it, which is the shape
-        // bind_render_state already uses for a dead CSO.
-        //
-        // But MOBILEGL_ASSERT compiles out at INFO, which is what all three gate builds and
-        // every shipped build are, so a no-op alone would make case (a) - a dropped
-        // glBufferSubData - invisible in every build that matters. Both refusal paths
-        // therefore go through ResolveResource / ResolveVertexElements below, which COUNT into
-        // MGPipeApplierState::Refused{Resource,VertexInput}Calls. That is the observable: a
-        // legal sequence leaves it at 0 and a refused call moves it, in every build.
-        //
-        // The faults below are the other class entirely: a record that does not describe its
-        // own bytes would have the BACKEND read or write outside a store, which is memory
-        // corruption rather than a dropped call, so those get the tag ARCHITECTURE.md reserves
-        // for exactly this - Fatal{ProtocolCorruption} - and the record's identity in the line.
+        // A call naming a record this applier lacks is a defined no-op, not a trip wire, because
+        // one legal sequence produces it: context teardown runs MGPipeApplierReleaseObjectRecords,
+        // then the destructors of objects the context still owns send resource_destroy /
+        // delete_vertex_elements for records already dropped. The refusal stores, dispatches and
+        // moves nothing; MOBILEGL_ASSERT compiles out at INFO, so the resolvers below count it
+        // (MGPipeApplierState::Refused*Calls) and a dropped write stays visible in every build. A
+        // record that would make the backend touch memory outside a store is the other class:
+        // Fatal{ProtocolCorruption}, with the record's identity in the line.
         constexpr const char* kResourceRefusalNote =
             "the record is not this applier's; the call is dropped, not applied";
 
@@ -710,7 +1001,7 @@ namespace MobileGL::MG_Pipe {
             MGPipeResourceRecord* record = FindResource(res);
             MOBILEGL_ASSERT(record != nullptr, "%s named {slot=%u, gen=%u}: %s", call, res.Slot, res.Gen,
                             kResourceRefusalNote);
-            if (record == nullptr) ++g_applier.RefusedResourceCalls;
+            if (record == nullptr) ++MGPipeApplier().RefusedResourceCalls;
             return record;
         }
 
@@ -719,11 +1010,11 @@ namespace MobileGL::MG_Pipe {
         // buffer's do; the object counter beside it is for the five families that have no
         // resource call at all (framebuffer, sampler, sampler view, program, texture params).
         MGPipeResourceRecord* ResolveResourceIn(Vector<MGPipeResourceRecord>& table, const char* call,
-                                               MGPipeHandle res) {
+                                                MGPipeHandle res) {
             MGPipeResourceRecord* record = FindIn(table, res);
             MOBILEGL_ASSERT(record != nullptr, "%s named {slot=%u, gen=%u}: %s", call, res.Slot, res.Gen,
                             kResourceRefusalNote);
-            if (record == nullptr) ++g_applier.RefusedResourceCalls;
+            if (record == nullptr) ++MGPipeApplier().RefusedResourceCalls;
             return record;
         }
 
@@ -734,9 +1025,9 @@ namespace MobileGL::MG_Pipe {
         template <class Record>
         Record* ResolveObject(Vector<Record>& table, const char* call, MGPipeHandle handle) {
             Record* record = FindIn(table, handle);
-            MOBILEGL_ASSERT(record != nullptr, "%s named {slot=%u, gen=%u}: %s", call, handle.Slot,
-                            handle.Gen, kResourceRefusalNote);
-            if (record == nullptr) ++g_applier.RefusedObjectCalls;
+            MOBILEGL_ASSERT(record != nullptr, "%s named {slot=%u, gen=%u}: %s", call, handle.Slot, handle.Gen,
+                            kResourceRefusalNote);
+            if (record == nullptr) ++MGPipeApplier().RefusedObjectCalls;
             return record;
         }
 
@@ -744,7 +1035,7 @@ namespace MobileGL::MG_Pipe {
             MGPipeVertexElementsRecord* record = FindVertexElements(cso);
             MOBILEGL_ASSERT(record != nullptr, "%s named {slot=%u, gen=%u}: %s", call, cso.Slot, cso.Gen,
                             kResourceRefusalNote);
-            if (record == nullptr) ++g_applier.RefusedVertexInputCalls;
+            if (record == nullptr) ++MGPipeApplier().RefusedVertexInputCalls;
             return record;
         }
 
@@ -799,7 +1090,9 @@ namespace MobileGL::MG_Pipe {
 
         // A box is EMPTY when any extent is zero, and an empty box unions to nothing. Written
         // once because the accumulation below needs it in three places.
-        Bool BoxIsEmpty(const MGPBox& box) { return box.W == 0 || box.H == 0 || box.D == 0; }
+        Bool BoxIsEmpty(const MGPBox& box) {
+            return box.W == 0 || box.H == 0 || box.D == 0;
+        }
 
         // A box stays inside the range one record can encode: the origin is a signed Int32 and
         // the extent an unsigned Uint32, so an origin plus an extent that leaves the positive
@@ -811,8 +1104,7 @@ namespace MobileGL::MG_Pipe {
         }
 
         Bool BoxIsEncodable(const MGPBox& box) {
-            return BoxIsEncodable(box.X, box.W) && BoxIsEncodable(box.Y, box.H) &&
-                   BoxIsEncodable(box.Z, box.D);
+            return BoxIsEncodable(box.X, box.W) && BoxIsEncodable(box.Y, box.H) && BoxIsEncodable(box.Z, box.D);
         }
 
         Bool AxisContains(Int32 outerOrigin, Uint32 outerExtent, Int32 innerOrigin, Uint32 innerExtent) {
@@ -876,34 +1168,39 @@ namespace MobileGL::MG_Pipe {
             const Int64 xEnd = std::max(static_cast<Int64>(a.X) + a.W, static_cast<Int64>(b.X) + b.W);
             const Int64 yEnd = std::max(static_cast<Int64>(a.Y) + a.H, static_cast<Int64>(b.Y) + b.H);
             const Int64 zEnd = std::max(static_cast<Int64>(a.Z) + a.D, static_cast<Int64>(b.Z) + b.D);
-            return MGPBox{x, y, z, static_cast<Uint32>(xEnd - x), static_cast<Uint32>(yEnd - y),
-                          static_cast<Uint32>(zEnd - z)};
+            return MGPBox{
+                x, y, z, static_cast<Uint32>(xEnd - x), static_cast<Uint32>(yEnd - y), static_cast<Uint32>(zEnd - z)};
         }
 
-        // D-D5's SAFETY NET, and the whole reason it is server-side state. The client clears
-        // its own dirty flags AT EMISSION, for the levels whose record this applier accepted;
-        // Espryt's upload loop has bail arms - an incomplete texture returns early, a
-        // multisample target refreshes and skips - that today leave the frontend flag set, so a
-        // naive move of the clear to the client would lose exactly those texels. The emitted
-        // shape accumulates here instead, it survives any number of bails, and Espryt consumes
-        // and clears an entry only where it actually uploads.
-        //
-        // ACCUMULATION IS THE CLIENT'S OWN MODEL, ONE LEVEL UP. MipmapStorage keeps a union box
-        // and, behind it, a bounded disjoint rect list, and answers "0 rects" for everything it
-        // cannot describe that way - which means "upload the box instead" and covers every
-        // reason at once. So: boxes union; rect lists concatenate; and the moment either side
-        // says "box only", or the list would outgrow its bound, the entry becomes box only.
-        // Never a dropped region - the box still covers every texel the dropped list named.
-        // Returns false when the record names more distinct (target, level) keys than any
-        // texture can have, which the caller reports as a corrupt record.
+        // The server-side pending-upload set (ARCHITECTURE.md §6.1). The client clears a level's
+        // dirty flags when this applier accepts its record, but a backend's upload loop can bail
+        // (Espryt returns early for an incomplete texture and skips a multisample target), so the
+        // accepted shape accumulates here until the backend actually uploads it. Boxes union and
+        // rect lists concatenate; once either side is box-only or the list would exceed
+        // kMGPipeMaxPendingUploadRegions, the entry becomes box-only, which still covers every
+        // texel. Returns false when the record names more (target, level) keys than any texture
+        // can have; the caller reports that as a corrupt record.
         Bool AccumulatePendingUpload(MGPipeResourceRecord& stored, const MGPSubData& record,
                                      const MGPSubRegion* regions) {
             for (MGPipeResourceRecord::PendingUpload& entry : stored.PendingUploads) {
                 if (entry.UploadTarget != record.Target || entry.Level != record.Level) continue;
                 entry.UnionBox = UnionOfBoxes(entry.UnionBox, record.UnionBox);
-                if (record.RegionCount == 0 || entry.Regions.empty() ||
-                    static_cast<Uint64>(entry.Regions.size()) + record.RegionCount >
-                        kMGPipeMaxPendingUploadRegions) {
+                if (record.RegionCount == 0 || entry.Regions.empty()) {
+                    // A whole-level contribution (the emitter's box-only spelling since P11 M2)
+                    // owns every texel of the level, so the entry is that box, exactly. The one
+                    // other box-only record is the emitter's oversize fallback (a footprint past
+                    // kMGPipeMaxPendingUploadRegions goes out as the storage's cover, which it
+                    // withholds as 0 at 3/4 of the box), a partial box spanning gaps - already
+                    // inexact, and logged once where it is emitted (TextureEmit.h).
+                    entry.Regions.clear();
+                    return true;
+                }
+                if (static_cast<Uint64>(entry.Regions.size()) + record.RegionCount > kMGPipeMaxPendingUploadRegions) {
+                    // The one lossy answer left: the box covers every texel the list named, and
+                    // also the gaps between them (see kMGPipeMaxPendingUploadRegions).
+                    MGLOG_W_ONCE("MGPipe: a texture level's pending upload outgrew %u regions and becomes its union "
+                                 "box, which spans the gaps between the writes",
+                                 kMGPipeMaxPendingUploadRegions);
                     entry.Regions.clear();
                     return true;
                 }
@@ -923,98 +1220,38 @@ namespace MobileGL::MG_Pipe {
             return true;
         }
 
-#if MOBILEGL_PIPE_VERIFY && !MOBILEGL_BUILD_DISAGGREGATED
-        // D-A4's pin, AND P5 (b1) IS THE PHASE IT WAS WAITING FOR. It said "HasLiveHostWrites
-        // is always false in this phase and is written by nobody: it exists so the phase that
-        // pushes persistent-mapped host writes can set it with no new record kind", and a
-        // verify build refused to let such a producer arrive unannounced.
-        //
-        // The producer is announced: MGPSubData::HasLiveHostWrites, set by
-        // MGPipeEmitResourceSubData from BufferObject::HasLiveHostWritesForWire and read by
-        // ApplyBufferWrite below. So the pin is LIFTED FOR A SPLIT BUILD ONLY, and left
-        // standing everywhere else - in a monolith build nothing sets the bit and the wire is
-        // still the thing that would say so if something started to. That is the whole value
-        // of the pin and it survives the phase it was written for.
-        void PinNoLiveHostWrites(const MGPipeResourceRecord& record, MGPipeHandle res, const char* call) {
-            if (!record.HasLiveHostWrites) return;
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("PipeLiveHostWrites")
-                                 " %s {slot=%u, gen=%u}: the resource record says host writes are live, and "
-                                 "no path in this phase may set that",
-                                 call, res.Slot, res.Gen);
-        }
-#else
         void PinNoLiveHostWrites(const MGPipeResourceRecord&, MGPipeHandle, const char*) {}
-#endif
 
 #if MOBILEGL_PIPE_VERIFY
-        // P5's pin, RELAXED BY P7 WAVE 3 (CONTRACT-P7 §6) - and relaxed rather than deleted,
-        // because the thing it was guarding is now reachable instead of hypothetical.
-        //
-        // WHAT IT USED TO SAY. "The respecify SCOPE has a wire carrier (MGPResourceDesc's
-        // HasRespecifiedLevel + the pair) and NO PRODUCER: every descriptor P5 builds is
-        // whole-resource, and the per-level scope still arrives the old way, as the trailing
-        // MGPRespecifiedLevel* this function does not look at." So any descriptor arriving with
-        // the carrier set was, by definition, a producer nobody had announced, and a verify
-        // build refused it.
-        //
-        // WHY THAT IS NOW WRONG, AND EXACTLY HOW FAR. The producer landed:
-        // Wire_Escape_ResourceRespecify (Client/WireTables.cpp:425-433) writes the carrier from
-        // the pointer through MGPipeSetRespecifiedLevel, and the server codec
-        // (Wire/PipeWireCodec.cpp:1677-1683) rebuilds the pointer from the carrier. So under a
-        // split transport EVERY per-level glTexImage*D arrives here with the carrier set, and
-        // the old pin made verify x split unmeasurable - it fired on the server's apply thread
-        // during bring-up, before a single verify case could arm:
-        //
-        //   Fatal{PipeRespecifyScope} resource_respecify {slot=12, gen=0}: the descriptor
-        //   carries a per-level respecify scope (target=258, level=0), and no path in this
-        //   phase may set one
-        //
-        // WHAT SURVIVES, AND IT IS THE WHOLE INVARIANT. The pin never cared that the carrier
-        // was set; it cared that THE TWO HALVES OF THE SCOPE COULD DISAGREE - "the first thing
-        // that can go wrong is exactly one of the two moving". That hazard did not go away when
-        // the producer landed, it became LIVE, and it is silent: the applier below drops pending
-        // uploads by the POINTER, so a descriptor that declares (target, level) while this call
-        // hands over a null pointer takes the WHOLE-RESOURCE arm and eats every other level's
-        // texels, and one that hands over a different pair erases the wrong key and keeps the
-        // one the client stopped owing. Neither shows up as anything but missing pixels, a
-        // frame later, on whichever level the wire dropped.
-        //
-        // So the rule becomes CONTRACT-P7 §6's: A PRODUCER OF A PER-LEVEL SCOPE MUST COVER THE
-        // RANGE IT DECLARES. Carrier set => the call passes a pointer, and that pointer names
-        // exactly the declared (uploadTarget, level).
-        //
-        // ONE-DIRECTIONAL ON PURPOSE. A whole-resource descriptor says NOTHING about the
-        // pointer, and must not: that is the monolith shape and it is still the majority of the
-        // calls in the tree. MG_Impl/Pipe/TextureEmit.h builds a value-initialized descriptor
-        // (carrier clear, by MGPipeClearRespecifiedLevel's own "the safe default") and states
-        // the scope in the trailing pointer alone, which is legal, load-bearing and untouched
-        // here. Checking that direction too would red every monolith glTexImage*D in the tree
-        // and would be asserting a convention, not an invariant - the pointer is the caller's
-        // statement, and a caller that has not been converted to the carrier has not lied.
-        void PinRespecifyScopeCoversItsDeclaration(const MGPResourceDesc& desc,
-                                                   const MGPRespecifiedLevel* level, MGPipeHandle res,
-                                                   const char* call) {
+        // Verify builds: a per-level respecify scope declared in the descriptor must match the
+        // `level` pointer. The wire escape (MG_Remote/Client/WireTables.cpp) writes the carrier
+        // from the pointer and the codec rebuilds the pointer from it. The applier drops pending
+        // uploads by the pointer, so a declared scope with a null pointer would take the
+        // whole-resource arm and eat every other level's texels, and a different pair would drop
+        // the wrong key; both show up only as missing pixels. One-directional: in-process emission
+        // (MG_Impl/Pipe/TextureEmit.h) leaves the carrier clear and states the scope in the
+        // pointer alone, which is legal.
+        void PinRespecifyScopeCoversItsDeclaration(const MGPResourceDesc& desc, const MGPRespecifiedLevel* level,
+                                                   MGPipeHandle res, const char* call) {
             if (MGPipeRespecifyIsWholeResource(desc)) return;
             const Uint16 declaredTarget = MGPipeRespecifiedUploadTargetOf(desc);
             const Uint16 declaredLevel = MGPipeRespecifiedLevelOf(desc);
-            if (level != nullptr && level->UploadTarget == declaredTarget &&
-                level->Level == declaredLevel) {
+            if (level != nullptr && level->UploadTarget == declaredTarget && level->Level == declaredLevel) {
                 return;
             }
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("PipeRespecifyScope")
-                                 " %s {slot=%u, gen=%u}: the descriptor declares a per-level respecify "
-                                 "scope (target=%u, level=%u) and this call covers %s(target=%u, "
-                                 "level=%u), so a per-level producer is not covering the range it "
-                                 "declares",
-                                 call, res.Slot, res.Gen, static_cast<unsigned>(declaredTarget),
-                                 static_cast<unsigned>(declaredLevel),
-                                 level == nullptr ? "NOTHING " : "",
-                                 level == nullptr ? 0u : static_cast<unsigned>(level->UploadTarget),
-                                 level == nullptr ? 0u : static_cast<unsigned>(level->Level));
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "PipeRespecifyScope") " %s {slot=%u, gen=%u}: the descriptor declares a per-level respecify "
+                                          "scope (target=%u, level=%u) and this call covers %s(target=%u, "
+                                          "level=%u), so a per-level producer is not covering the range it "
+                                          "declares",
+                call, res.Slot, res.Gen, static_cast<unsigned>(declaredTarget), static_cast<unsigned>(declaredLevel),
+                level == nullptr ? "NOTHING " : "", level == nullptr ? 0u : static_cast<unsigned>(level->UploadTarget),
+                level == nullptr ? 0u : static_cast<unsigned>(level->Level));
         }
 #else
-        void PinRespecifyScopeCoversItsDeclaration(const MGPResourceDesc&, const MGPRespecifiedLevel*,
-                                                   MGPipeHandle, const char*) {}
+        void PinRespecifyScopeCoversItsDeclaration(const MGPResourceDesc&, const MGPRespecifiedLevel*, MGPipeHandle,
+                                                   const char*) {}
 #endif
 
 #if MOBILEGL_PIPE_VERIFY
@@ -1033,11 +1270,12 @@ namespace MobileGL::MG_Pipe {
         // can actually be non-zero.
         void PinLiveHostWritesNamesABuffer(const MGPSubData& record, const char* call) {
             if (record.HasLiveHostWrites == 0) return;
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("PipeLiveHostWritesTarget")
-                                 " %s {slot=%u, gen=%u}: a record whose resource target is not a "
-                                 "buffer (target=%u) declares live host writes, and only the buffer "
-                                 "family has any",
-                                 call, record.Res.Slot, record.Res.Gen, record.Target);
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "PipeLiveHostWritesTarget") " %s {slot=%u, gen=%u}: a record whose resource target is not a "
+                                                "buffer (target=%u) declares live host writes, and only the buffer "
+                                                "family has any",
+                call, record.Res.Slot, record.Res.Gen, record.Target);
         }
 #else
         void PinLiveHostWritesNamesABuffer(const MGPSubData&, const char*) {}
@@ -1063,16 +1301,15 @@ namespace MobileGL::MG_Pipe {
                 fault = "a non-empty write carries no bytes";
             }
             if (fault != nullptr) {
-                MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                     " %s {slot=%u, gen=%u, glName=%u}: %s (offset=%llu, size=%llu, "
-                                     "storage=%u bytes)",
-                                     call, record.Res.Slot, record.Res.Gen, stored->Desc.GlNameForDiag,
-                                     fault, static_cast<unsigned long long>(offset),
-                                     static_cast<unsigned long long>(size), stored->Desc.Width);
+                MGP_TRIP_WIRE_REPORT(
+                    "MGPipe: " MGP_TRIP_WIRE_TAG(
+                        "ProtocolCorruption") " %s {slot=%u, gen=%u, glName=%u}: %s (offset=%llu, size=%llu, "
+                                              "storage=%u bytes)",
+                    call, record.Res.Slot, record.Res.Gen, stored->Desc.GlNameForDiag, fault,
+                    static_cast<unsigned long long>(offset), static_cast<unsigned long long>(size), stored->Desc.Width);
                 return false;
             }
             PinNoLiveHostWrites(*stored, record.Res, call);
-#if MOBILEGL_BUILD_DISAGGREGATED
             // P5 (b1): THE PRODUCER. The record's own statement about the resource, applied
             // before the serial moves so that a probe re-entered from inside the backend hook
             // below already sees it. It is an assignment and not an OR: the bit is a STATE,
@@ -1081,7 +1318,6 @@ namespace MobileGL::MG_Pipe {
             // (BufferObject::NotePersistentMapStateChanged) rather than relying on the next
             // ordinary write to arrive.
             stored->HasLiveHostWrites = record.HasLiveHostWrites != 0;
-#endif
 
             // THE SERIAL MOVES BEFORE THE BACKEND IS TOLD, and that order is load-bearing:
             // the backend stamps its own synced serial from this record inside the hook, so a
@@ -1108,36 +1344,35 @@ namespace MobileGL::MG_Pipe {
             return true;
         }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
         // Texture records can have a server consumer without the buffer ops table (Magma).
         // Their staged bytes still belong to the server before SEG_STAGE retires. Keep the
         // existing backend hooks authoritative when present, and use this fallback otherwise.
         void AdoptTextureWithoutBackendHook(const MGPipeResourceRecord& stored, const MGPSubData& upload,
-                                           const void* bytes, const MGPSubRegion* regions) {
-            if (MG_Config::Transport == MG_Config::TransportMode::Monolith || !bytes || upload.Blob.Size == 0) return;
-            auto& store = MG_Remote::Server::ServerStagedTexture();
+                                            const void* bytes, const MGPSubRegion* regions) {
+            if (!bytes || upload.Blob.Size == 0) return;
+            auto& store = MG_Record::ServerStagedTexture();
             const auto& desc = stored.Desc;
-            const Uint64 key = MG_Remote::Server::StagedTextureStore::KeyForHandle(upload.Res);
+            const Uint64 key = MG_Record::StagedTextureStore::KeyForHandle(upload.Res);
             const Uint16 target = MGPipeSubDataUploadTargetOf(upload.Target);
-            const IntVec3 extent = MG_Remote::Server::StagedTextureUploadExtent(desc, upload);
+            const IntVec3 extent = MG_Record::StagedTextureUploadExtent(desc, upload);
             // RegionCount == 0 IS the whole-level spelling - "the run is the level shadow" - so it
             // is adopted with the spelling that replaces the level; every other record names a RUN
             // of the level by its own box (fix A2: a level too large to stage whole crosses as
             // slabs, one record each, and the first of them is at the level's first byte).
+            // A client record's run: on monolith's record arm it is the frontend level shadow, which
+            // an aliasing store keeps by address (P13 W4).
             if (upload.RegionCount == 0) {
-                store.Adopt(key, target, upload.Level, extent, bytes,
-                            static_cast<SizeT>(upload.Blob.Size));
+                store.Adopt(key, target, upload.Level, extent, bytes, static_cast<SizeT>(upload.Blob.Size),
+                            /*frontendShadow=*/true);
                 return;
             }
-            store.AdoptRun(key, target, upload.Level, extent,
-                           MG_Remote::Server::StagedTextureRunImageOffset(upload, regions), bytes,
-                           static_cast<SizeT>(upload.Blob.Size));
+            store.AdoptRun(key, target, upload.Level, extent, MG_Record::StagedTextureRunImageOffset(upload, regions),
+                           bytes, static_cast<SizeT>(upload.Blob.Size), /*frontendShadow=*/true);
         }
 
         void DefineTextureWithoutBackendHook(const MGPResourceDesc& desc, const MGPRespecifiedLevel* level) {
-            if (MG_Config::Transport == MG_Config::TransportMode::Monolith) return;
-            auto& store = MG_Remote::Server::ServerStagedTexture();
-            const Uint64 key = MG_Remote::Server::StagedTextureStore::KeyForHandle(desc.Resource);
+            auto& store = MG_Record::ServerStagedTexture();
+            const Uint64 key = MG_Record::StagedTextureStore::KeyForHandle(desc.Resource);
             const auto define = [&](Uint16 target, Uint16 mip, const IntVec3& extent) {
                 store.NoteLevelDefined(key, target, mip, extent, desc.Target, desc.InternalFormat);
             };
@@ -1152,29 +1387,48 @@ namespace MobileGL::MG_Pipe {
             const auto defineChain = [&](TextureUploadTarget target) {
                 for (Uint32 mip = 0; mip < desc.Levels; ++mip)
                     define(static_cast<Uint16>(target), static_cast<Uint16>(mip),
-                           MG_Remote::Server::StagedTextureMipExtent(desc.Target, desc.Width,
-                                                                    desc.Height, desc.Depth, mip));
+                           MG_Record::StagedTextureMipExtent(desc.Target, desc.Width, desc.Height, desc.Depth, mip));
             };
             switch (static_cast<MGPipeResourceTarget>(desc.Target)) {
-            case MGPipeResourceTarget::Tex1D: defineChain(TextureUploadTarget::Texture1D); break;
-            case MGPipeResourceTarget::Tex2D: defineChain(TextureUploadTarget::Texture2D); break;
-            case MGPipeResourceTarget::Tex3D: defineChain(TextureUploadTarget::Texture3D); break;
-            case MGPipeResourceTarget::Tex1DArray: defineChain(TextureUploadTarget::Texture1DArray); break;
-            case MGPipeResourceTarget::Tex2DArray: defineChain(TextureUploadTarget::Texture2DArray); break;
+            case MGPipeResourceTarget::Tex1D:
+                defineChain(TextureUploadTarget::Texture1D);
+                break;
+            case MGPipeResourceTarget::Tex2D:
+                defineChain(TextureUploadTarget::Texture2D);
+                break;
+            case MGPipeResourceTarget::Tex3D:
+                defineChain(TextureUploadTarget::Texture3D);
+                break;
+            case MGPipeResourceTarget::Tex1DArray:
+                defineChain(TextureUploadTarget::Texture1DArray);
+                break;
+            case MGPipeResourceTarget::Tex2DArray:
+                defineChain(TextureUploadTarget::Texture2DArray);
+                break;
             case MGPipeResourceTarget::TexCube:
                 for (Uint32 face = static_cast<Uint32>(TextureUploadTarget::CubeMapPositiveX);
                      face <= static_cast<Uint32>(TextureUploadTarget::CubeMapNegativeZ); ++face)
                     defineChain(static_cast<TextureUploadTarget>(face));
                 break;
-            case MGPipeResourceTarget::TexCubeArray: defineChain(TextureUploadTarget::CubeMapArray); break;
-            case MGPipeResourceTarget::Tex2DMS: defineChain(TextureUploadTarget::Texture2DMultisample); break;
-            case MGPipeResourceTarget::Tex2DMSArray: defineChain(TextureUploadTarget::Texture2DMultisampleArray); break;
-            case MGPipeResourceTarget::TexRect: defineChain(TextureUploadTarget::TextureRectangle); break;
-            case MGPipeResourceTarget::TexBuffer: defineChain(TextureUploadTarget::TextureBuffer); break;
-            default: break;
+            case MGPipeResourceTarget::TexCubeArray:
+                defineChain(TextureUploadTarget::CubeMapArray);
+                break;
+            case MGPipeResourceTarget::Tex2DMS:
+                defineChain(TextureUploadTarget::Texture2DMultisample);
+                break;
+            case MGPipeResourceTarget::Tex2DMSArray:
+                defineChain(TextureUploadTarget::Texture2DMultisampleArray);
+                break;
+            case MGPipeResourceTarget::TexRect:
+                defineChain(TextureUploadTarget::TextureRectangle);
+                break;
+            case MGPipeResourceTarget::TexBuffer:
+                defineChain(TextureUploadTarget::TextureBuffer);
+                break;
+            default:
+                break;
             }
         }
-#endif
 
         // The texture half of resource_subdata, and it DISPATCHES TO NOBODY at GL-call time:
         // a texture write marks a level dirty and Espryt uploads it at its own sync point, out
@@ -1185,7 +1439,7 @@ namespace MobileGL::MG_Pipe {
         // hook; the monolith shape of everything above them is unchanged.
         Bool ApplyTextureUpload(const MGPSubData& record, const void* bytes, const MGPSubRegion* regions) {
             MGPipeResourceRecord* stored =
-                ResolveResourceIn(g_applier.TextureResources, "resource_subdata", record.Res);
+                ResolveResourceIn(MGPipeApplier().TextureResources, "resource_subdata", record.Res);
             if (stored == nullptr) return false;
 
             const char* fault = SubDataTextureFault(record, regions);
@@ -1199,22 +1453,22 @@ namespace MobileGL::MG_Pipe {
                 fault = "a texture upload carries no bytes";
             }
             if (fault != nullptr) {
-                MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                     " resource_subdata {slot=%u, gen=%u, glName=%u}: %s (target=%u, "
-                                     "level=%u, box=%d,%d,%d %ux%ux%u, regions=%u)",
-                                     record.Res.Slot, record.Res.Gen, stored->Desc.GlNameForDiag, fault,
-                                     record.Target, record.Level, record.UnionBox.X, record.UnionBox.Y,
-                                     record.UnionBox.Z, record.UnionBox.W, record.UnionBox.H,
-                                     record.UnionBox.D, record.RegionCount);
+                MGP_TRIP_WIRE_REPORT(
+                    "MGPipe: " MGP_TRIP_WIRE_TAG(
+                        "ProtocolCorruption") " resource_subdata {slot=%u, gen=%u, glName=%u}: %s (target=%u, "
+                                              "level=%u, box=%d,%d,%d %ux%ux%u, regions=%u)",
+                    record.Res.Slot, record.Res.Gen, stored->Desc.GlNameForDiag, fault, record.Target, record.Level,
+                    record.UnionBox.X, record.UnionBox.Y, record.UnionBox.Z, record.UnionBox.W, record.UnionBox.H,
+                    record.UnionBox.D, record.RegionCount);
                 return false;
             }
             if (!AccumulatePendingUpload(*stored, record, regions)) {
-                MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                     " resource_subdata {slot=%u, gen=%u, glName=%u}: the resource names "
-                                     "more distinct (upload target, level) pairs than any texture can "
-                                     "have (%u)",
-                                     record.Res.Slot, record.Res.Gen, stored->Desc.GlNameForDiag,
-                                     kMGPipeMaxPendingUploads);
+                MGP_TRIP_WIRE_REPORT(
+                    "MGPipe: " MGP_TRIP_WIRE_TAG(
+                        "ProtocolCorruption") " resource_subdata {slot=%u, gen=%u, glName=%u}: the resource names "
+                                              "more distinct (upload target, level) pairs than any texture can "
+                                              "have (%u)",
+                    record.Res.Slot, record.Res.Gen, stored->Desc.GlNameForDiag, kMGPipeMaxPendingUploads);
                 return false;
             }
             // The serial moves for the buffer half's reason: the twin stamps its own synced
@@ -1224,7 +1478,6 @@ namespace MobileGL::MG_Pipe {
             // record was accumulated, so the texels are the server's now, and that is the true
             // this returns.
             ++stored->Serial;
-#if MOBILEGL_BUILD_DISAGGREGATED
             // P5c (tx): THE STAGED BYTES ARE ADOPTED HERE, at the last instant `bytes` is known
             // alive (rule C: SEG_STAGE retires when this record does, and PendingUpload
             // deliberately holds no byte pointer). The hook copies the run into the server's
@@ -1238,33 +1491,20 @@ namespace MobileGL::MG_Pipe {
             } else {
                 AdoptTextureWithoutBackendHook(*stored, record, bytes, regions);
             }
-#endif
             return true;
         }
 
         // ----------------------------------------------------------------------------
-        // P4a: the three kVarTail unit sets share one body.
+        // The body shared by the three var-tail unit sets, which differ only in the entry type.
         //
-        // They differ in exactly one thing - what an entry IS - and in nothing else: the same
-        // window rule, the same bound, the same "the entries outside the window are not
-        // cleared", the same serial discipline. set_vertex_buffers wrote this arithmetic once
-        // already; a second, third and fourth copy of it would be three more places to get the
-        // Start + Count overflow wrong.
-        //
-        // THE WINDOW IS THE BOUND AND ENTRIES OUTSIDE IT ARE NOT CLEARED. The record is "the
-        // last set as received": a set that names four units has said nothing about the other
-        // 188, and clearing them would unbind textures the client never mentioned.
-        //
-        // THE ENTRY'S OWN Unit FIELD IS NOT POLICED, deliberately and for MGPVertexBuffer::
-        // BindingIndex's reason: the DESTINATION is Start + i, which is the window this
-        // function has already bounded, and the field beside it is the client's own label for
-        // the entry. Policing it would hand the emitter a contract this applier cannot justify
-        // - the two agree by construction or the emitter is broken in a way a unit test on the
-        // emitter's side is the right place to catch.
+        // The window [start, start + count) is bounded against the destination (in 64 bits), and
+        // entries outside it are not cleared: the record is the last set as received, and a set
+        // naming four units says nothing about the other 188. An entry's own Unit field is not
+        // checked; the destination is start + i and the field is only the client's label, as
+        // with MGPVertexBuffer::BindingIndex.
         template <class Entry, class ArrayT>
-        Bool ApplyUnitWindow(const char* call, Uint32 start, Uint32 count, Uint64 contentHash,
-                             const Entry* tail, ArrayT& destination, Uint32& destinationStart,
-                             Uint32& destinationCount) {
+        Bool ApplyUnitWindow(const char* call, Uint32 start, Uint32 count, Uint64 contentHash, const Entry* tail,
+                             ArrayT& destination, Uint32& destinationStart, Uint32& destinationCount) {
             const Uint64 capacity = destination.size();
             const Uint64 end = Uint64{start} + Uint64{count};
             const char* fault = nullptr;
@@ -1274,11 +1514,12 @@ namespace MobileGL::MG_Pipe {
                 fault = "a non-empty set carries no entries";
             }
             if (fault != nullptr) {
-                MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                     " %s {start=%u, count=%u, hash=%llu}: %s (the applier holds %llu "
-                                     "entries)",
-                                     call, start, count, static_cast<unsigned long long>(contentHash),
-                                     fault, static_cast<unsigned long long>(capacity));
+                MGP_TRIP_WIRE_REPORT(
+                    "MGPipe: " MGP_TRIP_WIRE_TAG(
+                        "ProtocolCorruption") " %s {start=%u, count=%u, hash=%llu}: %s (the applier holds %llu "
+                                              "entries)",
+                    call, start, count, static_cast<unsigned long long>(contentHash), fault,
+                    static_cast<unsigned long long>(capacity));
                 return false;
             }
             for (Uint32 i = 0; i < count; ++i) {
@@ -1306,41 +1547,40 @@ namespace MobileGL::MG_Pipe {
         // ----------------------------------------------------------------------------
         MGPipeShaderCsoRecord* ShaderCsoRecordAt(Uint32 slot) {
             if (MGPipeIsCompositeShaderSlot(slot)) {
-                return RecordAt(g_applier.CompositeShaderCsos, slot - kMGPipeShaderCsoCompositeSlotBase,
+                return RecordAt(MGPipeApplier().CompositeShaderCsos, slot - kMGPipeShaderCsoCompositeSlotBase,
                                 kMGPipeShaderCsoSlotLimit - kMGPipeShaderCsoCompositeSlotBase);
             }
             // The ordinary table is bounded by the BAND'S BASE and not by the slot limit: an
             // ordinary program can never be handed a band slot (the allocator refuses it), so a
             // slot at or above the base that is not a composite is out of range by definition.
-            return RecordAt(g_applier.ShaderCsos, slot, kMGPipeShaderCsoCompositeSlotBase);
+            return RecordAt(MGPipeApplier().ShaderCsos, slot, kMGPipeShaderCsoCompositeSlotBase);
         }
 
         MGPipeShaderCsoRecord* FindShaderCso(MGPipeHandle cso) {
             if (MGPipeIsCompositeShaderSlot(cso.Slot)) {
-                return FindIn(g_applier.CompositeShaderCsos,
+                return FindIn(MGPipeApplier().CompositeShaderCsos,
                               MGPipeHandle{cso.Slot - kMGPipeShaderCsoCompositeSlotBase, cso.Gen});
             }
-            return FindIn(g_applier.ShaderCsos, cso);
+            return FindIn(MGPipeApplier().ShaderCsos, cso);
         }
 
         MGPipeShaderCsoRecord* ResolveShaderCso(const char* call, MGPipeHandle cso) {
             MGPipeShaderCsoRecord* record = FindShaderCso(cso);
             MOBILEGL_ASSERT(record != nullptr, "%s named {slot=%u, gen=%u}: %s", call, cso.Slot, cso.Gen,
                             kResourceRefusalNote);
-            if (record == nullptr) ++g_applier.RefusedObjectCalls;
+            if (record == nullptr) ++MGPipeApplier().RefusedObjectCalls;
             return record;
         }
 
 #if MOBILEGL_PIPE_VERIFY
         // THE ARCHIVE'S ROUND TRIP, and it is a VERIFY-ONLY gate on a path that does not
-        // serialise anything in a shipped build. What it asks is the question a transport will
+        // serialize anything in a shipped build. What it asks is the question a transport will
         // ask on the first day it exists and nobody can ask afterwards: does the archive this
         // client is publishing survive being turned into bytes and back? A field the codec
         // skips in BOTH directions round-trips perfectly, which is why the unit suite reads the
         // members back explicitly; what THIS adds is that it runs over every real program the
         // verify lane links rather than over one hand-built instance.
-        void PinProgramArchiveRoundTrip(const MGPProgramDesc& desc,
-                                        const MG_State::GLState::LinkArtifacts& link,
+        void PinProgramArchiveRoundTrip(const MGPProgramDesc& desc, const MG_State::GLState::LinkArtifacts& link,
                                         const MG_State::GLState::SpirvArtifacts& spirv) {
             Vector<Uint8> encoded;
             MG_State::GLState::EncodeProgramArtifacts(link, spirv, encoded);
@@ -1349,9 +1589,9 @@ namespace MobileGL::MG_Pipe {
             Vector<Uint8> reencoded;
             const char* fault = nullptr;
             if (encoded.empty()) {
-                fault = "the encoder produced no bytes for a program that has artefacts";
-            } else if (!MG_State::GLState::DecodeProgramArtifacts(encoded.data(), encoded.size(),
-                                                                  decodedLink, decodedSpirv)) {
+                fault = "the encoder produced no bytes for a program that has artifacts";
+            } else if (!MG_State::GLState::DecodeProgramArtifacts(encoded.data(), encoded.size(), decodedLink,
+                                                                  decodedSpirv)) {
                 fault = "the archive this client would put on the wire does not decode";
             } else {
                 MG_State::GLState::EncodeProgramArtifacts(decodedLink, decodedSpirv, reencoded);
@@ -1365,56 +1605,59 @@ namespace MobileGL::MG_Pipe {
                 }
             }
             if (fault == nullptr) return;
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("PipeVerifyDiffer")
-                                 " program-archive create_shader_state {slot=%u, gen=%u}: %s (%llu bytes "
-                                 "encoded, %llu re-encoded)",
-                                 desc.Cso.Slot, desc.Cso.Gen, fault,
-                                 static_cast<unsigned long long>(encoded.size()),
-                                 static_cast<unsigned long long>(reencoded.size()));
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "PipeVerifyDiffer") " program-archive create_shader_state {slot=%u, gen=%u}: %s (%llu bytes "
+                                        "encoded, %llu re-encoded)",
+                desc.Cso.Slot, desc.Cso.Gen, fault, static_cast<unsigned long long>(encoded.size()),
+                static_cast<unsigned long long>(reencoded.size()));
         }
 #endif
     } // namespace
 
-    MGPipeApplierState& MGPipeApplier() { return g_applier; }
+    // MGPipeApplier() is defined with the registry at the top of this file: it is the one
+    // function that has to know whose applier the calling thread is in.
 
     // P5c (rv, CONTRACT-P5C.md §5.3): the three texture shutters' server-side answers. See
     // MGPipeApplierState::TextureShutterSerial / ContextSerial for the bump rule.
-    Uint64 MGPipeApplierTextureShutterSerial() { return g_applier.TextureShutterSerial; }
-    Uint64 MGPipeApplierContextSerial() { return g_applier.ContextSerial; }
-    void MGPipeApplierNoteTextureStateMoved() { ++g_applier.TextureShutterSerial; }
+    Uint64 MGPipeApplierTextureShutterSerial() {
+        return MGPipeApplier().TextureShutterSerial;
+    }
+    Uint64 MGPipeApplierContextSerial() {
+        return MGPipeApplier().ContextSerial;
+    }
+    void MGPipeApplierNoteTextureStateMoved() {
+        ++MGPipeApplier().TextureShutterSerial;
+    }
 
-    void MGPipeSetResourceOps(const MGPipeResourceOps* ops) { g_resourceOps = ops; }
-    const MGPipeResourceOps* MGPipeGetResourceOps() { return g_resourceOps; }
+    void MGPipeSetResourceOps(const MGPipeResourceOps* ops) {
+        if (g_resourceOps != ops) MGPipeRevokeAllResidentBuffers();
+        g_resourceOps = ops;
+    }
+    const MGPipeResourceOps* MGPipeGetResourceOps() {
+        return g_resourceOps;
+    }
 
     namespace {
-        // P4a's BELT (ID-39). See MGPipeApplierState::RefusedNoConsumer for the whole argument;
-        // in one line: acceptance is a contract with the client, and accepting a record on a
-        // backend that consumes none of them makes the emitter clear a dirty flag the legacy
-        // pull path still owed.
-        //
-        // IT IS THE SAME SIGNAL THE CLIENT'S GATE READS, deliberately - g_resourceOps is the
-        // table a backend installs at its own bring-up and uninstalls at teardown, and
-        // MGPipeApplierReset does NOT touch it (see there), so the gate cannot flap between a
-        // make-current and the emissions that follow it. The two therefore agree on every path
-        // except the one this exists for: an emitter called directly, without passing PipeFill.
-        //
-        // EVERY CALLER PLACES IT AFTER THE RECORD'S OWN SHAPE CHECKS AND BEFORE ANYTHING MOVES.
-        // A malformed record is Fatal{ProtocolCorruption} whether or not anything would have
-        // read it - a trip wire that fires only on some backends is a trip wire nobody can
-        // trust - so the refusal is the LAST thing asked and the first thing that stops the
-        // write. The three unit-set entry points are the exception and say so at their call
-        // site: ApplyUnitWindow validates and writes in one step, so the question has to be
-        // asked in front of it.
+        // True (and counted in MGPipeApplierState::RefusedNoConsumer) when nothing in this
+        // process consumes texture, framebuffer, sampler and program records: accepting one makes
+        // the client clear dirty flags nobody will act on. It asks what the client's gate
+        // (PipeFill.cpp's P4aFamilyHasItsConsumer) asks: the published consumer bit under a
+        // transport, the registered op table in process. MGPipeApplierReset leaves g_resourceOps
+        // alone, so the answer cannot flap across a make-current. Callers ask after the record's
+        // shape checks (a malformed record is Fatal on every backend) and before anything moves;
+        // calls that start with a resolution, and the unit sets, ask first.
         Bool NoP4aConsumer() {
 #if MOBILEGL_BUILD_DISAGGREGATED
             if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
                 const auto* session = MG_Remote::Server::ServerSession::Active();
-                if (session && session->CallMaskIsSet() && MG_Remote::MGCapsServerConsumes(
-                        session->CallMask(), kMGPipeSubsystemTextureResources)) return false;
+                if (session && session->CallMaskIsSet() &&
+                    MG_Remote::MGCapsServerConsumes(session->CallMask(), kMGPipeSubsystemTextureResources))
+                    return false;
             }
 #endif
             if (g_resourceOps != nullptr) return false;
-            ++g_applier.RefusedNoConsumer;
+            ++MGPipeApplier().RefusedNoConsumer;
             return true;
         }
 
@@ -1425,11 +1668,11 @@ namespace MobileGL::MG_Pipe {
         // zero" rule is written out.
         void ClearShaderBufferWindows() {
             for (Uint32 cls = 0; cls < kMGPipeShaderBufferClassCount; ++cls) {
-                g_applier.BoundShaderBuffers[cls] = {};
-                g_applier.ShaderBufferStart[cls] = 0;
-                g_applier.ShaderBufferCount[cls] = 0;
+                MGPipeApplier().BoundShaderBuffers[cls] = {};
+                MGPipeApplier().ShaderBufferStart[cls] = 0;
+                MGPipeApplier().ShaderBufferCount[cls] = 0;
                 for (Uint32 w = 0; w < kMGPipeShaderBufferWritableMaskWords; ++w) {
-                    g_applier.ShaderBufferWritableMask[cls][w] = 0;
+                    MGPipeApplier().ShaderBufferWritableMask[cls][w] = 0;
                 }
             }
         }
@@ -1437,27 +1680,14 @@ namespace MobileGL::MG_Pipe {
 
     void MGPipeApplierReset() {
 #if MOBILEGL_BUILD_DISAGGREGATED
-        // P5c (ct), CONTRACT-P5C.md §5.1 / §6 layer 2. With an active transport g_applier is
-        // SERVER-PRIVATE and the GL thread's reset crosses as the applier_reset RECORD
-        // (PipeFill.cpp's FreshlyPrimed arm emits it; ServerVerbSink::OnApplierReset runs this
-        // function ON the apply thread). Reaching here from any other thread WITH A LIVE WIRE
-        // is the direct call the record replaced - a write into server memory with no wire
-        // shape, and exactly the revert the red-once gate must catch - so it is a named Fatal
-        // rather than a silent reset of state another role owns. The window the Fatal
-        // deliberately does NOT cover is a configured-but-wireless transport: before
-        // ClientSession::Start() there is no wire for a record to cross (§6 layer 2's
-        // documented bring-up exception), and a ServerLoop fixture with no client at all has
-        // none either - there this call is the only reset that exists. Monolith keeps the
-        // direct call, byte for byte (G1); in a pull build none of this is compiled at all.
-        // D10: THE MIDDLE CONJUNCT WAS ClientSession::Active() != nullptr ALONE, WHICH IS
-        // PERMANENTLY NULL IN A SERVER PROCESS - so this guard could not arm at all under
-        // spawn, in the shape where calling the reset off the apply thread is most likely and
-        // least recoverable. MGPipeSessionLive() is the same question asked in a way both roles
-        // can answer, and MGPipeServerArm() is the process-scoped half of "am I the server".
-        //
-        // BOTH ARE ADDED AS DISJUNCTS, not substituted. The originals are the only facts a
-        // fixture without a full session has, and swapping them out silently disarms every such
-        // test - measured.
+        // Under a transport the applier is server-private: the GL thread's reset crosses as the
+        // applier_reset record, and ServerVerbSink::OnApplierReset runs this on the apply thread.
+        // A direct call from a client-role thread (not the apply thread, not MGPipeServerArm())
+        // while a session is live writes server memory with no record behind it: a named Fatal.
+        // Before a session exists (before ClientSession::Start, or a ServerLoop fixture with no
+        // client) the direct call is the only reset there is. MGPipeSessionLive() and
+        // MGPipeServerArm() sit beside ClientSession::Active() and OnApplyThread(), not in their
+        // place: fixtures without a full session have only the latter two.
         if (MG_Config::Transport != MG_Config::TransportMode::Monolith &&
             (MG_Remote::Client::ClientSession::Active() != nullptr || MG_Pipe::MGPipeSessionLive()) &&
             !MG_Remote::Server::ServerLoop::OnApplyThread() && !MG_Pipe::MGPipeServerArm()) {
@@ -1467,41 +1697,28 @@ namespace MobileGL::MG_Pipe {
             std::abort();
         }
 #endif
-        g_applier.RenderStateCsos.clear();
-        g_applier.BoundRenderStateCso = kMGPipeNullHandle;
-        g_applier.Residual = ResidualValueBlock{};
-        g_applier.HasResidual = false;
-        g_applier.ScatteredChunkBits = 0;
-        g_applier.ResidualCapabilitiesCompared = 0;
-        g_applier.ResidualDivergences = 0;
-        g_applier.PatchCarrierComparisons = 0;
-        g_applier.PatchCarrierDivergences = 0;
-        // P3a. THIS RUNS AT EVERY CHANGE OF THE CURRENT CONTEXT, not once per fresh one:
-        // MGPipeTracker::Update resets itself whenever the context pointer moves and the
-        // emitter calls this from the walk that follows, so a make-current BACK to a context
-        // that is still alive lands here too. Everything cleared below is therefore something
-        // a returning context may not inherit, and nothing else is cleared.
-        //
-        // THE OBJECT RECORDS ARE NOT CLEARED. A GL object lives in a share group, not in a
-        // context: the buffer a returning context is about to write to is the same buffer with
-        // the same storage, and its record is where the extent and the mutation serial that
-        // D-A4 re-keys IsBufferDrawClean onto now live. Dropping them here made every
-        // glBufferSubData after a context switch resolve to nothing and be dropped, with the
-        // only trace an assertion that compiles out at INFO. They go at the object's own death
-        // (resource_destroy, delete_vertex_elements) and at MGPipeApplierReleaseObjectRecords.
-        //
-        // The OP TABLE is deliberately not cleared either - it is installed and uninstalled by
-        // the backend's own bring-up and teardown, not by a state reset.
-        g_applier.RefusedResourceCalls = 0;
-        g_applier.RefusedVertexInputCalls = 0;
-        g_applier.RefusedObjectCalls = 0;
-        g_applier.RefusedNoConsumer = 0;
-        g_applier.BoundVertexElements = kMGPipeNullHandle;
-        g_applier.VertexBuffers = {};
-        g_applier.VertexBufferStart = 0;
-        g_applier.VertexBufferCount = 0;
-        g_applier.VertexFetchBaseInstance = 0;
-        g_applier.IndexBuffer = MGPIndexBuffer{};
+        MGPipeApplier().RenderStateCsos.clear();
+        MGPipeApplier().BoundRenderStateCso = kMGPipeNullHandle;
+        MGPipeApplier().ScatteredChunkBits = 0;
+        MGPipeApplier().PatchCarrierComparisons = 0;
+        MGPipeApplier().PatchCarrierDivergences = 0;
+        // This runs at every change of the current context, including a make-current back to a
+        // live context (MGPipeTracker::Update resets whenever the current context changes), so it
+        // clears only what a returning context may not inherit. Object records stay: GL objects
+        // live in the share group, and a buffer's record holds the extent and mutation serial its
+        // later writes and IsBufferDrawClean need. They go at the object's own death and at
+        // MGPipeApplierReleaseObjectRecords. The op table stays too; the backend installs and
+        // removes it at bring-up and teardown.
+        MGPipeApplier().RefusedResourceCalls = 0;
+        MGPipeApplier().RefusedVertexInputCalls = 0;
+        MGPipeApplier().RefusedObjectCalls = 0;
+        MGPipeApplier().RefusedNoConsumer = 0;
+        MGPipeApplier().BoundVertexElements = kMGPipeNullHandle;
+        MGPipeApplier().VertexBuffers = {};
+        MGPipeApplier().VertexBufferStart = 0;
+        MGPipeApplier().VertexBufferCount = 0;
+        MGPipeApplier().VertexFetchBaseInstance = 0;
+        MGPipeApplier().IndexBuffer = MGPIndexBuffer{};
         // m6 / wire n6, written down rather than left to be rediscovered: THIS counter is
         // per-applier and is zeroed at every make-current, while MG_Util::PipeStats' `mpr` -
         // emitted from the CLIENT at MG_Impl/Pipe/PipeFill.cpp's MGPipeEmitMapPersistent - is
@@ -1516,7 +1733,7 @@ namespace MobileGL::MG_Pipe {
         // MG_IntegrationTest/Harness/PipeStatsWindow.h - they cannot link this symbol at all, on
         // Android or anywhere else - so a make-current inside a scenario cannot silently reset
         // what they measure. Nothing outside MG_Test reads the member below.
-        g_applier.MapPersistentRoundtrips = 0;
+        MGPipeApplier().MapPersistentRoundtrips = 0;
         // THE TWO SERIALS ADVANCE; THEY ARE NOT ZEROED. They are MGGens, and an MGGen that
         // walks backwards is not one. There are exactly three things a reset can do to a
         // version whose data it has just cleared:
@@ -1530,15 +1747,15 @@ namespace MobileGL::MG_Pipe {
         //     count is stable lands on a stamped value every time;
         //   - advance: the clearing is itself announced, no stamped value can ever recur, and
         //     the first compare after the switch is a mismatch, which is the safe direction.
-        ++g_applier.VertexBuffersSerial;
-        ++g_applier.IndexBufferSerial;
+        ++MGPipeApplier().VertexBuffersSerial;
+        ++MGPipeApplier().IndexBufferSerial;
         // P5c (rv): a make-current is a fresh server, and the two shutter serials are what the
         // PipeInputs texture-shutter accessors answer with - so both ADVANCE here, for the
         // serials' own reason: a counter that restarts walks back through values already
         // stamped into a memo that outlived the switch. ContextSerial's move is also
         // GetTextureContextId's whole job (the backends key their per-context memos on it).
-        ++g_applier.TextureShutterSerial;
-        ++g_applier.ContextSerial;
+        ++MGPipeApplier().TextureShutterSerial;
+        ++MGPipeApplier().ContextSerial;
 
         // ---- P4a's working state, cleared for the same reason and with the same serial rule
         // (D-J4). The OBJECT records - texture and renderbuffer resources, sampler CSOs,
@@ -1553,25 +1770,23 @@ namespace MobileGL::MG_Pipe {
         // a null Fbo. FramebufferRecords stays because a framebuffer that is only ever addressed
         // BY NAME - the DSA blit and clear entry points - has no re-emission trigger at all, so
         // dropping its record here would lose it for the life of the process.
-        g_applier.BoundFramebuffer = {};
-        g_applier.BoundSamplerViews = {};
-        g_applier.SamplerViewStart = 0;
-        g_applier.SamplerViewCount = 0;
-        g_applier.BoundSamplerStates = {};
-        g_applier.SamplerStateStart = 0;
-        g_applier.SamplerStateCount = 0;
-        g_applier.BoundShaderImages = {};
-        g_applier.ShaderImageStart = 0;
-        g_applier.ShaderImageCount = 0;
-        g_applier.DrawProgram = kMGPipeNullHandle;
-        g_applier.DispatchProgram = kMGPipeNullHandle;
-        g_applier.BoundShaderCso = kMGPipeNullHandle;
-#if MOBILEGL_BUILD_DISAGGREGATED
-        g_applier.BoundStreamOutputLifetimeId = 0;
+        MGPipeApplier().BoundFramebuffer = {};
+        MGPipeApplier().BoundSamplerViews = {};
+        MGPipeApplier().SamplerViewStart = 0;
+        MGPipeApplier().SamplerViewCount = 0;
+        MGPipeApplier().BoundSamplerStates = {};
+        MGPipeApplier().SamplerStateStart = 0;
+        MGPipeApplier().SamplerStateCount = 0;
+        MGPipeApplier().BoundShaderImages = {};
+        MGPipeApplier().ShaderImageStart = 0;
+        MGPipeApplier().ShaderImageCount = 0;
+        MGPipeApplier().DrawProgram = kMGPipeNullHandle;
+        MGPipeApplier().DispatchProgram = kMGPipeNullHandle;
+        MGPipeApplier().BoundShaderCso = kMGPipeNullHandle;
+        MGPipeApplier().BoundStreamOutputLifetimeId = 0;
         // Begin is emitted once per span, not on make-current. Its immutable object
         // snapshot survives with the resource/program records until End or release;
         // set_context_values restores the returning context's bound lifetime id.
-#endif
         // P5e (sb, CONTRACT-P5E.md §5.6): the three binding-point windows are per-context
         // WORKING state and go with the rest of it - a returning context has its own
         // glBindBufferBase history and may not inherit the one this applier was left holding.
@@ -1582,58 +1797,53 @@ namespace MobileGL::MG_Pipe {
         // invalidates the three suppressor slots), or the first emission after a make-current
         // would be suppressed as unchanged and the server would draw with a cleared window.
         ClearShaderBufferWindows();
-        ++g_applier.FramebufferSerial;
-        ++g_applier.SamplerViewsSerial;
-        ++g_applier.SamplerStatesSerial;
-        ++g_applier.ShaderImagesSerial;
-        ++g_applier.ProgramBindingSerial;
-        ++g_applier.ShaderBuffersSerial;
+        ++MGPipeApplier().FramebufferSerial;
+        ++MGPipeApplier().SamplerViewsSerial;
+        ++MGPipeApplier().SamplerStatesSerial;
+        ++MGPipeApplier().ShaderImagesSerial;
+        ++MGPipeApplier().ProgramBindingSerial;
+        ++MGPipeApplier().ShaderBuffersSerial;
     }
 
     void MGPipeApplierReleaseObjectRecords() {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (MG_Config::Transport != MG_Config::TransportMode::Monolith &&
-            (g_resourceOps == nullptr || g_resourceOps->TextureDestroy == nullptr)) {
-            MG_Remote::Server::ServerStagedTexture().DropAll();
+        if ((g_resourceOps == nullptr || g_resourceOps->TextureDestroy == nullptr)) {
+            MG_Record::ServerStagedTexture().DropAll();
         }
-#endif
         // The served context is going away and this applier with it. Under split that is one
         // applier per served context; in the monolith there is one applier behind every
         // context, so nothing wires this - see PipeApply.h. The two serials advance here for
         // MGPipeApplierReset's reason: state was cleared, and a twin that outlives it must not
         // be able to match a value it has already seen.
-        g_applier.Resources.clear();
-        g_applier.VertexElementsCsos.clear();
-        g_applier.BoundVertexElements = kMGPipeNullHandle;
-        ++g_applier.VertexBuffersSerial;
-        ++g_applier.IndexBufferSerial;
+        MGPipeApplier().Resources.clear();
+        MGPipeApplier().VertexElementsCsos.clear();
+        MGPipeApplier().BoundVertexElements = kMGPipeNullHandle;
+        ++MGPipeApplier().VertexBuffersSerial;
+        ++MGPipeApplier().IndexBufferSerial;
         // P5c (rv): same rule for the shutter serials - the served context is going away, and
         // a memo that outlives it must not match a value these have already answered with.
-        ++g_applier.TextureShutterSerial;
-        ++g_applier.ContextSerial;
+        ++MGPipeApplier().TextureShutterSerial;
+        ++MGPipeApplier().ContextSerial;
         // P4a's five object tables go with them, and the working handles they could name go
         // too - a bound shader CSO whose record has just been dropped must not survive as a
         // handle the next call resolves against.
-        g_applier.TextureResources.clear();
-        g_applier.RenderbufferResources.clear();
-        g_applier.SamplerCsos.clear();
-        g_applier.SamplerViewCsos.clear();
-        g_applier.ShaderCsos.clear();
-        g_applier.CompositeShaderCsos.clear();
+        MGPipeApplier().TextureResources.clear();
+        MGPipeApplier().RenderbufferResources.clear();
+        MGPipeApplier().SamplerCsos.clear();
+        MGPipeApplier().SamplerViewCsos.clear();
+        MGPipeApplier().ShaderCsos.clear();
+        MGPipeApplier().CompositeShaderCsos.clear();
         // AND THE FRAMEBUFFER RECORDS, which MGPipeApplierReset above deliberately keeps. Here
         // there is nothing for them to outlive: the served context is going away and the
         // framebuffers it owned are container objects that go with it. A table left standing
         // would answer a lookup from the NEXT context on a slot the allocator has re-minted -
         // with the same generation, if the next context happens to reach the same one - and
         // that is the aliasing every other table is cleared to prevent.
-        g_applier.FramebufferRecords.clear();
-        g_applier.DrawProgram = kMGPipeNullHandle;
-        g_applier.DispatchProgram = kMGPipeNullHandle;
-        g_applier.BoundShaderCso = kMGPipeNullHandle;
-#if MOBILEGL_BUILD_DISAGGREGATED
-        g_applier.BoundStreamOutputLifetimeId = 0;
-        g_applier.StreamOutputSpans.clear();
-#endif
+        MGPipeApplier().FramebufferRecords.clear();
+        MGPipeApplier().DrawProgram = kMGPipeNullHandle;
+        MGPipeApplier().DispatchProgram = kMGPipeNullHandle;
+        MGPipeApplier().BoundShaderCso = kMGPipeNullHandle;
+        MGPipeApplier().BoundStreamOutputLifetimeId = 0;
+        MGPipeApplier().StreamOutputSpans.clear();
         // AND "THE WORKING HANDLES THEY COULD NAME" IS ALL OF THEM, NOT JUST THE THREE ABOVE.
         // Every framebuffer record holds eleven MGPSurface::Res naming texture and renderbuffer
         // records this function has just dropped - which is why the table itself goes above -
@@ -1644,35 +1854,34 @@ namespace MobileGL::MG_Pipe {
         // else's record. So this takes the same working state MGPipeApplierReset does - which is
         // the honest reading of the rule as well: Reset keeps the object records BECAUSE they
         // outlive a make-current, and here they do not outlive anything.
-        g_applier.BoundFramebuffer = {};
-        g_applier.BoundSamplerViews = {};
-        g_applier.SamplerViewStart = 0;
-        g_applier.SamplerViewCount = 0;
-        g_applier.BoundSamplerStates = {};
-        g_applier.SamplerStateStart = 0;
-        g_applier.SamplerStateCount = 0;
-        g_applier.BoundShaderImages = {};
-        g_applier.ShaderImageStart = 0;
-        g_applier.ShaderImageCount = 0;
+        MGPipeApplier().BoundFramebuffer = {};
+        MGPipeApplier().BoundSamplerViews = {};
+        MGPipeApplier().SamplerViewStart = 0;
+        MGPipeApplier().SamplerViewCount = 0;
+        MGPipeApplier().BoundSamplerStates = {};
+        MGPipeApplier().SamplerStateStart = 0;
+        MGPipeApplier().SamplerStateCount = 0;
+        MGPipeApplier().BoundShaderImages = {};
+        MGPipeApplier().ShaderImageStart = 0;
+        MGPipeApplier().ShaderImageCount = 0;
         // P5e (sb): and the three binding-point windows, for the paragraph above's reason in
         // its own words - every MGPBufferRange::Res names a resource record this function has
         // just dropped, so a window left populated here is a set of handles into an empty
         // table, which the next resolve either refuses or answers with somebody else's record
         // on a slot the next context re-mints.
         ClearShaderBufferWindows();
-        ++g_applier.FramebufferSerial;
-        ++g_applier.SamplerViewsSerial;
-        ++g_applier.SamplerStatesSerial;
-        ++g_applier.ShaderImagesSerial;
-        ++g_applier.ProgramBindingSerial;
-        ++g_applier.ShaderBuffersSerial;
+        ++MGPipeApplier().FramebufferSerial;
+        ++MGPipeApplier().SamplerViewsSerial;
+        ++MGPipeApplier().SamplerStatesSerial;
+        ++MGPipeApplier().ShaderImagesSerial;
+        ++MGPipeApplier().ProgramBindingSerial;
+        ++MGPipeApplier().ShaderBuffersSerial;
     }
 
     void MGPipeApplyCreateRenderState(const MGPRenderStateDesc& desc, const void* chunkBytes) {
-        MOBILEGL_ASSERT(desc.Cso.Slot >= kMGPipeFirstAllocatableSlot,
-                        "create_render_state named the reserved slot 0");
+        MOBILEGL_ASSERT(desc.Cso.Slot >= kMGPipeFirstAllocatableSlot, "create_render_state named the reserved slot 0");
         MGPipeRenderStateCsoRecord* recordAt =
-            RecordAt(g_applier.RenderStateCsos, desc.Cso.Slot, kMGPipeMaxRenderStateCsoSlots);
+            RecordAt(MGPipeApplier().RenderStateCsos, desc.Cso.Slot, kMGPipeMaxRenderStateCsoSlots);
         if (recordAt == nullptr) {
 #if MOBILEGL_BUILD_DISAGGREGATED
             MGPipeSessionFail(MGPipeFatalFamily::ProtocolCorruption,
@@ -1680,9 +1889,10 @@ namespace MobileGL::MG_Pipe {
                               "create_render_state {slot=%u, gen=%u} is outside the record table bound (%u)",
                               desc.Cso.Slot, desc.Cso.Gen, kMGPipeMaxRenderStateCsoSlots);
 #else
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " create_render_state {slot=%u, gen=%u} is outside the record table bound (%u)",
-                                 desc.Cso.Slot, desc.Cso.Gen, kMGPipeMaxRenderStateCsoSlots);
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption") " create_render_state {slot=%u, gen=%u} is outside "
+                                                                   "the record table bound (%u)",
+                desc.Cso.Slot, desc.Cso.Gen, kMGPipeMaxRenderStateCsoSlots);
 #endif
             return;
         }
@@ -1700,22 +1910,22 @@ namespace MobileGL::MG_Pipe {
             // inherit the unnamed chunks from.
             record.PipelineBytes = {};
             if ((desc.ChunkMask & kAllPipelineChunks) != kAllPipelineChunks) {
-                MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("PipeIncompleteCso")
-                                     " create_render_state {slot=%u, gen=%u} with no BaseCso named chunks "
-                                     "0x%x, not the whole pipeline half 0x%x; the rest is zeroed",
-                                     desc.Cso.Slot, desc.Cso.Gen, desc.ChunkMask,
-                                     static_cast<Uint32>(kAllPipelineChunks));
+                MGP_TRIP_WIRE_REPORT(
+                    "MGPipe: " MGP_TRIP_WIRE_TAG(
+                        "PipeIncompleteCso") " create_render_state {slot=%u, gen=%u} with no BaseCso named chunks "
+                                             "0x%x, not the whole pipeline half 0x%x; the rest is zeroed",
+                    desc.Cso.Slot, desc.Cso.Gen, desc.ChunkMask, static_cast<Uint32>(kAllPipelineChunks));
             }
         } else {
             const MGPipeRenderStateCsoRecord* base = FindCso(desc.BaseCso);
-            record.PipelineBytes =
-                base != nullptr ? base->PipelineBytes : Array<Uint8, kMGPipePipelineChunkBytes>{};
+            record.PipelineBytes = base != nullptr ? base->PipelineBytes : Array<Uint8, kMGPipePipelineChunkBytes>{};
             if (base == nullptr) {
-                MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("PipeDeadBaseCso")
-                                     " create_render_state {slot=%u, gen=%u} named a dead BaseCso "
-                                     "{slot=%u, gen=%u}; the delta chunks land on zeroed bytes, not on "
-                                     "the recycled slot's previous occupant",
-                                     desc.Cso.Slot, desc.Cso.Gen, desc.BaseCso.Slot, desc.BaseCso.Gen);
+                MGP_TRIP_WIRE_REPORT(
+                    "MGPipe: " MGP_TRIP_WIRE_TAG(
+                        "PipeDeadBaseCso") " create_render_state {slot=%u, gen=%u} named a dead BaseCso "
+                                           "{slot=%u, gen=%u}; the delta chunks land on zeroed bytes, not on "
+                                           "the recycled slot's previous occupant",
+                    desc.Cso.Slot, desc.Cso.Gen, desc.BaseCso.Slot, desc.BaseCso.Gen);
             }
         }
 
@@ -1732,20 +1942,19 @@ namespace MobileGL::MG_Pipe {
 
     void MGPipeApplyBindRenderState(const MGPBindRenderState& bind) {
         const MGPipeRenderStateCsoRecord* record = FindCso(bind.Cso);
-        MOBILEGL_ASSERT(record != nullptr, "bind_render_state named a dead CSO {slot=%u, gen=%u}",
-                        bind.Cso.Slot, bind.Cso.Gen);
+        MOBILEGL_ASSERT(record != nullptr, "bind_render_state named a dead CSO {slot=%u, gen=%u}", bind.Cso.Slot,
+                        bind.Cso.Gen);
         if (record == nullptr) return;
 
         PipeInputs& inputs = gPipeInputs;
-        MGPipeScatterPipelineBytes(record->PipelineBytes.data(),
-                                   MGPipeApplyAccess::RenderState(inputs));
+        MGPipeScatterPipelineBytes(record->PipelineBytes.data(), MGPipeApplyAccess::RenderState(inputs));
         MGPipeApplyAccess::SetRenderStateVersions(inputs, bind.Version, bind.PipelineVersion);
-        g_applier.BoundRenderStateCso = bind.Cso;
+        MGPipeApplier().BoundRenderStateCso = bind.Cso;
         // A bind scatters the WHOLE pipeline half - the record is always a complete one,
         // whatever mask minted it - so the pipeline chunks are all "moved" here, and all
         // enter the applier's ledger of the bytes it owns.
         const Uint32 moved = MGPipeGlobalChunkBitsOfPipelineMask(kAllPipelineChunks);
-        g_applier.ScatteredChunkBits |= moved;
+        MGPipeApplier().ScatteredChunkBits |= moved;
         MGPipeDeriveRenderStateFieldsForChunks(inputs, moved);
     }
 
@@ -1758,8 +1967,8 @@ namespace MobileGL::MG_Pipe {
         // The Gen stays: it is the CLIENT allocator that bumps it when the slot is handed
         // out again (MGPipeHandles.h: "Gen increments only when a SLOT IS REUSED"), and a
         // server-side bump here would put the two identities out of step.
-        if (g_applier.BoundRenderStateCso == handle.Handle) {
-            g_applier.BoundRenderStateCso = kMGPipeNullHandle;
+        if (MGPipeApplier().BoundRenderStateCso == handle.Handle) {
+            MGPipeApplier().BoundRenderStateCso = kMGPipeNullHandle;
         }
     }
 
@@ -1768,11 +1977,14 @@ namespace MobileGL::MG_Pipe {
         MGPipeScatterDynamicChunks(chunkBytes, dyn.ChunkMask, MGPipeApplyAccess::RenderState(inputs));
         MGPipeApplyAccess::SetRenderStateParametersVersion(inputs, dyn.Version);
         const Uint32 moved = MGPipeGlobalChunkBitsOfDynamicMask(dyn.ChunkMask);
-        g_applier.ScatteredChunkBits |= moved;
+        MGPipeApplier().ScatteredChunkBits |= moved;
         MGPipeDeriveRenderStateFieldsForChunks(inputs, moved);
     }
 
     void MGPipeApplySetPixelPackState(const MGPPixelPackState& pack) {
+#if MOBILEGL_PIPE_VERIFY
+        MGPipeApplier().VerifyPixelPack = pack.Pack;
+#endif
         MGPipeApplyAccess::PackState(gPipeInputs) = pack.Pack;
     }
 
@@ -1792,10 +2004,8 @@ namespace MobileGL::MG_Pipe {
         // filling, so a predicate that read the answer out of THERE would be reading the very
         // memory the rule exists to stop it reading. One store, inert until the caps bit is
         // published, and it is what makes the two roles' third clause the same clause.
-        g_applier.IsTransformFeedbackActive = values.IsTransformFeedbackActive != 0;
-#if MOBILEGL_BUILD_DISAGGREGATED
-        g_applier.BoundStreamOutputLifetimeId = values.BoundTransformFeedbackLifetimeId;
-#endif
+        MGPipeApplier().IsTransformFeedbackActive = values.IsTransformFeedbackActive != 0;
+        MGPipeApplier().BoundStreamOutputLifetimeId = values.BoundTransformFeedbackLifetimeId;
     }
 
     void MGPipeApplySetPatchState(const MGPPatchState& patch) {
@@ -1804,48 +2014,34 @@ namespace MobileGL::MG_Pipe {
         const FloatVec4 outer(patch.Outer[0], patch.Outer[1], patch.Outer[2], patch.Outer[3]);
         const FloatVec2 inner(patch.Inner[0], patch.Inner[1]);
 
-        // THE SECOND TRIP WIRE (D6, D10). The patch trio travels TWICE - once in pipeline
-        // chunk P0, because it is pipeline state, and once as set_patch_state, because both
-        // backends bake it into the synthesized control stage from a shader-build path. The
-        // redundancy is the point: if the two carriers ever part, a stale set_patch_state
-        // silently clobbers what bind_render_state scattered and the tessellation levels a
-        // draw uses stop being the ones its CSO was minted for.
-        //
-        // Compared BITWISE, because a NaN outer level is a legal glPatchParameterfv value
-        // (ARCHITECTURE.md 5.2) and must compare equal to itself.
-        //
-        // ARMED BY THE APPLIER'S OWN SCATTER LEDGER, not by "some CSO has been bound"
-        // (PipeApply.h, MGPipeApplierState::ScatteredChunkBits). The question is whether the
-        // chunk-P0 bytes in the working block are the applier's, and that single condition
-        // covers both contracts this wire needs: the ORDERING one - a set_patch_state that
-        // legitimately precedes the first bind of a context has nothing to agree with yet -
-        // and the VERB-CLASS one - with the render-state subsystem off those bytes are the
-        // per-verb fill loop's, and FillPoints.def does not publish GetRenderStateParameters
-        // at kDispatch or kTextureOp, so they go stale there.
-        //
-        // It runs in the shipped push build too, because a wire that is compiled out of
-        // every build a device runs is not a wire. The cost is a 24-byte memcmp on a call
-        // that is emitted when the tessellation state CHANGES, i.e. about once per program.
-        if ((g_applier.ScatteredChunkBits & kChunksPatchTrio) == kChunksPatchTrio) {
-            ++g_applier.PatchCarrierComparisons;
+        // Patch carrier trip wire. The patch trio travels in pipeline chunk P0 and again as
+        // set_patch_state (both backends bake it into the synthesized control stage); if the two
+        // ever part, a stale set_patch_state overwrites what bind_render_state scattered. Compared
+        // bitwise so a NaN level equals itself. Armed only once this applier has scattered the
+        // trio's chunk itself (kChunksPatchTrio in ScatteredChunkBits): before the context's first
+        // bind there is nothing to agree with. Runs in every build; the cost is a 24-byte compare
+        // on a call emitted only when tessellation state changes.
+        if ((MGPipeApplier().ScatteredChunkBits & kChunksPatchTrio) == kChunksPatchTrio) {
+            ++MGPipeApplier().PatchCarrierComparisons;
             const Bool agrees = working.PatchVertices == patch.Vertices &&
                                 std::memcmp(&working.PatchDefaultOuterLevel, &outer, sizeof(outer)) == 0 &&
                                 std::memcmp(&working.PatchDefaultInnerLevel, &inner, sizeof(inner)) == 0;
             if (!agrees) {
-                ++g_applier.PatchCarrierDivergences;
-                MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("PipePatchCarriersDiffer")
-                                     " set_patch_state says vertices=%u outer=(%g,%g,%g,%g) inner=(%g,%g); "
-                                     "chunk P0 delivered vertices=%u outer=(%g,%g,%g,%g) inner=(%g,%g)",
-                                     patch.Vertices, static_cast<double>(outer.x()),
-                                     static_cast<double>(outer.y()), static_cast<double>(outer.z()),
-                                     static_cast<double>(outer.w()), static_cast<double>(inner.x()),
-                                     static_cast<double>(inner.y()), working.PatchVertices,
-                                     static_cast<double>(working.PatchDefaultOuterLevel.x()),
-                                     static_cast<double>(working.PatchDefaultOuterLevel.y()),
-                                     static_cast<double>(working.PatchDefaultOuterLevel.z()),
-                                     static_cast<double>(working.PatchDefaultOuterLevel.w()),
-                                     static_cast<double>(working.PatchDefaultInnerLevel.x()),
-                                     static_cast<double>(working.PatchDefaultInnerLevel.y()));
+                ++MGPipeApplier().PatchCarrierDivergences;
+                MGP_TRIP_WIRE_REPORT(
+                    "MGPipe: " MGP_TRIP_WIRE_TAG(
+                        "PipePatchCarriersDiffer") " set_patch_state says vertices=%u outer=(%g,%g,%g,%g) "
+                                                   "inner=(%g,%g); "
+                                                   "chunk P0 delivered vertices=%u outer=(%g,%g,%g,%g) inner=(%g,%g)",
+                    patch.Vertices, static_cast<double>(outer.x()), static_cast<double>(outer.y()),
+                    static_cast<double>(outer.z()), static_cast<double>(outer.w()), static_cast<double>(inner.x()),
+                    static_cast<double>(inner.y()), working.PatchVertices,
+                    static_cast<double>(working.PatchDefaultOuterLevel.x()),
+                    static_cast<double>(working.PatchDefaultOuterLevel.y()),
+                    static_cast<double>(working.PatchDefaultOuterLevel.z()),
+                    static_cast<double>(working.PatchDefaultOuterLevel.w()),
+                    static_cast<double>(working.PatchDefaultInnerLevel.x()),
+                    static_cast<double>(working.PatchDefaultInnerLevel.y()));
             }
         }
 
@@ -1856,8 +2052,7 @@ namespace MobileGL::MG_Pipe {
                                          working.PatchDefaultInnerLevel);
     }
 
-    void MGPipeApplySetVertexAttribDefaults(const MGPVertexAttribDefaults& hdr,
-                                            const MGPAttribValue* tail) {
+    void MGPipeApplySetVertexAttribDefaults(const MGPVertexAttribDefaults& hdr, const MGPAttribValue* tail) {
         PipeInputs& inputs = gPipeInputs;
         PipeInputs::CurrentVertexAttributeValue* slots = MGPipeApplyAccess::VertexAttribDefaults(inputs);
         // The loop walks the MASK's 32 bits, not the slot array, and every named bit consumes
@@ -1866,7 +2061,7 @@ namespace MobileGL::MG_Pipe {
         // entry. PipeInputs::kMaxVertexAttribs is VertexArrayObject's 32 today, so the
         // out-of-range arm is unreachable - the guard is what keeps that true if the two ever
         // stop agreeing. None of the three consistency checks may be left to MOBILEGL_ASSERT,
-        // which is inert at INFO: a malformed tail would then desynchronise the attribute
+        // which is inert at INFO: a malformed tail would then desynchronize the attribute
         // writes without a word in exactly the builds that ship.
         Uint32 consumed = 0;
         const char* fault = nullptr;
@@ -1901,85 +2096,23 @@ namespace MobileGL::MG_Pipe {
             fault = "Count does not match the attributes Mask names";
         }
         if (fault != nullptr) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("PipeAttribTailMalformed")
-                                 " set_vertex_attrib_defaults: %s (Mask=0x%x, Count=%u, consumed=%u)",
-                                 fault, hdr.Mask, hdr.Count, consumed);
-        }
-    }
-
-    void MGPipeApplySetResidualValueState(const ResidualValueBlock& block) {
-        g_applier.Residual = block;
-        g_applier.HasResidual = true;
-        g_applier.ResidualCapabilitiesCompared = 0;
-
-        // THE TRIP WIRE (ARCHITECTURE.md 9.4, P2 brief D9). CapabilityBits is redundant with
-        // the assembled working block by design: every one of the 35 capabilities is
-        // answerable from RenderStateParameters now that P2 closed the three storage holes.
-        // So the day a later call takes a capability over and forgets to carry it, the two
-        // answers part and this says so on the next draw - which is what a migration carrier
-        // is for.
-        //
-        // THE ORACLE IS THE WORKING BLOCK, AND THE WIRE IS ARMED PER CAPABILITY by the
-        // applier's own scatter ledger: capability i is compared only once every chunk its
-        // answer is read out of has been scattered by this applier. That is not a weakening,
-        // it is the wire's whole precondition:
-        //
-        //   - with the render-state subsystem off (MOBILEGL_PIPE_PUSH=0x10 is a legal
-        //     configuration - D14's per-subsystem A/B) the ledger is empty and the wire says
-        //     nothing at all, which is right: the working block is then the per-verb fill
-        //     loop's, published per verb CLASS, so at a kDispatch or kTextureOp verb it holds
-        //     the previous draw's bytes and disagreeing with it means nothing;
-        //   - with it on, the applier is the block's only writer and its bytes are current at
-        //     every verb of every class - including the two above, which is the case a
-        //     RenderStateSpansTest case drives on purpose.
-        //
-        // NOT PipeInputs::m_capability, which the earlier form compared against and which
-        // FillPoints.def does publish at seven classes rather than five: where that
-        // publication is what makes m_capability fresh, the fill loop filled it out of the
-        // same GLContext the client built CapabilityBits from, so the comparison is a
-        // tautology. The redundancy this wire exists to check is between the CARRIED bits and
-        // the ASSEMBLED block.
-        const RenderStateParameters& working = MGPipeApplyAccess::RenderState(gPipeInputs);
-        const Uint32 owned = g_applier.ScatteredChunkBits;
-        for (SizeT i = 0; i < kCapabilityCount; ++i) {
-            const CapabilityInput cap = static_cast<CapabilityInput>(i);
-            const Uint32 sources = CapabilitySourceChunks(cap);
-            if ((owned & sources) != sources) continue;
-            ++g_applier.ResidualCapabilitiesCompared;
-            const Bool carried = ((block.CapabilityBits >> i) & 1ull) != 0;
-            const Bool assembledBit = MGPipeApplyAccess::DeriveCapability(working, cap);
-            if (carried == assembledBit) continue;
-            ++g_applier.ResidualDivergences;
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("PipeResidualDiverged, \"%s\"")
-                                 " carried=%d assembled=%d",
-                                 kCapabilityNames[i], static_cast<int>(carried),
-                                 static_cast<int>(assembledBit));
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "PipeAttribTailMalformed") " set_vertex_attrib_defaults: %s (Mask=0x%x, Count=%u, consumed=%u)",
+                fault, hdr.Mask, hdr.Count, consumed);
         }
     }
 
     // ================================================================================
-    // P3a: the nine resource entry points (D-A1, D-A2).
+    // The resource entry points.
     //
-    // WHAT THE APPLIER OWNS HERE IS IDENTITY, EXTENT AND ORDER - NOT CONTENT. A buffer's
-    // bytes are the backend's; what crosses is a {slot, gen} handle, a flat descriptor and,
-    // where the call carries content, the client's own shadow base. So each body below does
-    // three things in this order: resolve the handle against this applier's record, check the
-    // record against its own declared extent, and only then move the record and hand the call
-    // to the backend.
-    //
-    // NOTHING REGISTERS MGPipeResourceOps IN THIS PACKAGE, so every dispatch below is a null
-    // check that falls through, and the tree behaves exactly as it did. That is deliberate and
-    // it is what makes this commit landable on its own: the frontend still dispatches the op
-    // table these replace, the backend that will register one is a later package, and the
-    // records these bodies keep are already correct when it does.
-    //
-    // THE THREE SERIALS ARE MGGen-CLASS: server-owned, monotone, never crossing the line. No
-    // MGPipe call may require the client to supply or know one (ARCHITECTURE.md 4.2.2), which
-    // is why they are incremented here rather than carried in a payload.
+    // The applier owns identity, extent and order, not content: a buffer's bytes are the
+    // backend's. Each body resolves the handle against this applier's record, checks the record
+    // against its own declared extent, and only then moves the record and calls the backend.
+    // Serials are server-owned and monotonic and never travel in a payload (ARCHITECTURE.md §2.2).
     // ================================================================================
 
     Bool MGPipeApplyResourceCreate(const MGPResourceDesc& desc) {
-#if MOBILEGL_BUILD_DISAGGREGATED
         if (!MGPipeRespecifyIsWholeResource(desc)) {
             MGP_TRIP_WIRE_REPORT("MGPipe: Fatal{ProtocolCorruption, \"ResourceCreate.RespecifyScope\"} - "
                                  "resource_create cannot carry a per-level respecify extent");
@@ -1989,9 +2122,7 @@ namespace MobileGL::MG_Pipe {
             MGP_TRIP_WIRE_REPORT("MGPipe: Fatal{ProtocolCorruption, \"ResourceCreate.BufferRange\"} - "
                                  "only a texture-buffer resource may carry BufOffset/BufSize");
         }
-#endif
-        MOBILEGL_ASSERT(desc.Resource.Slot >= kMGPipeFirstAllocatableSlot,
-                        "resource_create named the reserved slot 0");
+        MOBILEGL_ASSERT(desc.Resource.Slot >= kMGPipeFirstAllocatableSlot, "resource_create named the reserved slot 0");
         if (desc.Resource.Slot < kMGPipeFirstAllocatableSlot) return false;
 
         // P4a: THE TABLE IS CHOSEN BY THE DESCRIPTOR'S TARGET, and getting that wrong is the one
@@ -1999,10 +2130,11 @@ namespace MobileGL::MG_Pipe {
         // Texture and a live Renderbuffer at the same time, in three independent slot spaces.
         Vector<MGPipeResourceRecord>* table = ResourceTableForTarget(desc.Target);
         if (table == nullptr) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " resource_create {slot=%u, gen=%u, glName=%u}: the descriptor names no "
-                                 "resource target (%u)",
-                                 desc.Resource.Slot, desc.Resource.Gen, desc.GlNameForDiag, desc.Target);
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "ProtocolCorruption") " resource_create {slot=%u, gen=%u, glName=%u}: the descriptor names no "
+                                          "resource target (%u)",
+                desc.Resource.Slot, desc.Resource.Gen, desc.GlNameForDiag, desc.Target);
             return false;
         }
 
@@ -2014,11 +2146,11 @@ namespace MobileGL::MG_Pipe {
         // from the handle and nothing else survives.
         MGPipeResourceRecord* record = RecordAt(*table, desc.Resource.Slot, kMGPipeMaxResourceSlots);
         if (record == nullptr) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " resource_create {slot=%u, gen=%u, glName=%u}: the slot is outside the "
-                                 "record table's bound (%u)",
-                                 desc.Resource.Slot, desc.Resource.Gen, desc.GlNameForDiag,
-                                 kMGPipeMaxResourceSlots);
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "ProtocolCorruption") " resource_create {slot=%u, gen=%u, glName=%u}: the slot is outside the "
+                                          "record table's bound (%u)",
+                desc.Resource.Slot, desc.Resource.Gen, desc.GlNameForDiag, kMGPipeMaxResourceSlots);
             return false;
         }
         // P4a's belt, and only over the P4a half of this call: the BUFFER row is P3a's and its
@@ -2050,14 +2182,25 @@ namespace MobileGL::MG_Pipe {
         return true;
     }
 
+    Bool MGPipeApplyAttachSharedImage(MGPipeHandle texture, Uint64 imageId) {
+        MGPipeResourceRecord* record = FindIn(MGPipeApplier().TextureResources, texture);
+        if (record == nullptr) return false;
+        record->SharedImageId = imageId;
+        // The storage moved, so every twin's synced serial is stale, and the sampling answer with it.
+        ++record->Serial;
+        MGPipeApplierNoteTextureStateMoved();
+        return true;
+    }
+
     Bool MGPipeApplyResourceRespecify(const MGPResourceDesc& desc, const void* initialBytes,
                                       const MGPRespecifiedLevel* level) {
         Vector<MGPipeResourceRecord>* table = ResourceTableForTarget(desc.Target);
         if (table == nullptr) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " resource_respecify {slot=%u, gen=%u, glName=%u}: the descriptor names "
-                                 "no resource target (%u)",
-                                 desc.Resource.Slot, desc.Resource.Gen, desc.GlNameForDiag, desc.Target);
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "ProtocolCorruption") " resource_respecify {slot=%u, gen=%u, glName=%u}: the descriptor names "
+                                          "no resource target (%u)",
+                desc.Resource.Slot, desc.Resource.Gen, desc.GlNameForDiag, desc.Target);
             return false;
         }
         // P4a's belt, for MGPipeApplyResourceCreate's reason and in front of the resolution
@@ -2070,16 +2213,13 @@ namespace MobileGL::MG_Pipe {
         if (record == nullptr) return false;
         PinNoLiveHostWrites(*record, desc.Resource, "resource_respecify");
         PinRespecifyScopeCoversItsDeclaration(desc, level, desc.Resource, "resource_respecify");
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (level != nullptr &&
-            (desc.Target == kMGPipeResourceTargetBuffer ||
-             desc.Target == static_cast<Uint8>(MGPipeResourceTarget::Renderbuffer) ||
-             desc.Target == static_cast<Uint8>(MGPipeResourceTarget::TexBuffer))) {
+        if (level != nullptr && (desc.Target == kMGPipeResourceTargetBuffer ||
+                                 desc.Target == static_cast<Uint8>(MGPipeResourceTarget::Renderbuffer) ||
+                                 desc.Target == static_cast<Uint8>(MGPipeResourceTarget::TexBuffer))) {
             MGP_TRIP_WIRE_REPORT("MGPipe: Fatal{ProtocolCorruption, \"ResourceRespecify.Target\"} - "
                                  "this resource target cannot name a texture mip level");
         }
-        if (!MGPipeRespecifyIsWholeResource(desc) &&
-            !MGPipeRespecifiedExtentCarrierIsCanonical(desc)) {
+        if (!MGPipeRespecifyIsWholeResource(desc) && !MGPipeRespecifiedExtentCarrierIsCanonical(desc)) {
             MGP_TRIP_WIRE_REPORT("MGPipe: Fatal{ProtocolCorruption, \"ResourceRespecify.ExtentCarrier\"} - "
                                  "a named image level's depth word must fit in 32 bits (no high BufSize bits)");
         }
@@ -2088,7 +2228,6 @@ namespace MobileGL::MG_Pipe {
             MGP_TRIP_WIRE_REPORT("MGPipe: Fatal{ProtocolCorruption, \"ResourceRespecify.BufferRange\"} - "
                                  "a whole non-buffer resource may not carry BufOffset/BufSize");
         }
-#endif
 
         // IS THIS A REDEFINITION AT ALL? Asked BEFORE the descriptor is replaced, because the
         // stored one is the only thing there is to compare against (ID-18 M4). See
@@ -2103,14 +2242,19 @@ namespace MobileGL::MG_Pipe {
         // asking a frontend object for them. A metadata update replaces it too - that is how
         // the mask arrives - and by construction only the non-storage fields differ.
         record->Desc = desc;
-#if MOBILEGL_BUILD_DISAGGREGATED
+        // A shared image is the storage this call replaces - unless the call replaces none.
+        if ((level != nullptr || !metadataOnly) && record->SharedImageId != 0) {
+            MGLOG_D("MGPipe: texture %u leaves shared image %llu: a respecify (%s) redefined its storage",
+                    desc.GlNameForDiag, static_cast<unsigned long long>(record->SharedImageId),
+                    level != nullptr ? "one level" : "whole resource");
+            record->SharedImageId = 0;
+        }
         if (level != nullptr && desc.Target != static_cast<Uint8>(MGPipeResourceTarget::TexBuffer)) {
             // Scope and BufOffset/BufSize are transient respecify carriers, not resource state.
             MGPipeClearRespecifiedLevel(record->Desc);
             record->Desc.BufOffset = 0;
             record->Desc.BufSize = 0;
         }
-#endif
         // THE SERIAL MOVES EITHER WAY, and for a metadata update it is the entire publication:
         // the twin re-derives its storage flags from the new mask at its next sync and decides
         // for itself whether the backend needs a recreate.
@@ -2119,44 +2263,13 @@ namespace MobileGL::MG_Pipe {
         // sampling-resolution shutter guarded - the server-side answer moves with it.
         MGPipeApplierNoteTextureStateMoved();
 
-        // A RESPECIFY REDEFINES A STORE, SO THE PENDING UPLOADS AGAINST THE STORE IT REPLACES
-        // GO WITH IT - AND ONLY THOSE. They are boxes and rects in a level's coordinate system
-        // and that space has just been replaced, so a box kept across a shrink would have
-        // Espryt upload past the end of the new level. But WHICH storage a respecify replaces
-        // is the call's to say and the descriptor's to say nothing about:
-        //
-        //   - `level == nullptr` is a WHOLE-RESOURCE redefinition - every glBufferData /
-        //     glBufferStorage, every glTexStorage* (which defines every level at once), every
-        //     texture view - and every key goes.
-        //   - a non-null `level` is ONE glTexImage*D on a mutable texture, which redefines that
-        //     (uploadTarget, level) AND NOTHING ELSE. Dropping the other keys here would lose
-        //     texels the client no longer owes: MG_State's AllocateStorage / MarkStorageDirty
-        //     are per (uploadTarget, level) too, so the re-mark this call causes covers ITS
-        //     level only, while every other level's dirty flag was cleared at its own emission
-        //     (D-D5 step 1). The canonical sequence that loses them is glTexImage2D(0, data) ->
-        //     draw (the shape is emitted and accumulated; Espryt bails because the texture is
-        //     not yet mipmap-complete, Managers.cpp's incomplete-texture early return, which is
-        //     the arm this set exists for) -> glTexImage2D(1, data), which under a blanket
-        //     clear destroys level 0's entry before anything ever uploaded it.
-        //
-        //   - and a METADATA update (ID-18 M4) with a NULL level drops NOTHING. It refines the
-        //     whole-resource arm rather than contradicting it: the rule is "the uploads against
-        //     the storage this call REPLACES go with it", and a call whose storage-defining
-        //     fields all equal the stored descriptor replaces no storage, so no level's
-        //     coordinate system has moved and every pending box is still described in the
-        //     space it was accumulated in. B re-emits the descriptor when a sticky bind bit
-        //     moves - with a null level, deliberately - which can land between a
-        //     glTexSubImage2D and the sync that consumes it; eating those texels there would be
-        //     C1's bug with a different trigger, and just as silent.
-        //
-        //   - A NAMED LEVEL IS DROPPED WHETHER OR NOT THE base descriptor moved (P4a final
-        //     review C-1). The companion scope now carries that level's exact W/H/D as well as
-        //     its (uploadTarget, level) key, so the texture twin and staged-byte store update the
-        //     same coordinate system. A metadata-only mask republish passes null and therefore
-        //     cannot consume a standing upload on its behalf.
-        //
-        // A buffer never has a pending upload at all, so all three arms are inert for P3a's
-        // half - which is also why a buffer is never classified as metadata-only (below).
+        // A respecify drops the pending uploads against the storage it replaces, and only those
+        // (ARCHITECTURE.md §6.1): a box kept across a shrink would upload past the end of the new
+        // level. A null `level` replaces the whole resource and drops every key, unless the call
+        // is metadata-only, which replaces no storage and drops nothing. A named level (one
+        // glTexImage*D) drops exactly that (uploadTarget, level), even if the descriptor did not
+        // move; the other levels' dirty flags were cleared at emission, so their keys are the only
+        // record of texels the backend still owes. Buffers never have pending uploads.
         if (level != nullptr) {
             // The keys are unique by AccumulatePendingUpload's construction - it looks for the
             // pair before it appends - so this erases at most one entry and stops.
@@ -2171,7 +2284,6 @@ namespace MobileGL::MG_Pipe {
             record->PendingUploads.clear();
         }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
         // P5c (tx): the staged-texture store's defined-ness and drop bookkeeping rides THE SAME
         // scope rules as the pending-set drops above - a named level redefines that one
         // (uploadTarget, level), a whole-resource respecify drops every level, and a metadata
@@ -2188,25 +2300,13 @@ namespace MobileGL::MG_Pipe {
             else
                 DefineTextureWithoutBackendHook(desc, level);
         }
-#endif
 
-        // resource_respecify is the catalogue's only kNeedsAck call, and the per-record half
-        // of that flag is MGPipeResourceRespecifyNeedsAck(desc): glBufferStorage is a real
-        // synchronous allocation and the only entry point allowed a synchronous ack, while
-        // glBufferData travels through the same call and must not acknowledge one. In monolith
-        // the acknowledgement IS the return of this function - the applier is one call away -
-        // so the predicate has nothing to gate here and is deliberately not branched on: a
-        // branch whose arms were identical would be dead code the transport would then have to
-        // find and remove. PipeCatalogueTest.ResourceRespecifyAcksOnlyImmutableStorage is what
-        // keeps the predicate honest until the doorbell reads it.
-        //
-        // ID-18 M4 ASKS FOR "NO REALLOCATION ACK" ON A METADATA UPDATE, AND IT IS TRUE HERE BY
-        // CONSTRUCTION RATHER THAN BY A BRANCH: the predicate is false for every target that is
-        // not a buffer, and RespecifyRedefinesNoStorage refuses the buffer target outright, so
-        // MGPipeResourceRespecifyNeedsAck(desc) is false for every record this applier
-        // classifies as metadata-only. That is why the classification excludes buffers rather
-        // than suppressing the ack afterwards - a suppression would have been a second rule the
-        // transport would then have to learn.
+        // resource_respecify is the only kNeedsAck call, and MGPipeResourceRespecifyNeedsAck(desc)
+        // narrows the ack to an immutable buffer, i.e. glBufferStorage (ARCHITECTURE.md §8.3). In
+        // process the ack is this function's return, so the predicate is not branched on;
+        // PipeCatalog.ResourceRespecifyAcksOnlyImmutableStorage pins it. A metadata-only update
+        // never acks: the predicate is false for every non-buffer target, and
+        // RespecifyRedefinesNoStorage never classifies a buffer as metadata-only.
         if (desc.Target != kMGPipeResourceTargetBuffer) return true;
         if (g_resourceOps != nullptr && g_resourceOps->Respecify != nullptr) {
             g_resourceOps->Respecify(desc.Resource, desc, initialBytes);
@@ -2214,8 +2314,7 @@ namespace MobileGL::MG_Pipe {
         return true;
     }
 
-    Bool MGPipeApplyResourceSubData(const MGPSubData& record, const void* bytes,
-                                    const MGPSubRegion* regions) {
+    Bool MGPipeApplyResourceSubData(const MGPSubData& record, const void* bytes, const MGPSubRegion* regions) {
         // ONE CALL, TWO HALVES, and the branch is one comparison. For a buffer the applier
         // stores NOTHING per record - the contents are the backend's, and the range is the
         // backend's to land - so its whole job is the gate and the serial. For a texture there
@@ -2242,13 +2341,13 @@ namespace MobileGL::MG_Pipe {
             // BOTH HALVES GO IN THE LINE. The packed field alone leaves a reader doing the
             // arithmetic the encoding exists to stop anyone doing by hand, and the upload half
             // is what says whether the emitter packed the pair the wrong way round.
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " resource_subdata {slot=%u, gen=%u}: the record's resource target names "
-                                 "no texture to upload into (target=%u, resource target=%u, upload "
-                                 "target=%u)",
-                                 record.Res.Slot, record.Res.Gen, record.Target,
-                                 static_cast<Uint32>(resourceTarget),
-                                 static_cast<Uint32>(MGPipeSubDataUploadTargetOf(record.Target)));
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "ProtocolCorruption") " resource_subdata {slot=%u, gen=%u}: the record's resource target names "
+                                          "no texture to upload into (target=%u, resource target=%u, upload "
+                                          "target=%u)",
+                record.Res.Slot, record.Res.Gen, record.Target, static_cast<Uint32>(resourceTarget),
+                static_cast<Uint32>(MGPipeSubDataUploadTargetOf(record.Target)));
             return false;
         }
         // P4a's belt, AFTER the target fault above and before the upload is accumulated: this
@@ -2266,9 +2365,9 @@ namespace MobileGL::MG_Pipe {
 
     // THE FOUR BUFFER-ONLY CALLS, AND WHAT POLICES THAT. resource_flush_range,
     // resource_readback and map_persistent resolve through ResolveResource - i.e. against
-    // g_applier.Resources and never the texture or renderbuffer table - which is right, because
+    // MGPipeApplier().Resources and never the texture or renderbuffer table - which is right, because
     // a mapped range, a readback and a persistent donation exist for buffers only. They are
-    // buffer-only BY CATALOGUE and not by check: MGPFlushRange and MGPReadback carry no kind
+    // buffer-only BY CATALOG and not by check: MGPFlushRange and MGPReadback carry no kind
     // at all, and map_persistent's MGPHandleOnly is not asked for one, so there is nothing here
     // to compare and a mistyped record can only be caught where a discriminator exists.
     // unmap_persistent is that place, and it Fatals - see there. If a later phase gives any of
@@ -2295,9 +2394,9 @@ namespace MobileGL::MG_Pipe {
             fault = "a non-empty flush carries no bytes";
         }
         if (fault != nullptr) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " resource_flush_range {slot=%u, gen=%u, glName=%u}: %s "
-                                 "(offset=%llu, size=%llu, storage=%u bytes)",
+            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG(
+                                     "ProtocolCorruption") " resource_flush_range {slot=%u, gen=%u, glName=%u}: %s "
+                                                           "(offset=%llu, size=%llu, storage=%u bytes)",
                                  record.Res.Slot, record.Res.Gen, stored->Desc.GlNameForDiag, fault,
                                  static_cast<unsigned long long>(record.Offset),
                                  static_cast<unsigned long long>(record.Size), stored->Desc.Width);
@@ -2307,7 +2406,7 @@ namespace MobileGL::MG_Pipe {
         ++stored->Serial;
 
         // record.AccessFlags are the application's REAL mapping flags and this applier does
-        // not normalise them: the backend reads INVALIDATE_RANGE / INVALIDATE_BUFFER /
+        // not normalize them: the backend reads INVALIDATE_RANGE / INVALIDATE_BUFFER /
         // UNSYNCHRONIZED per call to choose its upload shape, and merging them here would take
         // that choice away from the side that pays for it.
         if (g_resourceOps != nullptr && g_resourceOps->FlushRange != nullptr) {
@@ -2315,41 +2414,26 @@ namespace MobileGL::MG_Pipe {
         }
     }
 
-    void MGPipeApplyResourceReadback(const MGPReadback& record) {
+    Bool MGPipeApplyResourceReadback(const MGPReadback& record) {
         MGPipeResourceRecord* stored = ResolveResource("resource_readback", record.Res);
-        if (stored == nullptr) return;
+        if (stored == nullptr) return false;
 
         const char* fault = BufferRangeFault(record.Offset, record.Size, stored->Desc.Width);
         if (fault != nullptr) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " resource_readback {slot=%u, gen=%u, glName=%u}: %s "
-                                 "(offset=%llu, size=%llu, storage=%u bytes)",
+            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG(
+                                     "ProtocolCorruption") " resource_readback {slot=%u, gen=%u, glName=%u}: %s "
+                                                           "(offset=%llu, size=%llu, storage=%u bytes)",
                                  record.Res.Slot, record.Res.Gen, stored->Desc.GlNameForDiag, fault,
                                  static_cast<unsigned long long>(record.Offset),
                                  static_cast<unsigned long long>(record.Size), stored->Desc.Width);
-            return;
+            return false;
         }
-        // The readback READS the store this flag describes, so it is one of the calls whose
-        // answer would change silently the day a producer sets it (D-A4).
         PinNoLiveHostWrites(*stored, record.Res, "resource_readback");
 
-        // NO SERIAL MOVES. A readback does not mutate the resource; it produces host bytes out
-        // of it. Bumping here would tell the backend twin its store had changed and buy a
-        // re-upload of what it had just been read out of.
-        //
-        // THE ANSWER TRAVELS BACK THROUGH THE REVERSE CHANNEL, NOT THROUGH THIS FUNCTION, and
-        // the applier's contribution to that is the ORDER: the hook is called synchronously
-        // and this returns only once it has finished, so the writeback into the client's
-        // shadow and the mutation-epoch bump that must follow it have both happened before the
-        // caller reads. The epoch bump stays server-side and happens AFTER the writeback,
-        // never before - a rule the reverse channel needs as much as the forward one, because
-        // a bump that overtook its writeback would leave the draw-clean memo stale behind it.
-        //
-        // With no table registered nothing answers, and nothing asks either: the frontend is
-        // still on the path this call replaces.
-        if (g_resourceOps != nullptr && g_resourceOps->Readback != nullptr) {
-            g_resourceOps->Readback(record.Res, record);
-        }
+        // Readback changes no resource serial. The synchronous hook delivers the bytes or
+        // synchronizes shared memory before reporting success.
+        return g_resourceOps != nullptr && g_resourceOps->Readback != nullptr &&
+               g_resourceOps->Readback(record.Res, record);
     }
 
     void MGPipeApplyResourceDestroy(const MGPHandleOnly& handle) {
@@ -2359,10 +2443,11 @@ namespace MobileGL::MG_Pipe {
         // record of a live object of another kind that happens to hold the same slot.
         Vector<MGPipeResourceRecord>* table = ResourceTableForKind(handle.Kind);
         if (table == nullptr) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " resource_destroy {slot=%u, gen=%u}: the handle names no resource kind "
-                                 "(%u)",
-                                 handle.Handle.Slot, handle.Handle.Gen, handle.Kind);
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "ProtocolCorruption") " resource_destroy {slot=%u, gen=%u}: the handle names no resource kind "
+                                          "(%u)",
+                handle.Handle.Slot, handle.Handle.Gen, handle.Kind);
             return;
         }
         MGPipeResourceRecord* record = ResolveResourceIn(*table, "resource_destroy", handle.Handle);
@@ -2390,18 +2475,16 @@ namespace MobileGL::MG_Pipe {
         // AND ONLY A BUFFER IS HANDED ON, for resource_create's reason: the op table is the
         // buffer family's, its Destroy takes a handle whose kind that backend registered for,
         // and a texture's death is read out of the record at the sync that would have used it.
-#if MOBILEGL_BUILD_DISAGGREGATED
         // P5c (tx): with ONE exception - the staged-texture store is keyed by the handle, so
         // the death must reach it or a recycled slot's stale levels would answer for the
         // successor. This does not hand the texture to the buffer family's Destroy.
         if (static_cast<MGPipeKind>(handle.Kind) == MGPipeKind::Texture) {
             if (g_resourceOps != nullptr && g_resourceOps->TextureDestroy != nullptr)
                 g_resourceOps->TextureDestroy(handle.Handle);
-            else if (MG_Config::Transport != MG_Config::TransportMode::Monolith)
-                MG_Remote::Server::ServerStagedTexture().Drop(
-                    MG_Remote::Server::StagedTextureStore::KeyForHandle(handle.Handle));
+            else {
+                MG_Record::ServerStagedTexture().Drop(MG_Record::StagedTextureStore::KeyForHandle(handle.Handle));
+            }
         }
-#endif
         if (static_cast<MGPipeKind>(handle.Kind) != MGPipeKind::Buffer) return;
         if (g_resourceOps != nullptr && g_resourceOps->Destroy != nullptr) {
             g_resourceOps->Destroy(handle.Handle);
@@ -2415,7 +2498,7 @@ namespace MobileGL::MG_Pipe {
         // Defined that way the number is identical in both modes, equals "one per storage
         // definition", and is non-zero and assertable today; defined as "round trips actually
         // taken" it would be 0 by construction in monolith and could never go red.
-        ++g_applier.MapPersistentRoundtrips;
+        ++MGPipeApplier().MapPersistentRoundtrips;
 
         MGPipeResourceRecord* record = ResolveResource("map_persistent", handle.Handle);
         if (record == nullptr) return nullptr;
@@ -2426,21 +2509,8 @@ namespace MobileGL::MG_Pipe {
         PinNoLiveHostWrites(*record, handle.Handle, "map_persistent");
 
 #if MOBILEGL_BUILD_DISAGGREGATED
-        // R-6: A SPLIT BUILD RUNS AT TIER T2 AND DECLINES EVERY ACQUISITION, ALWAYS.
-        //
-        // The mint returns a raw void* that the client stores as the store's base
-        // (BufferObject.cpp:238 / :603 / :658). Across a process boundary that address is
-        // meaningless, and under `inproc` it is WORSE than meaningless: it happens to work,
-        // so a lane that kept adoption alive would be green for a reason spawn cannot
-        // reproduce, and persistent-map-push - an exit-gate counter - would be structurally
-        // zero (PipeStats.cpp says so in as many words). Forcing T2 here rather than at the
-        // three client call sites is what keeps `mpr` identical between the arms: the
-        // roundtrip is COUNTED above, unconditionally, because a decline costs the same round
-        // trip as a mint.
-        //
-        // The frontend already tolerates a decline in all three places, and has since P3a.
-        if (MG_Config::Transport != MG_Config::TransportMode::Monolith &&
-            MG_Remote::Client::AdoptTierIsEmulate()) {
+        // The emulated tier has its own shadow and never borrows a backend pointer.
+        if (MG_Config::Transport != MG_Config::TransportMode::Monolith && MG_Remote::Client::AdoptTierIsEmulate()) {
             return nullptr;
         }
 #endif
@@ -2454,7 +2524,15 @@ namespace MobileGL::MG_Pipe {
         // kReplySlot. An unregistered table declines every acquisition, which is exactly the
         // answer a build with no migrated backend should give.
         if (g_resourceOps == nullptr || g_resourceOps->MapPersistent == nullptr) return nullptr;
-        return g_resourceOps->MapPersistent(handle.Handle, size, seedBytes);
+        void* base = g_resourceOps->MapPersistent(handle.Handle, size, seedBytes);
+        // An adopted store has no live host writer to announce: the client writes the store's
+        // own memory and tells the applier nothing (BufferObject::NotePersistentMapStateChanged
+        // sends no falling edge for it), so the rising edge the map published ends here.
+        if (base != nullptr) {
+            record->HasLiveHostWrites = false;
+            MGPipeNoteResidentMapBase(handle.Handle, base);
+        }
+        return base;
     }
 
     void MGPipeApplyUnmapPersistent(const MGPHandleOnly& handle) {
@@ -2467,10 +2545,11 @@ namespace MobileGL::MG_Pipe {
         // ResourceTableForKind Fatal exists to stop. Acting on another kind's storage is the
         // corrupt-record verdict, not the dropped-call one, so it moves no refusal counter.
         if (static_cast<MGPipeKind>(handle.Kind) != MGPipeKind::Buffer) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " unmap_persistent {slot=%u, gen=%u}: the persistent donation is the "
-                                 "buffer family's and the handle names another kind (%u)",
-                                 handle.Handle.Slot, handle.Handle.Gen, handle.Kind);
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "ProtocolCorruption") " unmap_persistent {slot=%u, gen=%u}: the persistent donation is the "
+                                          "buffer family's and the handle names another kind (%u)",
+                handle.Handle.Slot, handle.Handle.Gen, handle.Kind);
             return;
         }
         MGPipeResourceRecord* record = ResolveResource("unmap_persistent", handle.Handle);
@@ -2484,21 +2563,62 @@ namespace MobileGL::MG_Pipe {
         }
     }
 
+#if MOBILEGL_BUILD_DISAGGREGATED
+    Bool MGPipeApplyAdoptExternal(const MGPHandleOnly& handle, void* ahb, Uint64 size) {
+        // The same kind verdict unmap_persistent gives: a store is the buffer family's.
+        if (static_cast<MGPipeKind>(handle.Kind) != MGPipeKind::Buffer) {
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "ProtocolCorruption") " adopt_external {slot=%u, gen=%u}: a T0 store is the buffer family's "
+                                          "and the handle names another kind (%u)",
+                handle.Handle.Slot, handle.Handle.Gen, handle.Kind);
+            return false;
+        }
+        MGPipeResourceRecord* record = ResolveResource("adopt_external", handle.Handle);
+        if (record == nullptr) return false;
+        // The store the AHB replaces is the record's whole extent; a handle whose width moved
+        // (a respecify the client has not caught up with) is not this store any more.
+        if (size == 0 || size != record->Desc.Width) return false;
+        // The same pin map_persistent takes: adoption is where a producer of live host writes
+        // would attach, and T0 attaches none - the client writes the AHB through its lock, as a
+        // monolith client writes its adopted map, and the applier is told nothing either way.
+        PinNoLiveHostWrites(*record, handle.Handle, "adopt_external");
+        if (g_resourceOps == nullptr || g_resourceOps->ImportExternal == nullptr) return false;
+        if (!g_resourceOps->ImportExternal(handle.Handle, ahb, size)) return false;
+        record->HasLiveHostWrites = false; // as map_persistent's mint: the adoption ends the state
+        return true;
+    }
+
+    void* MGPipeApplyDonateInProcess(const MGPHandleOnly& handle) {
+        if (static_cast<MGPipeKind>(handle.Kind) != MGPipeKind::Buffer) {
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "ProtocolCorruption") " donate_in_process {slot=%u, gen=%u}: a T0 store is the buffer family's "
+                                          "and the handle names another kind (%u)",
+                handle.Handle.Slot, handle.Handle.Gen, handle.Kind);
+            return nullptr;
+        }
+        MGPipeResourceRecord* record = ResolveResource("donate_in_process", handle.Handle);
+        if (record == nullptr || record->Desc.Width == 0) return nullptr;
+        // adopt_external's pin, for adopt_external's reason: the client writes the donated store
+        // directly, as a monolith client writes its adopted map.
+        PinNoLiveHostWrites(*record, handle.Handle, "donate_in_process");
+        if (g_resourceOps == nullptr || g_resourceOps->DonateInProcess == nullptr) return nullptr;
+        void* base = g_resourceOps->DonateInProcess(handle.Handle, record->Desc.Width);
+        if (base != nullptr) {
+            record->HasLiveHostWrites = false;
+            MGPipeNoteResidentMapBase(handle.Handle, base);
+        }
+        return base;
+    }
+#endif
+
     // ================================================================================
-    // P3a: the five vertex-input entry points (D-G, D-H, D-I).
+    // The five vertex-input entry points.
     //
-    // THESE FIVE DISPATCH TO NOBODY, and that is not an omission: MGPipeResourceOps is the
-    // RESOURCE family's table, and the vertex-input calls have no backend hook because the
-    // backend does not act on them when they arrive. It reads them at its own draw-time sync,
-    // out of the state below, which is what the three serials here are for - they are what
-    // retires the twin's wrapping-Uint16-plus-identity patches, so a compare that used to ask
-    // "is my Uint16 configuration version still the frontend's?" asks "is my Uint64 serial
-    // still the server's?" instead.
-    //
-    // Nothing emits them in this package either: their dirty bits map to no subsystem, the two
-    // subsystem bits are not in MG_Impl/Pipe/PipeFill.cpp's kMGPipeWiredSubsystems, and the
-    // emitters beside them are stubs. The state below is therefore correct and unread until
-    // the packages that wire both ends land.
+    // None of them calls the backend. The backend reads this state at its own draw-time sync
+    // and compares the three Uint64 serials kept here (ContentSerial, VertexBuffersSerial,
+    // IndexBufferSerial) instead of a wrapping frontend version.
     // ================================================================================
 
     void MGPipeApplyCreateVertexElements(const MGPVertexElements& desc, const void* blobBytes) {
@@ -2506,25 +2626,12 @@ namespace MobileGL::MG_Pipe {
                         "create_vertex_elements named the reserved slot 0");
         if (desc.Cso.Slot < kMGPipeFirstAllocatableSlot) return;
 
-        // THE COUNTS ARE CHECKED BEFORE A BYTE OF THE BLOB IS TOUCHED, and the check is the
-        // record's own self-description: the blob is MGPVertexAttribWire[AttributeCount]
-        // immediately followed by MGPVertexBindingPointWire[BindingPointCount]. THIS is the
-        // reason the second view travels at all - a record that declares a BindingPointCount
-        // it does not carry would otherwise be a shape this gate had to police forever with
-        // nothing to police it against.
-        //
-        // Both counts are bounded by GL's attribute limit, which is also the size of the two
-        // arrays they are unpacked into, so the bound and the destination cannot drift apart.
-        // THE COUNTS ARE WHAT BOUNDS THE READ; the declared blob length is a cross-check.
-        //
-        // THE BLOB RULE IS THE SAME ONE resource_subdata IS HELD TO (SubDataBoxFault above,
-        // and MGPipeTypes.h states it on both records): a non-zero Blob.Size must be exactly
-        // the length the record's other fields describe, and a zero Blob.Size means "this
-        // record does not declare its blob" - which is what a monolith emission is, since the
-        // bytes travel beside the record through blobBytes and no MGPBlobRef is filled. One
-        // rule, both blob-carrying families: a transport that fills the field gets a real gate
-        // on the first truncated record, and a client that leaves it zero does not abort a
-        // verify build over a field it never used.
+        // The counts are checked before any blob byte is read, against the record's own layout:
+        // MGPVertexAttribWire[AttributeCount] then MGPVertexBindingPointWire[BindingPointCount].
+        // Both are bounded by kMGPipeMaxVertexAttribs, which also sizes the destination arrays, so
+        // the counts bound the read. Blob.Size follows resource_subdata's rule (SubDataBoxFault):
+        // non-zero must equal the length the counts describe; zero means the record does not
+        // declare its blob, as with in-process emission, which passes the bytes in blobBytes.
         const Uint64 attributeBytes = Uint64{desc.AttributeCount} * sizeof(MGPVertexAttribWire);
         const Uint64 bindingBytes = Uint64{desc.BindingPointCount} * sizeof(MGPVertexBindingPointWire);
         const Uint64 declared = attributeBytes + bindingBytes;
@@ -2539,22 +2646,23 @@ namespace MobileGL::MG_Pipe {
             fault = "a non-empty blob carries no bytes";
         }
         if (fault != nullptr) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " create_vertex_elements {slot=%u, gen=%u}: %s (attributes=%u, "
-                                 "bindingPoints=%u, that describes %llu bytes, blob declares %llu)",
-                                 desc.Cso.Slot, desc.Cso.Gen, fault, desc.AttributeCount,
-                                 desc.BindingPointCount, static_cast<unsigned long long>(declared),
-                                 static_cast<unsigned long long>(desc.Blob.Size));
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "ProtocolCorruption") " create_vertex_elements {slot=%u, gen=%u}: %s (attributes=%u, "
+                                          "bindingPoints=%u, that describes %llu bytes, blob declares %llu)",
+                desc.Cso.Slot, desc.Cso.Gen, fault, desc.AttributeCount, desc.BindingPointCount,
+                static_cast<unsigned long long>(declared), static_cast<unsigned long long>(desc.Blob.Size));
             return;
         }
 
         MGPipeVertexElementsRecord* recordAt =
-            RecordAt(g_applier.VertexElementsCsos, desc.Cso.Slot, kMGPipeMaxVertexElementsSlots);
+            RecordAt(MGPipeApplier().VertexElementsCsos, desc.Cso.Slot, kMGPipeMaxVertexElementsSlots);
         if (recordAt == nullptr) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " create_vertex_elements {slot=%u, gen=%u}: the slot is outside the record "
-                                 "table's bound (%u)",
-                                 desc.Cso.Slot, desc.Cso.Gen, kMGPipeMaxVertexElementsSlots);
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "ProtocolCorruption") " create_vertex_elements {slot=%u, gen=%u}: the slot is outside the record "
+                                          "table's bound (%u)",
+                desc.Cso.Slot, desc.Cso.Gen, kMGPipeMaxVertexElementsSlots);
             return;
         }
         MGPipeVertexElementsRecord& record = *recordAt;
@@ -2583,6 +2691,10 @@ namespace MobileGL::MG_Pipe {
         record.AttributeCount = desc.AttributeCount;
         record.BindingPointCount = desc.BindingPointCount;
         record.Live = true;
+        // A new configuration starts without kept bindings (see the record): the client drops
+        // its mirror of them at the same create.
+        record.StoredBuffersValid = false;
+        record.StoredIndexValid = false;
         // Serial 0 means "never created", so the first create of an identity lands on 1 and a
         // backend twin that has synced nothing can never accidentally match a live record.
         ++record.ContentSerial;
@@ -2597,14 +2709,32 @@ namespace MobileGL::MG_Pipe {
         // The null handle is legal and means "no vertex array bound" - GL's unbound state is a
         // state, not an error, and the backend has a branch for it.
         if (MGPipeHandleIsNull(handle.Handle)) {
-            g_applier.BoundVertexElements = kMGPipeNullHandle;
+            MGPipeApplier().BoundVertexElements = kMGPipeNullHandle;
             return;
         }
         // A dead handle leaves the PREVIOUS binding untouched, which is bind_render_state's
         // precedent for the same question, and is counted like every other refusal.
         const MGPipeVertexElementsRecord* record = ResolveVertexElements("bind_vertex_elements", handle.Handle);
         if (record == nullptr) return;
-        g_applier.BoundVertexElements = handle.Handle;
+        MGPipeApplier().BoundVertexElements = handle.Handle;
+        // The array's kept bindings come back with it, through the same two applies their
+        // records take, so every serial and field moves exactly as it would for the records.
+        // The window copy and the serial bumps are the two applies' own (the kept set passed
+        // their gates when it arrived); only the store-back into this same record is skipped.
+        auto& applier = MGPipeApplier();
+        if (record->StoredBuffersValid) {
+            const MGPVertexBuffers& header = record->StoredBuffersHeader;
+            for (Uint32 i = 0; i < header.Count; ++i)
+                applier.VertexBuffers[header.Start + i] = record->StoredBuffers[i];
+            applier.VertexBufferStart = header.Start;
+            applier.VertexBufferCount = header.Count;
+            applier.VertexFetchBaseInstance = header.BaseInstance;
+            ++applier.VertexBuffersSerial;
+        }
+        if (record->StoredIndexValid) {
+            applier.IndexBuffer = record->StoredIndex;
+            ++applier.IndexBufferSerial;
+        }
     }
 
     void MGPipeApplyDeleteVertexElements(const MGPHandleOnly& handle) {
@@ -2626,8 +2756,8 @@ namespace MobileGL::MG_Pipe {
         const Uint32 gen = record->Gen;
         *record = MGPipeVertexElementsRecord{};
         record->Gen = gen;
-        if (g_applier.BoundVertexElements == handle.Handle) {
-            g_applier.BoundVertexElements = kMGPipeNullHandle;
+        if (MGPipeApplier().BoundVertexElements == handle.Handle) {
+            MGPipeApplier().BoundVertexElements = kMGPipeNullHandle;
         }
     }
 
@@ -2643,11 +2773,11 @@ namespace MobileGL::MG_Pipe {
             fault = "a non-empty set carries no entries";
         }
         if (fault != nullptr) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " set_vertex_buffers {start=%u, count=%u, hash=%llu}: %s (the applier holds "
-                                 "%u entries)",
-                                 hdr.Start, hdr.Count, static_cast<unsigned long long>(hdr.ContentHash),
-                                 fault, kMGPipeMaxVertexAttribs);
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "ProtocolCorruption") " set_vertex_buffers {start=%u, count=%u, hash=%llu}: %s (the applier holds "
+                                          "%u entries)",
+                hdr.Start, hdr.Count, static_cast<unsigned long long>(hdr.ContentHash), fault, kMGPipeMaxVertexAttribs);
             return;
         }
 
@@ -2655,10 +2785,10 @@ namespace MobileGL::MG_Pipe {
         // are not cleared: this record is "the last set as received", and a set that names
         // four entries has said nothing about the rest.
         for (Uint32 i = 0; i < hdr.Count; ++i) {
-            g_applier.VertexBuffers[hdr.Start + i] = tail[i];
+            MGPipeApplier().VertexBuffers[hdr.Start + i] = tail[i];
         }
-        g_applier.VertexBufferStart = hdr.Start;
-        g_applier.VertexBufferCount = hdr.Count;
+        MGPipeApplier().VertexBufferStart = hdr.Start;
+        MGPipeApplier().VertexBufferCount = hdr.Count;
 
         // THE RAW VALUE IS STORED, NOT A RESOLVED SHIFT, and the resolution is one step
         // further out on purpose. Whether the fetch shift has to be emulated at all is a
@@ -2673,8 +2803,18 @@ namespace MobileGL::MG_Pipe {
         // input: set_vertex_buffers is suppressed on an unchanged hash, so a base instance
         // that moved while the buffer set did not would otherwise never arrive and the server
         // would keep the previous shift.
-        g_applier.VertexFetchBaseInstance = hdr.BaseInstance;
-        ++g_applier.VertexBuffersSerial;
+        MGPipeApplier().VertexFetchBaseInstance = hdr.BaseInstance;
+        ++MGPipeApplier().VertexBuffersSerial;
+        // Kept by the bound array (MGPipeVertexElementsRecord's P14 note). A re-apply from the
+        // bind writes back what it read, which is harmless.
+        if (MGPipeVertexElementsRecord* bound = FindVertexElements(MGPipeApplier().BoundVertexElements)) {
+            bound->StoredBuffersValid = hdr.Start == 0 && hdr.Count <= kMGPipeVaoStoredVertexBuffers;
+            if (bound->StoredBuffersValid) {
+                bound->StoredBuffersHeader = hdr;
+                for (Uint32 i = 0; i < hdr.Count; ++i)
+                    bound->StoredBuffers[i] = tail[i];
+            }
+        }
     }
 
     void MGPipeApplySetIndexBuffer(const MGPIndexBuffer& record) {
@@ -2688,8 +2828,13 @@ namespace MobileGL::MG_Pipe {
         //   - it is an INDEPENDENT call and NOT a subset of the vertex-elements configuration
         //     (D5): a rebind of the index slot must move this serial without touching the
         //     configuration's, which is exactly what the backend's two separate compares need.
-        g_applier.IndexBuffer = record;
-        ++g_applier.IndexBufferSerial;
+        MGPipeApplier().IndexBuffer = record;
+        ++MGPipeApplier().IndexBufferSerial;
+        // Kept by the bound array (MGPipeVertexElementsRecord's P14 note).
+        if (MGPipeVertexElementsRecord* bound = FindVertexElements(MGPipeApplier().BoundVertexElements)) {
+            bound->StoredIndex = record;
+            bound->StoredIndexValid = true;
+        }
     }
 
     void MGPipeDeriveRenderStateFields(PipeInputs& inputs) {
@@ -2704,31 +2849,13 @@ namespace MobileGL::MG_Pipe {
     }
 
     // ================================================================================
-    // P4a: the fifteen object and working-state entry points
+    // The object and working-state entry points
     // ================================================================================
     //
-    // NOT ONE OF THEM DISPATCHES TO A BACKEND FUNCTION POINTER, and that is the structural
-    // decision the whole phase rests on rather than an omission. Nothing in these families
-    // reaches the backend at GL-call time today - texture storage only marks a level dirty,
-    // texture parameters run from the draw-time sync, renderbuffer storage is allocated inside
-    // SyncToBackend, a sampler twin is created lazily from the program pass, and the
-    // framebuffer, the unit sets and the program are all resolved at PrepareForDraw - so every
-    // call below is either an OBJECT RECORD the applier stores or WORKING STATE the applier
-    // stores, and the backend reads the applier at the sync points it already has, keyed on a
-    // server-owned Serial instead of a frontend version. MGPipeResourceOps is unchanged.
-    //
-    // THE SAME THREE STEPS, IN THE SAME ORDER, AS P3a's NINE: resolve the handle against this
-    // applier's record, check the record against its own declared extent, and only then move
-    // the record. The two verdicts are the same two, and the difference between them is the
-    // whole of this file's discipline - a call naming a record this applier does not have is a
-    // DEFINED NO-OP that is COUNTED (RefusedObjectCalls), because one legal sequence produces
-    // it; a record that would make the server index or allocate outside its own storage is
-    // Fatal{ProtocolCorruption} with the record's identity in the line.
-    //
-    // NOTHING EMITS ANY OF THEM IN THIS PACKAGE. The four subsystem bits are not in
-    // kMGPipeWiredSubsystems, every client emitter beside them is still a stub, and no backend
-    // reads the records yet - so the state below is correct and unread until the packages that
-    // wire both ends land, and this tree is behaviourally identical to the contract commit's.
+    // None calls a backend function pointer: the backend reads these records at its own sync
+    // points, keyed on server-owned serials. Same order as the resource entry points: resolve,
+    // check the record against its own extent, then move it. A record this applier lacks is a
+    // counted no-op (RefusedObjectCalls); one that would index outside storage is Fatal.
 
     // ================================================================================
     // w1: the framebuffer record, per bound target
@@ -2762,47 +2889,35 @@ namespace MobileGL::MG_Pipe {
             fault = "the framebuffer slot is outside the record table's bound";
         }
         // THE DRAW-BUFFER ARRAY IS AN INDEX INTO THIS RECORD'S OWN Color[], and -1 is NONE. An
-        // entry outside that range would have the server read a colour attachment the record
+        // entry outside that range would have the server read a color attachment the record
         // does not carry: the wire array is 8 wide, the driver's MaxColorAttachments is not
         // clamped to it, and a truncated record arriving here as a plausible index is exactly
         // what the framebuffer subsystem's cap refusal exists to prevent upstream.
         for (Uint32 i = 0; fault == nullptr && i < kMGPipeMaxColorAttachments; ++i) {
-            if (state.DrawBuffers[i] < -1 ||
-                state.DrawBuffers[i] >= static_cast<Int8>(kMGPipeMaxColorAttachments)) {
-                fault = "a draw-buffer entry names a colour attachment outside the record's own array";
+            if (state.DrawBuffers[i] < -1 || state.DrawBuffers[i] >= static_cast<Int8>(kMGPipeMaxColorAttachments)) {
+                fault = "a draw-buffer entry names a color attachment outside the record's own array";
             }
         }
         if (fault != nullptr) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " set_framebuffer_state {slot=%u, gen=%u, target=%u}: %s (the record "
-                                 "carries %u colour attachments)",
-                                 state.Fbo.Slot, state.Fbo.Gen, state.Target, fault,
-                                 kMGPipeMaxColorAttachments);
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "ProtocolCorruption") " set_framebuffer_state {slot=%u, gen=%u, target=%u}: %s (the record "
+                                          "carries %u color attachments)",
+                state.Fbo.Slot, state.Fbo.Gen, state.Target, fault, kMGPipeMaxColorAttachments);
             return;
         }
 
-        // NO HANDLE IS RESOLVED HERE AND NONE MAY BE. A framebuffer has a handle but no wire
-        // lifetime - the catalogue has no framebuffer create and no framebuffer destroy,
-        // because a framebuffer is state and this call is the only one that names one - so
-        // there is nothing to look up, this entry point never counts a refusal, and the record
-        // it writes OVERWRITES whatever the slot held. That last part is the point rather than
-        // a compromise: the slot's previous occupant is dead by construction (the client frees
-        // a framebuffer's slot when the object dies and the allocator bumps the generation on
-        // reuse), and the record arriving now describes whatever holds the slot today.
-        //
-        // The surfaces' Res handles are not resolved either: an attachment PINS its texture,
-        // and in monolith the frontend's own SharedPtr is that keep-alive, so a refusal here
-        // would be enforcing a lifetime rule monolith cannot need and split has not defined.
-        // P4a's belt, after the record's own shape checks and before the table is touched. This
-        // entry point is the ONE the client can reach without passing PipeFill's gate -
-        // GL_Framebuffer.cpp's PipePublishFramebufferByName calls the emitter directly at the
-        // fifteen DSA sites - so on a backend with no consumer this is where those records
-        // stop. RefusedNoConsumer and not RefusedObjectCalls: the framebuffer family's counter
-        // contract (see the header) is that no framebuffer call ever moves that one.
+        // No handle is resolved: a framebuffer has a handle but no wire lifetime (no create or
+        // destroy record), so this record overwrites the slot; the client frees the slot when the
+        // object dies and reuse bumps the generation. Attachment Res handles are not resolved
+        // either: attachments pin their textures on the client (ARCHITECTURE.md §5.6).
+        // The consumer check follows the shape checks. This is the one entry point the client
+        // reaches without PipeFill's gate (PipePublishFramebufferByName calls the emitter
+        // directly), and it counts into RefusedNoConsumer, never RefusedObjectCalls.
         if (NoP4aConsumer()) return;
 
         MGPipeFramebufferRecord* record =
-            RecordAt(g_applier.FramebufferRecords, state.Fbo.Slot, kMGPipeMaxFramebufferSlots);
+            RecordAt(MGPipeApplier().FramebufferRecords, state.Fbo.Slot, kMGPipeMaxFramebufferSlots);
         // Unreachable: the bound was checked above, before anything moved. The null check is
         // what makes that an argument rather than an assumption.
         if (record == nullptr) return;
@@ -2814,11 +2929,11 @@ namespace MobileGL::MG_Pipe {
         // target: "this record describes the framebuffer it names; no binding changes".
         if (state.Target == static_cast<Uint8>(MGPipeFramebufferTarget::Draw) ||
             state.Target == static_cast<Uint8>(MGPipeFramebufferTarget::Both)) {
-            g_applier.BoundFramebuffer[static_cast<SizeT>(MGPipeFramebufferTarget::Draw)] = state.Fbo;
+            MGPipeApplier().BoundFramebuffer[static_cast<SizeT>(MGPipeFramebufferTarget::Draw)] = state.Fbo;
         }
         if (state.Target == static_cast<Uint8>(MGPipeFramebufferTarget::Read) ||
             state.Target == static_cast<Uint8>(MGPipeFramebufferTarget::Both)) {
-            g_applier.BoundFramebuffer[static_cast<SizeT>(MGPipeFramebufferTarget::Read)] = state.Fbo;
+            MGPipeApplier().BoundFramebuffer[static_cast<SizeT>(MGPipeFramebufferTarget::Read)] = state.Fbo;
         }
         // ONE SERIAL FOR THE FAMILY, and it moves once per applied record - a Both record is one
         // record and a Named record is one record. It is what retires the four g_fboSynced*
@@ -2827,7 +2942,7 @@ namespace MobileGL::MG_Pipe {
         // serial still the server's". A Named record moves it for the same reason a bound one
         // does - a twin that memoised a framebuffer's attachments has to hear that they moved,
         // and whether the framebuffer happens to be bound is not that question.
-        ++g_applier.FramebufferSerial;
+        ++MGPipeApplier().FramebufferSerial;
     }
 
     // THE READ SIDE OF THE TABLE (ID-19(b)/(d)). Package D asks it by handle at every DSA entry
@@ -2877,8 +2992,7 @@ namespace MobileGL::MG_Pipe {
     // ================================================================================
 
     void MGPipeApplyCreateSamplerState(const MGPSamplerDesc& desc, const SamplerParameters* parameters) {
-        MOBILEGL_ASSERT(desc.Cso.Slot >= kMGPipeFirstAllocatableSlot,
-                        "create_sampler_state named the reserved slot 0");
+        MOBILEGL_ASSERT(desc.Cso.Slot >= kMGPipeFirstAllocatableSlot, "create_sampler_state named the reserved slot 0");
         if (desc.Cso.Slot < kMGPipeFirstAllocatableSlot) return;
 
         // THE ONE BLOB RULE, on the family's own blob: a non-zero Parameters.Size must be
@@ -2894,22 +3008,23 @@ namespace MobileGL::MG_Pipe {
             fault = "the record declares no parameters and carries none";
         }
         if (fault != nullptr) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " create_sampler_state {slot=%u, gen=%u}: %s (one SamplerParameters is "
-                                 "%llu bytes, the blob declares %llu)",
-                                 desc.Cso.Slot, desc.Cso.Gen, fault,
-                                 static_cast<unsigned long long>(sizeof(SamplerParameters)),
-                                 static_cast<unsigned long long>(desc.Parameters.Size));
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "ProtocolCorruption") " create_sampler_state {slot=%u, gen=%u}: %s (one SamplerParameters is "
+                                          "%llu bytes, the blob declares %llu)",
+                desc.Cso.Slot, desc.Cso.Gen, fault, static_cast<unsigned long long>(sizeof(SamplerParameters)),
+                static_cast<unsigned long long>(desc.Parameters.Size));
             return;
         }
 
         MGPipeSamplerCsoRecord* recordAt =
-            RecordAt(g_applier.SamplerCsos, desc.Cso.Slot, kMGPipeMaxSamplerCsoSlots);
+            RecordAt(MGPipeApplier().SamplerCsos, desc.Cso.Slot, kMGPipeMaxSamplerCsoSlots);
         if (recordAt == nullptr) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " create_sampler_state {slot=%u, gen=%u}: the slot is outside the record "
-                                 "table's bound (%u)",
-                                 desc.Cso.Slot, desc.Cso.Gen, kMGPipeMaxSamplerCsoSlots);
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "ProtocolCorruption") " create_sampler_state {slot=%u, gen=%u}: the slot is outside the record "
+                                          "table's bound (%u)",
+                desc.Cso.Slot, desc.Cso.Gen, kMGPipeMaxSamplerCsoSlots);
             return;
         }
         // P4a's belt, after the blob rule and the slot bound and before the record moves.
@@ -2938,10 +3053,31 @@ namespace MobileGL::MG_Pipe {
     }
 
     void MGPipeApplyDeleteSamplerState(const MGPHandleOnly& handle) {
-        MOBILEGL_ASSERT(handle.Kind == static_cast<Uint32>(MGPipeKind::SamplerCso),
-                        "delete_sampler_state on kind %u", handle.Kind);
+        MOBILEGL_ASSERT(handle.Kind == static_cast<Uint32>(MGPipeKind::SamplerCso), "delete_sampler_state on kind %u",
+                        handle.Kind);
+        // A SAMPLER CSO IS ONE VALUE FOR THE WHOLE SESSION, and its delete drops it from every
+        // share group that holds it. The client's cache is content-addressed and process-wide:
+        // one handle names one canonical value, published into each group that uses it (a
+        // record per group, all of them copies), and the cache's eviction frees the handle -
+        // which ends it in every group at once, whichever context happens to be bound. Dropping
+        // only the bound group's copy left every other group a record at a slot the client hands
+        // out again. The handle space is the client's, so no other object can hold this slot at
+        // this generation in any of the session's groups.
+        if (const Vector<MGPipeObjectRecords*> groups = BoundSessionGroups(); !groups.empty()) {
+            Bool dropped = false;
+            for (MGPipeObjectRecords* group : groups) {
+                MGPipeSamplerCsoRecord* held = FindIn(group->SamplerCsos, handle.Handle);
+                if (held == nullptr) continue;
+                const Uint32 gen = held->Gen;
+                *held = MGPipeSamplerCsoRecord{};
+                held->Gen = gen;
+                dropped = true;
+            }
+            if (!dropped) (void)ResolveObject(MGPipeApplier().SamplerCsos, "delete_sampler_state", handle.Handle);
+            return;
+        }
         MGPipeSamplerCsoRecord* record =
-            ResolveObject(g_applier.SamplerCsos, "delete_sampler_state", handle.Handle);
+            ResolveObject(MGPipeApplier().SamplerCsos, "delete_sampler_state", handle.Handle);
         if (record == nullptr) return;
 
         // Dropped whole, generation kept, for resource_destroy's reason: the client allocator
@@ -2958,17 +3094,17 @@ namespace MobileGL::MG_Pipe {
     }
 
     void MGPipeApplyCreateSamplerView(const MGPSamplerView& view) {
-        MOBILEGL_ASSERT(view.Cso.Slot >= kMGPipeFirstAllocatableSlot,
-                        "create_sampler_view named the reserved slot 0");
+        MOBILEGL_ASSERT(view.Cso.Slot >= kMGPipeFirstAllocatableSlot, "create_sampler_view named the reserved slot 0");
         if (view.Cso.Slot < kMGPipeFirstAllocatableSlot) return;
 
         MGPipeSamplerViewRecord* recordAt =
-            RecordAt(g_applier.SamplerViewCsos, view.Cso.Slot, kMGPipeMaxSamplerViewSlots);
+            RecordAt(MGPipeApplier().SamplerViewCsos, view.Cso.Slot, kMGPipeMaxSamplerViewSlots);
         if (recordAt == nullptr) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " create_sampler_view {slot=%u, gen=%u}: the slot is outside the record "
-                                 "table's bound (%u)",
-                                 view.Cso.Slot, view.Cso.Gen, kMGPipeMaxSamplerViewSlots);
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "ProtocolCorruption") " create_sampler_view {slot=%u, gen=%u}: the slot is outside the record "
+                                          "table's bound (%u)",
+                view.Cso.Slot, view.Cso.Gen, kMGPipeMaxSamplerViewSlots);
             return;
         }
         // P4a's belt, after the slot bound and before the record moves.
@@ -2994,7 +3130,7 @@ namespace MobileGL::MG_Pipe {
         // arriving before - or without - the texture record is an ordering fact and not a
         // refusal. When the record is there this is the back-pointer that lets a sync reach a
         // texture's view without walking every view the applier holds.
-        MGPipeResourceRecord* texture = FindIn(g_applier.TextureResources, view.Texture);
+        MGPipeResourceRecord* texture = FindIn(MGPipeApplier().TextureResources, view.Texture);
         if (texture != nullptr) texture->ViewCso = view.Cso;
     }
 
@@ -3002,13 +3138,13 @@ namespace MobileGL::MG_Pipe {
         MOBILEGL_ASSERT(handle.Kind == static_cast<Uint32>(MGPipeKind::SamplerViewCso),
                         "delete_sampler_view on kind %u", handle.Kind);
         MGPipeSamplerViewRecord* record =
-            ResolveObject(g_applier.SamplerViewCsos, "delete_sampler_view", handle.Handle);
+            ResolveObject(MGPipeApplier().SamplerViewCsos, "delete_sampler_view", handle.Handle);
         if (record == nullptr) return;
 
         // The back-pointer goes first, while the record that names the texture still exists,
         // and only if that texture still names THIS view - a texture whose view has already
         // been re-minted must not have the new handle cleared out from under it.
-        MGPipeResourceRecord* texture = FindIn(g_applier.TextureResources, record->View.Texture);
+        MGPipeResourceRecord* texture = FindIn(MGPipeApplier().TextureResources, record->View.Texture);
         if (texture != nullptr && texture->ViewCso == handle.Handle) {
             texture->ViewCso = kMGPipeNullHandle;
         }
@@ -3029,7 +3165,7 @@ namespace MobileGL::MG_Pipe {
         // READ-attachment case reaches no parameter push at all today. The record exists the
         // moment the parameters move, whether or not anything is bound.
         MGPipeResourceRecord* record =
-            ResolveObject(g_applier.TextureResources, "set_texture_params", params.Res);
+            ResolveObject(MGPipeApplier().TextureResources, "set_texture_params", params.Res);
         if (record == nullptr) return false;
 
         // EVERY ITextureObject OWNS A SamplerObject, so the built-in sampler CSO is not
@@ -3039,10 +3175,11 @@ namespace MobileGL::MG_Pipe {
         // pushes it onto the TEXTURE with glTexParameter*, so this handle is the only thing
         // that says which values those are.
         if (MGPipeHandleIsNull(params.BuiltinSampler)) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " set_texture_params {slot=%u, gen=%u, glName=%u}: the record names no "
-                                 "built-in sampler CSO, and every texture object owns one",
-                                 params.Res.Slot, params.Res.Gen, record->Desc.GlNameForDiag);
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "ProtocolCorruption") " set_texture_params {slot=%u, gen=%u, glName=%u}: the record names no "
+                                          "built-in sampler CSO, and every texture object owns one",
+                params.Res.Slot, params.Res.Gen, record->Desc.GlNameForDiag);
             return false;
         }
         // AND THE CSO IT NAMES IS NOT RESOLVED. The sampler subsystem is its own bit and may be
@@ -3063,32 +3200,22 @@ namespace MobileGL::MG_Pipe {
         return true;
     }
 
-    // The three of them, and NO STAGE DIMENSION on any of them: MobileGL's texture-unit space
-    // is one merged array of 192, the same unit may be sampled from two stages, and stage is
-    // derived server-side from the reflection archive only where the target API needs it.
-    //
-    // A NULL HANDLE IN A TAIL ENTRY IS LEGAL EVERYWHERE HERE and is not a refusal: a unit the
-    // program does not resolve carries a null view, a unit with no sampler object carries a
-    // null sampler CSO (the texture's built-in sampler applies then, exactly as today), and a
-    // unit with no texture carries a null resource. None of the three is resolved against a
-    // record either - a set is WORKING STATE, the records it names are OBJECT state, and the
-    // backend resolves the pair at its own sync point where both are current.
-    //
-    // P4a's belt sits IN FRONT of ApplyUnitWindow on all three, and this is the one place it
-    // is not last: ApplyUnitWindow validates the window and writes it in the same step, so
-    // there is no point between the two to stand at. The cost is that on a backend with no
-    // consumer a malformed window is declined rather than Fatal - which is the right trade the
-    // one way round it can be made, because that backend would never have been handed the
-    // window at all (the client's gate stops it) and the shipped configuration that DOES
-    // consume these still trips the wire.
+    // The three unit sets carry no stage dimension: the texture-unit space is one merged array
+    // of 192, a unit may be sampled from two stages, and the server derives stage from the
+    // reflection archive only where the target API needs it. A null handle in a tail entry is
+    // legal (unresolved unit; no sampler object, so the texture's built-in sampler applies; no
+    // texture), and nothing is resolved here: the backend pairs a set with the object records at
+    // its own sync point. The consumer check runs before ApplyUnitWindow, which validates and
+    // writes in one step, so a backend with no consumer declines a malformed window instead of
+    // tripping; the client's gate never sends it one, and a consuming backend still trips.
     void MGPipeApplySetSamplerViews(const MGPSamplerViews& hdr, const MGPBoundView* tail) {
         if (NoP4aConsumer()) return;
         if (!ApplyUnitWindow("set_sampler_views", hdr.Start, hdr.Count, hdr.ContentHash, tail,
-                             g_applier.BoundSamplerViews, g_applier.SamplerViewStart,
-                             g_applier.SamplerViewCount)) {
+                             MGPipeApplier().BoundSamplerViews, MGPipeApplier().SamplerViewStart,
+                             MGPipeApplier().SamplerViewCount)) {
             return;
         }
-        ++g_applier.SamplerViewsSerial;
+        ++MGPipeApplier().SamplerViewsSerial;
         // P5c (rv): a texture bind is what the bind-generation shutter guarded.
         MGPipeApplierNoteTextureStateMoved();
     }
@@ -3096,11 +3223,11 @@ namespace MobileGL::MG_Pipe {
     void MGPipeApplyBindSamplerStates(const MGPSamplerStates& hdr, const MGPipeHandle* tail) {
         if (NoP4aConsumer()) return;
         if (!ApplyUnitWindow("bind_sampler_states", hdr.Start, hdr.Count, hdr.ContentHash, tail,
-                             g_applier.BoundSamplerStates, g_applier.SamplerStateStart,
-                             g_applier.SamplerStateCount)) {
+                             MGPipeApplier().BoundSamplerStates, MGPipeApplier().SamplerStateStart,
+                             MGPipeApplier().SamplerStateCount)) {
             return;
         }
-        ++g_applier.SamplerStatesSerial;
+        ++MGPipeApplier().SamplerStatesSerial;
         // P5c (rv): a sampler bind or parameter change is what the shutters guarded.
         MGPipeApplierNoteTextureStateMoved();
     }
@@ -3113,17 +3240,17 @@ namespace MobileGL::MG_Pipe {
         // formats on Adreno will accept is the backend's, not this applier's.
         if (NoP4aConsumer()) return;
         if (!ApplyUnitWindow("set_shader_images", hdr.Start, hdr.Count, hdr.ContentHash, tail,
-                             g_applier.BoundShaderImages, g_applier.ShaderImageStart,
-                             g_applier.ShaderImageCount)) {
+                             MGPipeApplier().BoundShaderImages, MGPipeApplier().ShaderImageStart,
+                             MGPipeApplier().ShaderImageCount)) {
             return;
         }
-        ++g_applier.ShaderImagesSerial;
+        ++MGPipeApplier().ShaderImagesSerial;
         // P5c (rv): an image bind moves the texture bind generation's guarded set too.
         MGPipeApplierNoteTextureStateMoved();
     }
 
     // ---------------------------------------------------------------------------------
-    // P5e's two entry points, DECLARED BY c0e (MG_Remote/CONTRACT-P5E.md §1)
+    // P5e's two entry points, DECLARED BY c0e (§1)
     // ---------------------------------------------------------------------------------
     //
     // set_shader_buffers HAS ITS BODY (package sb); set_program_bindings still refuses by name
@@ -3132,60 +3259,50 @@ namespace MobileGL::MG_Pipe {
     // quiet return: the picture would be wrong and the lane would be green, which is the one
     // failure mode this campaign spends its refusals on.
 
-    // set_shader_buffers, ONE RECORD PER CLASS (CONTRACT-P5E.md §5.6, rulings 10/11). The whole
-    // body is "validate the window, copy the tail into that class's array, take the mask, move
-    // the serial" - the binding points are WORKING STATE and the objects they name are resolved
-    // by the backend at its own sync point, from the handle each range carries.
-    //
-    // IT DOES NOT GO THROUGH ApplyUnitWindow, and the reason is worth a line rather than a
-    // diff: that helper's refusal message names "the merged texture-unit space" and the three
-    // unit sets share one capacity, while this row has THREE windows keyed by Class and two
-    // refusals of its own that the contract names by string ("SetShaderBuffers.Class" /
-    // ".Count"). A shared helper that had to grow a class parameter and a message parameter
-    // would be the same code with more ways to pass the wrong one.
-    //
-    // AND THERE IS NO NoP4aConsumer BELT HERE, deliberately. P4a's belt exists because a client
-    // clears a per-level dirty flag on ACCEPTANCE, so accepting on a backend that consumes
-    // nothing loses uploads (ID-39). This family's liveness gate is the client's own
-    // P5eFamilyIsLive (PipeFill.cpp), which asks R-8 for bit 13 in particular - a server that
-    // does not publish bit 13 never receives one of these records at all - and storing a window
-    // no backend reads costs nothing and loses nothing, because the emitter's only latch is the
-    // set-hash suppressor and the record it latched did cross.
+    // set_shader_buffers: one record per class (uniform, storage, atomic counter). The body
+    // validates the window, copies the tail into that class's array, takes the writable mask and
+    // moves the serial; the backend resolves each range's handle at its own sync point. It does
+    // not use ApplyUnitWindow, which serves the one merged texture-unit space, because this row
+    // has three windows keyed by Class and its own named refusals. There is no consumer check:
+    // the client sends these only to a server that publishes the buffer-binding consumer
+    // (PipeFill.cpp's P5eFamilyIsLive), and an unread window loses nothing because the emitter
+    // latches only its set-hash suppressor.
     void MGPipeApplySetShaderBuffers(const MGPShaderBuffers& hdr, const MGPBufferRange* tail) {
         if (hdr.Class >= kMGPipeShaderBufferClassCount) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " SetShaderBuffers.Class - class %u names no binding-point "
-                                 "array; the three are Uniform=0, ShaderStorage=1, "
-                                 "AtomicCounter=2",
+            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG(
+                                     "ProtocolCorruption") " SetShaderBuffers.Class - class %u names no binding-point "
+                                                           "array; the three are Uniform=0, ShaderStorage=1, "
+                                                           "AtomicCounter=2",
                                  hdr.Class);
             return;
         }
         const Uint64 end = Uint64{hdr.Start} + Uint64{hdr.Count};
         if (end > kMGPipeMaxBufferBindingPoints || (hdr.Count != 0 && tail == nullptr)) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " SetShaderBuffers.Count {class=%u, start=%u, count=%u}: the "
-                                 "window runs past the %u binding points the wire carries, or a "
-                                 "non-empty set carries no ranges",
-                                 hdr.Class, hdr.Start, hdr.Count,
-                                 static_cast<unsigned>(kMGPipeMaxBufferBindingPoints));
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "ProtocolCorruption") " SetShaderBuffers.Count {class=%u, start=%u, count=%u}: the "
+                                          "window runs past the %u binding points the wire carries, or a "
+                                          "non-empty set carries no ranges",
+                hdr.Class, hdr.Start, hdr.Count, static_cast<unsigned>(kMGPipeMaxBufferBindingPoints));
             return;
         }
         // THE WINDOW IS THE BOUND AND ENTRIES OUTSIDE IT ARE NOT CLEARED, exactly as the three
         // unit sets and set_vertex_buffers work: the record is "the last set as received", and
         // a binding at or above Count means "nothing bound" to every reader (the frontend
         // array's default says the same thing, which is what makes the two pictures agree).
-        auto& destination = g_applier.BoundShaderBuffers[hdr.Class];
-        for (Uint32 i = 0; i < hdr.Count; ++i) destination[hdr.Start + i] = tail[i];
-        g_applier.ShaderBufferStart[hdr.Class] = hdr.Start;
-        g_applier.ShaderBufferCount[hdr.Class] = hdr.Count;
+        auto& destination = MGPipeApplier().BoundShaderBuffers[hdr.Class];
+        for (Uint32 i = 0; i < hdr.Count; ++i)
+            destination[hdr.Start + i] = tail[i];
+        MGPipeApplier().ShaderBufferStart[hdr.Class] = hdr.Start;
+        MGPipeApplier().ShaderBufferCount[hdr.Class] = hdr.Count;
         for (Uint32 w = 0; w < kMGPipeShaderBufferWritableMaskWords; ++w) {
-            g_applier.ShaderBufferWritableMask[hdr.Class][w] = hdr.WritableMask[w];
+            MGPipeApplier().ShaderBufferWritableMask[hdr.Class][w] = hdr.WritableMask[w];
         }
         // ONE SERIAL FOR ALL THREE CLASSES, and it moves on EVERY applied record - a backend
         // memo that asks "have the binding points moved since I last bound them" must hear
         // about a uniform set exactly as it hears about a storage set, and splitting the serial
         // per class would make each of the four consumers pick which one to read.
-        ++g_applier.ShaderBuffersSerial;
+        ++MGPipeApplier().ShaderBuffersSerial;
     }
 
     // P5e (pg) WRITES THE SECOND BODY. The three post-link mutable reflection fields -
@@ -3203,21 +3320,26 @@ namespace MobileGL::MG_Pipe {
         // validation a record ever gets is the one the applier does itself, which is the rule
         // every sibling in this file already keeps.
         const char* fault = nullptr;
-        if (hdr.BlockBindingCount > kMGPipeMaxProgramBlockBindings) fault = "BlockBindingCount";
-        else if (hdr.SamplerUnitCount > kMGPipeMaxProgramSamplerUnits) fault = "SamplerUnitCount";
-        else if (hdr.StorageOverrideCount > kMGPipeMaxProgramStorageOverrides) fault = "StorageOverrideCount";
-        else if (hdr.BlockBindingCount != 0 && blockBindings == nullptr) fault = "BlockBindings";
-        else if (hdr.SamplerUnitCount != 0 && samplerUnits == nullptr) fault = "SamplerUnits";
-        else if (hdr.StorageOverrideCount != 0 &&
-                 (storageOverrides == nullptr || storageOverrideNames == nullptr)) {
+        if (hdr.BlockBindingCount > kMGPipeMaxProgramBlockBindings)
+            fault = "BlockBindingCount";
+        else if (hdr.SamplerUnitCount > kMGPipeMaxProgramSamplerUnits)
+            fault = "SamplerUnitCount";
+        else if (hdr.StorageOverrideCount > kMGPipeMaxProgramStorageOverrides)
+            fault = "StorageOverrideCount";
+        else if (hdr.BlockBindingCount != 0 && blockBindings == nullptr)
+            fault = "BlockBindings";
+        else if (hdr.SamplerUnitCount != 0 && samplerUnits == nullptr)
+            fault = "SamplerUnits";
+        else if (hdr.StorageOverrideCount != 0 && (storageOverrides == nullptr || storageOverrideNames == nullptr)) {
             fault = "StorageOverrides";
         }
         if (fault != nullptr) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " set_program_bindings {slot=%u, gen=%u}: %s is out of range or "
-                                 "its tail is absent (%u/%u/%u declared)",
-                                 hdr.Cso.Slot, hdr.Cso.Gen, fault, hdr.BlockBindingCount,
-                                 hdr.SamplerUnitCount, hdr.StorageOverrideCount);
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "ProtocolCorruption") " set_program_bindings {slot=%u, gen=%u}: %s is out of range or "
+                                          "its tail is absent (%u/%u/%u declared)",
+                hdr.Cso.Slot, hdr.Cso.Gen, fault, hdr.BlockBindingCount, hdr.SamplerUnitCount,
+                hdr.StorageOverrideCount);
             return;
         }
         // P4a's belt, for MGPipeApplyBindShaderState's reason: with no consumer this applier
@@ -3274,27 +3396,12 @@ namespace MobileGL::MG_Pipe {
         if (op == MGPWireOp::DrawVbo && payload != nullptr) {
             const auto& draw = *static_cast<const MGPDrawInfo*>(payload);
             if ((draw.Flags & static_cast<Uint8>(kDrawClientArrays)) != 0) return true;
-            // ---- ESCALATION (iii) WAS HERE AND IS WITHDRAWN (P5e ra2, ID-133 then ID-136) ---
-            //
-            // ID-133 escalated a PLAIN multi-draw (`NumDraws > 1 && !kDrawIsIndirect`) so that
-            // MultiDrawImpl::RunIndirect's read of the client's GL_DRAW_INDIRECT_BUFFER binding
-            // became a legal barriered pull instead of an unbarriered Fatal. It worked, and it
-            // cost a rendezvous on EVERY plain glMultiDraw* on the DEFAULT tier: there is one
-            // draw opcode - all twenty entry points collapse onto draw_vbo - and the tier is
-            // chosen on the server per batch (MultiDraw.cpp's ResolveTierForBatch), so no
-            // predicate both roles can compute names the arm that actually needed it.
-            //
-            // THE CHECK ON AN ESCALATION IS "WHICH ARM PAYS FOR IT", NOT "WHICH LANE GOES
-            // GREEN", and that is the rule this pair of rulings exists to record. The read was
-            // a save/restore of a GL binding NAME around the tier's own scratch buffer, not a
-            // data dependency, so the answer was to ask the side that did the binding:
-            // BoundDrawIndirectBufferId now takes the handle arm its neighbour
-            // ResolveBoundIndexBuffer already had, and the pull is GONE rather than legalised.
-            //
-            // Both halves landed in ONE commit on purpose: the pull retired without this clause
-            // withdrawn is a cost with no reason, and this clause withdrawn without the pull
-            // retired puts 18 lane entries back on the unbarriered arm. Neither is a state to
-            // gate or to measure, so neither was ever a head.
+            // A plain multi-draw is not escalated. Espryt's indirect multi-draw tiers resolve the
+            // GL_DRAW_INDIRECT_BUFFER binding from a handle (MultiDraw.cpp's
+            // BoundDrawIndirectBufferId) instead of reading client state, and the tier is chosen on
+            // the server per batch, so no clause both roles can compute would name the arm that
+            // needs it. Judge a new escalation by which arm pays for it (see MGPipeBarriered's
+            // declaration in PipeApply.h).
         }
         return false;
     }
@@ -3318,7 +3425,9 @@ namespace MobileGL::MG_Pipe {
         thread_local Bool g_currentRecordBarrieredByEscalation = false;
     } // namespace
 
-    Bool MGPipeApplierCurrentRecordIsBarriered() { return g_currentRecordBarriered; }
+    Bool MGPipeApplierCurrentRecordIsBarriered() {
+        return g_currentRecordBarriered;
+    }
 
     void MGPipeApplierSetCurrentRecordBarriered(Bool barriered) {
         g_currentRecordBarriered = barriered;
@@ -3333,32 +3442,22 @@ namespace MobileGL::MG_Pipe {
     }
 
     // ================================================================================
-    // w3: the shader CSO, the two program bindings and the default uniform block
+    // The shader CSO, the two program bindings and the default uniform block.
     //
-    // AND THE SERVER NEVER RE-LINKS. glslang lives entirely on the client and SPIRV-Cross
-    // entirely on the server, a file-level cut: what crosses is the per-stage SPIR-V and the
-    // reflection archive, never source, and there is no server-side compile pool to hand a
-    // failure back from. Link failure needs no synchronous return either - it is one error log
-    // plus a bind-program-0 empty draw today, GL_LINK_STATUS is never withdrawn, and the
-    // synchronous query is answered by the client out of its own ProgramObject.
-    //
-    // WHAT THE SERVER STILL SPECIALISES IS NOT THIS RECORD'S BUSINESS. A backend program
-    // depends on eight more inputs than the artefacts - the draw framebuffer's clamp masks and
-    // fragColor broadcast count, the storage-block binding signature, the live image formats,
-    // the patch parameters - and every one of them now arrives through ANOTHER record this
-    // applier holds. create_shader_state publishes the artefacts; the verb specialises.
+    // The server never re-links: SPIR-V and the reflection archive cross, never source, and
+    // GL_LINK_STATUS is answered by the client from its ProgramObject (ARCHITECTURE.md §7).
+    // The other inputs a backend program is specialized on (framebuffer clamp masks, storage
+    // binding signature, image formats, patch parameters) arrive through other records.
     // ================================================================================
 
-    void MGPipeApplyCreateShaderState(const MGPProgramDesc& desc,
-                                      const MG_State::GLState::LinkArtifacts* link,
+    void MGPipeApplyCreateShaderState(const MGPProgramDesc& desc, const MG_State::GLState::LinkArtifacts* link,
                                       const MG_State::GLState::SpirvArtifacts* spirv,
                                       SharedPtr<const MG_State::GLState::ProgramArchive> archive) {
-        MOBILEGL_ASSERT(desc.Cso.Slot >= kMGPipeFirstAllocatableSlot,
-                        "create_shader_state named the reserved slot 0");
+        MOBILEGL_ASSERT(desc.Cso.Slot >= kMGPipeFirstAllocatableSlot, "create_shader_state named the reserved slot 0");
         if (desc.Cso.Slot < kMGPipeFirstAllocatableSlot) return;
 
         // THE ONE BLOB RULE, over seven blob refs at once. All seven are declared with Size 0 in
-        // monolith - "this record does not declare its blob" - and the artefacts ride beside the
+        // monolith - "this record does not declare its blob" - and the artifacts ride beside the
         // record through the two companion pointers, so a record that declares nothing AND
         // carries nothing describes a program with no reflection and no SPIR-V, which is not a
         // program. The declared lengths themselves cross-check nothing here: no other field of
@@ -3367,14 +3466,14 @@ namespace MobileGL::MG_Pipe {
         // the transport that fills those refs in lands with the splitter that owns them.
         const char* fault = nullptr;
         if (link == nullptr || spirv == nullptr) {
-            fault = "the record declares no blobs and carries no artefacts";
+            fault = "the record declares no blobs and carries no artifacts";
         } else if (desc.GlobalUboSize > kMGPipeMaxGlobalConstantsBytes) {
             fault = "the default uniform block is larger than any program may declare";
         }
         if (fault != nullptr) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " create_shader_state {slot=%u, gen=%u}: %s (stages=0x%x, "
-                                 "globalUboSize=%u, bound %u)",
+            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG(
+                                     "ProtocolCorruption") " create_shader_state {slot=%u, gen=%u}: %s (stages=0x%x, "
+                                                           "globalUboSize=%u, bound %u)",
                                  desc.Cso.Slot, desc.Cso.Gen, fault, desc.StageMask, desc.GlobalUboSize,
                                  kMGPipeMaxGlobalConstantsBytes);
             return;
@@ -3382,10 +3481,11 @@ namespace MobileGL::MG_Pipe {
 
         MGPipeShaderCsoRecord* recordAt = ShaderCsoRecordAt(desc.Cso.Slot);
         if (recordAt == nullptr) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " create_shader_state {slot=%u, gen=%u}: the slot is outside the record "
-                                 "table's bound (%u)",
-                                 desc.Cso.Slot, desc.Cso.Gen, kMGPipeMaxShaderCsoSlots);
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "ProtocolCorruption") " create_shader_state {slot=%u, gen=%u}: the slot is outside the record "
+                                          "table's bound (%u)",
+                desc.Cso.Slot, desc.Cso.Gen, kMGPipeMaxShaderCsoSlots);
             return;
         }
 
@@ -3420,19 +3520,19 @@ namespace MobileGL::MG_Pipe {
             ++record.GlobalConstantsSerial;
         }
         record.Live = true;
-        // The DESCRIPTOR is what is stored, and the artefacts are not: in monolith the backend
+        // The DESCRIPTOR is what is stored, and the artifacts are not: in monolith the backend
         // reads the frontend's own archive, and under split the descriptor is what the
-        // deserialised archive is attached to. Either way the applier owns identity, extent and
+        // deserialized archive is attached to. Either way the applier owns identity, extent and
         // order, and never content.
         record.Desc = desc;
-        // P5e (pg), gap G-A: "under split the descriptor is what the deserialised archive is
+        // P5e (pg), gap G-A: "under split the descriptor is what the deserialized archive is
         // attached to" is now literally true, and this is the attachment. ADOPTED
         // UNCONDITIONALLY, INCLUDING A NULL: a monolith create must CLEAR an archive a
         // previous split-arm create left behind, because the record outlives a transport
         // change (MGPipeApplierReset keeps the CSO table - a program lives in a share group)
         // and a stale archive is worse than none.
         //
-        // AFTER Desc, so a reader that sees the new descriptor sees the artefacts it describes;
+        // AFTER Desc, so a reader that sees the new descriptor sees the artifacts it describes;
         // the apply thread is the only writer and the only reader, so ordering here is about
         // reading this function rather than about memory visibility.
         record.Archive = Move(archive);
@@ -3453,8 +3553,8 @@ namespace MobileGL::MG_Pipe {
     }
 
     void MGPipeApplyBindShaderState(const MGPHandleOnly& handle) {
-        MOBILEGL_ASSERT(handle.Kind == static_cast<Uint32>(MGPipeKind::ShaderCso),
-                        "bind_shader_state on kind %u", handle.Kind);
+        MOBILEGL_ASSERT(handle.Kind == static_cast<Uint32>(MGPipeKind::ShaderCso), "bind_shader_state on kind %u",
+                        handle.Kind);
         // P4a's belt, and first for set_texture_params' reason: with no consumer this applier
         // holds no shader CSO record, so the resolution below would report the designed state
         // as RefusedObjectCalls. The null-handle unbind is behind it too - a binding this
@@ -3464,19 +3564,19 @@ namespace MobileGL::MG_Pipe {
         // error; a DEAD handle leaves the previous binding untouched and is counted, which is
         // bind_render_state's precedent for the same question.
         if (MGPipeHandleIsNull(handle.Handle)) {
-            g_applier.BoundShaderCso = kMGPipeNullHandle;
-            ++g_applier.ProgramBindingSerial;
+            MGPipeApplier().BoundShaderCso = kMGPipeNullHandle;
+            ++MGPipeApplier().ProgramBindingSerial;
             return;
         }
         const MGPipeShaderCsoRecord* record = ResolveShaderCso("bind_shader_state", handle.Handle);
         if (record == nullptr) return;
-        g_applier.BoundShaderCso = handle.Handle;
-        ++g_applier.ProgramBindingSerial;
+        MGPipeApplier().BoundShaderCso = handle.Handle;
+        ++MGPipeApplier().ProgramBindingSerial;
     }
 
     void MGPipeApplyDeleteShaderState(const MGPHandleOnly& handle) {
-        MOBILEGL_ASSERT(handle.Kind == static_cast<Uint32>(MGPipeKind::ShaderCso),
-                        "delete_shader_state on kind %u", handle.Kind);
+        MOBILEGL_ASSERT(handle.Kind == static_cast<Uint32>(MGPipeKind::ShaderCso), "delete_shader_state on kind %u",
+                        handle.Kind);
         // A COMPOSITE'S SLOT HAS TWO INDEPENDENT RELEASE PATHS - the pipeline cache's eviction
         // and the composite program's own destructor - and both arrive here through one client
         // helper. The second is a refusal: the record is already gone, so it is counted and
@@ -3495,52 +3595,52 @@ namespace MobileGL::MG_Pipe {
         // next verb resolving a binding to a record this applier no longer has, which is the
         // refusal counter firing for a state the applier itself created.
         Bool cleared = false;
-        if (g_applier.BoundShaderCso == handle.Handle) {
-            g_applier.BoundShaderCso = kMGPipeNullHandle;
+        if (MGPipeApplier().BoundShaderCso == handle.Handle) {
+            MGPipeApplier().BoundShaderCso = kMGPipeNullHandle;
             cleared = true;
         }
-        if (g_applier.DrawProgram == handle.Handle) {
-            g_applier.DrawProgram = kMGPipeNullHandle;
+        if (MGPipeApplier().DrawProgram == handle.Handle) {
+            MGPipeApplier().DrawProgram = kMGPipeNullHandle;
             cleared = true;
         }
-        if (g_applier.DispatchProgram == handle.Handle) {
-            g_applier.DispatchProgram = kMGPipeNullHandle;
+        if (MGPipeApplier().DispatchProgram == handle.Handle) {
+            MGPipeApplier().DispatchProgram = kMGPipeNullHandle;
             cleared = true;
         }
-        if (cleared) ++g_applier.ProgramBindingSerial;
+        if (cleared) ++MGPipeApplier().ProgramBindingSerial;
     }
 
     // TWO CALLS AND NOT ONE, because the frontend has two joins and two PipeInputs slots: a
     // draw resolves GetProgramForDraw and a dispatch resolves GetProgramForDispatch, and a
     // pipeline object flattened into a composite is the first of those and never the second.
     void MGPipeApplySetDrawProgram(const MGPHandleOnly& handle) {
-        MOBILEGL_ASSERT(handle.Kind == static_cast<Uint32>(MGPipeKind::ShaderCso),
-                        "set_draw_program on kind %u", handle.Kind);
+        MOBILEGL_ASSERT(handle.Kind == static_cast<Uint32>(MGPipeKind::ShaderCso), "set_draw_program on kind %u",
+                        handle.Kind);
         if (NoP4aConsumer()) return; // P4a's belt, for MGPipeApplyBindShaderState's reason.
         if (MGPipeHandleIsNull(handle.Handle)) {
-            g_applier.DrawProgram = kMGPipeNullHandle;
-            ++g_applier.ProgramBindingSerial;
+            MGPipeApplier().DrawProgram = kMGPipeNullHandle;
+            ++MGPipeApplier().ProgramBindingSerial;
             return;
         }
         const MGPipeShaderCsoRecord* record = ResolveShaderCso("set_draw_program", handle.Handle);
         if (record == nullptr) return;
-        g_applier.DrawProgram = handle.Handle;
-        ++g_applier.ProgramBindingSerial;
+        MGPipeApplier().DrawProgram = handle.Handle;
+        ++MGPipeApplier().ProgramBindingSerial;
     }
 
     void MGPipeApplySetDispatchProgram(const MGPHandleOnly& handle) {
-        MOBILEGL_ASSERT(handle.Kind == static_cast<Uint32>(MGPipeKind::ShaderCso),
-                        "set_dispatch_program on kind %u", handle.Kind);
+        MOBILEGL_ASSERT(handle.Kind == static_cast<Uint32>(MGPipeKind::ShaderCso), "set_dispatch_program on kind %u",
+                        handle.Kind);
         if (NoP4aConsumer()) return; // P4a's belt, for MGPipeApplyBindShaderState's reason.
         if (MGPipeHandleIsNull(handle.Handle)) {
-            g_applier.DispatchProgram = kMGPipeNullHandle;
-            ++g_applier.ProgramBindingSerial;
+            MGPipeApplier().DispatchProgram = kMGPipeNullHandle;
+            ++MGPipeApplier().ProgramBindingSerial;
             return;
         }
         const MGPipeShaderCsoRecord* record = ResolveShaderCso("set_dispatch_program", handle.Handle);
         if (record == nullptr) return;
-        g_applier.DispatchProgram = handle.Handle;
-        ++g_applier.ProgramBindingSerial;
+        MGPipeApplier().DispatchProgram = handle.Handle;
+        ++MGPipeApplier().ProgramBindingSerial;
     }
 
     void MGPipeApplySetGlobalConstants(const MGPGlobalConstants& record, const void* bytes) {
@@ -3560,10 +3660,21 @@ namespace MobileGL::MG_Pipe {
         // bounded there - so this call can only ever allocate what the create already declared,
         // and the blob rule has a real field to cross-check against for once.
         const Uint32 size = stored->Desc.GlobalUboSize;
+        // A span (MGPGlobalConstants::Range) lands on the block the record already holds.
+        const Uint32 spanOffset = record.Range >> 16;
+        const Uint32 spanLength = record.Range & 0xffffu;
         const char* fault = nullptr;
         if (record.Version == ~Uint32{0}) {
             fault = "the version is the backends' never-uploaded sentinel, which no record may carry";
-        } else if (record.Blob.Size != 0 && record.Blob.Size != size) {
+        } else if (record.Range != 0 && (spanLength == 0 || spanOffset + spanLength > size)) {
+            fault = "the span runs outside the program's default uniform block";
+        } else if (record.Range != 0 && stored->GlobalConstants.size() != size) {
+            fault = "a span arrived for a block the record does not hold";
+        } else if (record.Range != 0 && record.Blob.Size != 0 && record.Blob.Size != spanLength) {
+            fault = "the declared blob length is not the span's length";
+        } else if (record.Range != 0 && bytes == nullptr) {
+            fault = "a span carries no bytes";
+        } else if (record.Range == 0 && record.Blob.Size != 0 && record.Blob.Size != size) {
             fault = "the declared blob length is not the program's own default uniform block size";
         } else if (size > kMGPipeMaxGlobalConstantsBytes) {
             fault = "the program's default uniform block is larger than any program may declare";
@@ -3571,15 +3682,18 @@ namespace MobileGL::MG_Pipe {
             fault = "a non-empty block carries no bytes";
         }
         if (fault != nullptr) {
-            MGP_TRIP_WIRE_REPORT("MGPipe: " MGP_TRIP_WIRE_TAG("ProtocolCorruption")
-                                 " set_global_constants {slot=%u, gen=%u}: %s (version=%u, the program "
-                                 "declares %u bytes, the blob declares %llu)",
-                                 record.ShaderCso.Slot, record.ShaderCso.Gen, fault, record.Version, size,
-                                 static_cast<unsigned long long>(record.Blob.Size));
+            MGP_TRIP_WIRE_REPORT(
+                "MGPipe: " MGP_TRIP_WIRE_TAG(
+                    "ProtocolCorruption") " set_global_constants {slot=%u, gen=%u}: %s (version=%u, the program "
+                                          "declares %u bytes, the blob declares %llu)",
+                record.ShaderCso.Slot, record.ShaderCso.Gen, fault, record.Version, size,
+                static_cast<unsigned long long>(record.Blob.Size));
             return;
         }
 
-        if (size == 0) {
+        if (record.Range != 0) {
+            std::memcpy(stored->GlobalConstants.data() + spanOffset, bytes, spanLength);
+        } else if (size == 0) {
             stored->GlobalConstants.clear();
         } else {
             const Uint8* image = static_cast<const Uint8*>(bytes);
@@ -3591,27 +3705,27 @@ namespace MobileGL::MG_Pipe {
         ++stored->GlobalConstantsSerial;
     }
 
-    // THE MONOLITH BODY IS A NO-OP AND THAT IS THE WHOLE OF IT: the emulation this names still
-    // runs, exactly as it does today, on the same code path. What the call site buys is that
-    // the set of emulations a split server cannot serve is NAMED, GREPPABLE and PINNED, so P5
-    // and P8 give it teeth by editing one function instead of rediscovering five call sites.
-    //
-    // It takes a literal and does nothing with it. Not a log line, not a counter: it sits on
-    // paths a frame can reach many times, and ROADMAP.md forbids committing hot-path
-    // instrumentation.
-    // P5 GIVES IT TEETH, and this is the whole of it: ONE function edit arms FIVE call sites
-    // (Managers.cpp:5334, DirectGLES.cpp:8051, :8702, :8997, :10623), exactly as the header
-    // and P4a's comment above promised. Every one of them reaches back into the CLIENT's
-    // address space - a texture shadow, a CPU mipmap fallback, a host-side copy - and a server
-    // has no client address space to reach into, so degrading silently is the one outcome that
-    // must not happen.
-    //
-    // THE ARM IS THE TRANSPORT, NOT THE BUILD. build-split runs MOBILEGL_TRANSPORT=monolith in
-    // every unit and integration-gpu lane, and several of the five are on ordinary monolith
-    // paths that those lanes exercise (glGenerateMipmap reaches two of them); arming on the
-    // build would turn 1117 integration cases red for running code that is correct in the role
-    // they run it in. None of the five is on P5's reduced path, so under a real transport this
-    // costs nothing and catches a lot.
+    // MGPipeUnmigratedEmulation, below: a backend emulation that reads or writes client memory
+    // names itself with a literal. In process it is a no-op and the emulation runs; under a
+    // transport the server has no client memory, so it aborts with Fatal{UnmigratedEmulation}
+    // rather than degrade silently. It arms on the transport, not the build, because split
+    // builds also run in-process lanes where such code is correct. No log or counter: it may sit
+    // on hot paths. Product code has no call sites; scripts/ci/unmigrated_emulation_sites.py
+    // and PipeCatalog.EveryUnmigratedEmulationIsNamedOnce keep the names and sites equal.
+    namespace {
+        thread_local Bool tl_serverOriginatedWrite = false;
+    } // namespace
+
+    Bool MGPipeApplyingServerOriginatedWrite() {
+        return tl_serverOriginatedWrite;
+    }
+    MGPipeServerOriginatedWriteScope::MGPipeServerOriginatedWriteScope() : m_previous(tl_serverOriginatedWrite) {
+        tl_serverOriginatedWrite = true;
+    }
+    MGPipeServerOriginatedWriteScope::~MGPipeServerOriginatedWriteScope() {
+        tl_serverOriginatedWrite = m_previous;
+    }
+
     void MGPipeUnmigratedEmulation(const char* name) {
 #if MOBILEGL_BUILD_DISAGGREGATED
         if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {

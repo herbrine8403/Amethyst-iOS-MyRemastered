@@ -18,8 +18,8 @@
 // THE ARMS LIVE HERE, NOT ONLY IN THE RENDERER. A probe that rebuilt "something like" the wire's
 // render pass would measure its own copy; the render-pass description, the shader pass's modules,
 // pipeline and draw, and the view shapes both arms attach are defined once below and called by
-// ResolveWireDepthStencil (WireFramebuffer.inc), ResolveWireDepthStencilWithShader
-// (WireMultisampleResolve.inc) and the probe alike.
+// ResolveWireDepthStencil (WireFramebuffer.cpp), ResolveWireDepthStencilWithShader
+// (WireMultisampleResolve.cpp) and the probe alike.
 //
 // Two callers: the Magma renderer at device bring-up (server side, once per process, only where
 // the render-pass arm exists at all - VulkanRenderer::ArmWireDepthResolveOrder) and the POST's
@@ -27,7 +27,6 @@
 //
 // Disaggregated builds only: the monolith never records either arm, and the pull build's image
 // must not change (P7 gate G1).
-#if MOBILEGL_BUILD_DISAGGREGATED
 namespace MobileGL::MG_Backend::DirectVulkan {
     // Every aspect a wire depth/stencil format has.
     VkImageAspectFlags WireDepthStencilFormatAspects(VkFormat format);
@@ -70,9 +69,9 @@ namespace MobileGL::MG_Backend::DirectVulkan {
                                              VkImageAspectFlags aspect, VkPipeline* pipeline);
     // Records the draw: the render area and the scissor are `rect`, the viewport is the WHOLE
     // attachment (gl_FragCoord is what the fragment stage fetches by), one triangle.
-    void RecordWireShaderResolveDraw(VkCommandBuffer commandBuffer, const WireShaderResolveKit& kit,
-                                     VkRenderPass pass, VkPipeline pipeline, VkFramebuffer framebuffer,
-                                     VkDescriptorSet descriptorSet, VkExtent2D attachmentExtent, VkRect2D rect);
+    void RecordWireShaderResolveDraw(VkCommandBuffer commandBuffer, const WireShaderResolveKit& kit, VkRenderPass pass,
+                                     VkPipeline pipeline, VkFramebuffer framebuffer, VkDescriptorSet descriptorSet,
+                                     VkExtent2D attachmentExtent, VkRect2D rect);
 
     // What the probe runs on. The device must have been created with VK_KHR_create_renderpass2 and
     // VK_KHR_depth_stencil_resolve (or Vulkan 1.2 core), and with VK_EXT_shader_stencil_export where
@@ -118,4 +117,3 @@ namespace MobileGL::MG_Backend::DirectVulkan {
         Uint32 graphicsQueueFamilyIndex, const Vector<VkExtensionProperties>& deviceExtensions,
         Bool& renderPassArmAvailable, Bool& shaderStencilExport);
 } // namespace MobileGL::MG_Backend::DirectVulkan
-#endif

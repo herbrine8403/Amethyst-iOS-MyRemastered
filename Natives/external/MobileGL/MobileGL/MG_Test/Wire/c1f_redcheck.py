@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+# MobileGL - MobileGL/MG_Test/Wire/c1f_redcheck.py
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Licensed under the GNU Lesser General Public License v3.0:
+#   https://www.gnu.org/licenses/gpl-3.0.txt
+#   https://www.gnu.org/licenses/lgpl-3.0.txt
+# SPDX-License-Identifier: LGPL-3.0-only
+# End of Source File Header
+
 """c1f mutation gates. Run from the worktree, links ON, after building split.
 Every mutation must compile, fail its named test, then restore/build/pass that test.
 No git operation, server source edit, or unrelated failure is accepted as red.
@@ -39,7 +47,7 @@ def cases():
     site = '&MGPipeRouteResourceDestroy);'
     return [
         ('B1-source', FILL, replace(site, '&MGPipeApplyResourceDestroy);'),
-         ['PipeCatalogue.FrontendNeverTakesAnApplierAddress'], 'PipeCatalogueTest'),
+         ['PipeCatalog.FrontendNeverTakesAnApplierAddress'], 'PipeCatalogTest'),
         ('B1-wire', FILL, replace(site, '&MGPipeApplyResourceDestroy);'),
          [SUITE+'DeleteTexturesAdvancesTheWireOrdinal'], 'RemoteClientTest'),
         ('N2-five-verbs', EMIT, replace('            RequireClientTablesInstalled(slot);', ''),
@@ -118,7 +126,7 @@ def main():
     for label, file, mutate, names, target in selected:
         path = ROOT / file
         original = path.read_bytes()
-        binary = ROOT / 'build-split/MobileGL/MG_Test' / ('Pipe' if target == 'PipeCatalogueTest' else 'Wire') / target
+        binary = ROOT / 'build-split/MobileGL/MG_Test' / ('Pipe' if target == 'PipeCatalogTest' else 'Wire') / target
         build = ['cmake', '--build', 'build-split', '-j', '24', '--target', target]
         run = [str(binary), '--gtest_filter='+':'.join(names)]
         # ID-67: both replacement cases must execute green before/after this mutation.

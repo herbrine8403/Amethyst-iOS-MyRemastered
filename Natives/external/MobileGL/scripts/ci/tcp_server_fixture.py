@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+# MobileGL - scripts/ci/tcp_server_fixture.py
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Licensed under the GNU Lesser General Public License v3.0:
+#   https://www.gnu.org/licenses/gpl-3.0.txt
+#   https://www.gnu.org/licenses/lgpl-3.0.txt
+# SPDX-License-Identifier: LGPL-3.0-only
+# End of Source File Header
+
 """Start/stop the loopback supervisor used by the integration-tcp CTest fixture."""
 import argparse
 import errno
@@ -16,7 +24,8 @@ from urllib.parse import urlsplit
 def process_start(pid):
     try:
         return Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19]
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
+        # ESRCH: the process exited between opening its stat file and reading it.
         return None
 
 
@@ -50,22 +59,23 @@ def start(args):
         raise ValueError('the local fixture requires a numeric loopback TCP endpoint')
     family = socket.AF_INET6 if ':' in endpoint.hostname else socket.AF_INET
     address = (endpoint.hostname, endpoint.port)
-    # Do not connect as a readiness probe: it would consume the first half of
-    # AcceptPair, so the next real client would be paired with the probe.
+    # Do not connect as a readiness probe: a server that is not under --serve takes
+    # the first connection it accepts as control, so the probe would end it. (Unix
+    # endpoints pair by the PairBind nonce since P11 and ignore such probes.)
     with socket.socket(family) as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(address)
     if args.state.exists():
         raise RuntimeError(f'stale fixture state; run stop first: {args.state}')
     env = dict(os.environ, MOBILEGL_IPC_ROLE='server', MOBILEGL_IPC_DIAL='no',
-               MOBILEGL_IPC_TOKEN='', MOBILEGL_IPC_LOG_FORWARD='1', MOBILEGL_TEST_SERVER_COUNTERS='1',
+               MOBILEGL_IPC_TOKEN='', MOBILEGL_IPC_LOG_FORWARD='1',
                MOBILEGL_PIPE_STATS='1', MOBILEGL_PIPE_STATS_PERIOD='1')
     for key in ('MOBILEGL_TRANSPORT', 'MOBILEGL_IPC_SERVER_PATH', 'MOBILEGL_IPC_RING_MB', 'MOBILEGL_IPC_STAGE_MB',
                 'MOBILEGL_IPC_CONTROL', 'MOBILEGL_IPC_ENDPOINT', 'MOBILEGL_BACKEND_TYPE'):
         env.pop(key, None)
     # The harness's headless pin (HeadlessGL.cpp, EnsureHeadlessPlatform), for the one server it
     # does not start. Under inproc and spawn the server inherits the client's environment AFTER the
-    # pin; this supervisor inherits ctest's. Without it Mesa takes its build-time x11 platform: on a
+    # pin; this supervisor inherits ctest's. Without it the host EGL takes its build-time x11 platform: on a
     # WSLg workstation that binds the window system and goes green, on a runner with no DISPLAY
     # eglInitialize fails ("xcb_connect failed") and every Tcp. case reds with "remote TCP bring-up
     # failed". An operator's explicit EGL_PLATFORM still wins, as it does in the harness.

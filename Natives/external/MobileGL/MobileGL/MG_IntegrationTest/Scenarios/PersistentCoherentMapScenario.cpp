@@ -54,7 +54,7 @@
 // only ever sees whichever arm its driver and transport happen to give it.
 //
 // `mpr` (map-persistent-roundtrips) is counted per ACQUISITION ATTEMPT, mint or decline
-// (ARCHITECTURE.md:492), so it is the SAME NUMBER on both arms and in both transports: that is
+// (ARCHITECTURE.md §12), so it is the SAME NUMBER on both arms and in both transports: that is
 // what makes exit gate E3(c)'s "mpr equal to the monolith arm's" checkable by one process. Both
 // lanes assert the same constant against the same workload, so the equality holds by
 // construction and each lane can fail on its own.
@@ -102,7 +102,7 @@ void main() { oColor = vec4(vColor, 1.0); }
             float r, g, b;
         };
 
-        // A full-viewport quad as two triangles, flat-coloured: one region readback then speaks
+        // A full-viewport quad as two triangles, flat-colored: one region readback then speaks
         // for the whole draw, and an offender pixel is a real disagreement rather than an
         // interpolation difference between two drivers.
         std::array<Vertex, 6> Quad(float r, float g, float b) {
@@ -164,8 +164,7 @@ void main() { oColor = vec4(vColor, 1.0); }
             if (FirstGLError() != 0u) {
                 glDeleteBuffers(1, &store.vbo);
                 store.vbo = 0;
-                store.refusal =
-                    "this driver has no immutable storage with GL_MAP_PERSISTENT_BIT|GL_MAP_COHERENT_BIT";
+                store.refusal = "this driver has no immutable storage with GL_MAP_PERSISTENT_BIT|GL_MAP_COHERENT_BIT";
                 return store;
             }
             // THE ONE ACQUISITION. Everything below writes through this pointer and never maps
@@ -184,8 +183,7 @@ void main() { oColor = vec4(vColor, 1.0); }
 
         void DescribeAttributes() {
             glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex), nullptr);
-            glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex),
-                                  reinterpret_cast<void*>(2 * sizeof(float)));
+            glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(2 * sizeof(float)));
             glEnableVertexAttribArray(0);
             glEnableVertexAttribArray(1);
         }
@@ -244,7 +242,7 @@ void main() { oColor = vec4(vColor, 1.0); }
                                         "build (on Android this module links the shipping "
                                         "libMobileGL.so, built -fvisibility=hidden, so no internal "
                                         "symbol resolves). 'Could not look' is not 'it was "
-                                        << declared << "'.";
+                                     << declared << "'.";
                     }
                     RecordProperty("persistent_map_arm", "unknown");
                     return;
@@ -261,8 +259,8 @@ void main() { oColor = vec4(vColor, 1.0); }
                 RecordProperty("persistent_map_arm", arm);
                 if (declared.empty()) return;
                 ASSERT_EQ(declared, std::string(arm))
-                    << "the lane declared the " << declared << " arm and IsBackendPersistentMapped() "
-                    << when << " says " << arm
+                    << "the lane declared the " << declared << " arm and IsBackendPersistentMapped() " << when
+                    << " says " << arm
                     << ". R-6 pins the split arm at adopt tier T2 = declined = emulated, and the two "
                        "arms are completely different code paths: adopted means the CPU shadow was "
                        "released and the application writes straight into storage the resource owner "
@@ -290,7 +288,7 @@ void main() { oColor = vec4(vColor, 1.0); }
             // undefined and this function returned at the line above before asserting anything;
             // the split build's monolith lane, where the tracker IS compiled, adopts
             // (MGPipeApplyMapPersistent's R-6 decline is ANDed with `Transport != Monolith`,
-            // PipeApply.cpp:2005), and seven entries went red the first time the assertion ran at
+            // PipeApply.cpp), and seven entries went red the first time the assertion ran at
             // all.
             //
             // So the expectation is `live == (arm == emulated)`, taken from the SAME peek
@@ -372,8 +370,7 @@ void main() { oColor = vec4(vColor, 1.0); }
 
             // The whole surface minus an 8-pixel inset, so a primitive edge cannot contribute an
             // offender.
-            ::testing::AssertionResult WholeSurfaceIs(const Image& image, const char* color,
-                                                      const std::string& when) {
+            ::testing::AssertionResult WholeSurfaceIs(const Image& image, const char* color, const std::string& when) {
                 return RegionIsMostly(image, 8, image.Width() - 9, 8, image.Height() - 9, color, 0.0, when);
             }
 
@@ -381,7 +378,11 @@ void main() { oColor = vec4(vColor, 1.0); }
             // declare none (the monolith counting lane does not), and the peek may be unable to
             // look at all, so the third state is not "assume emulated" - it is "there is no arm to
             // condition on", and AssertMembership records rather than asserts under it.
-            enum class ObservedArm { NotLookedAt, Adopted, Emulated };
+            enum class ObservedArm {
+                NotLookedAt,
+                Adopted,
+                Emulated
+            };
             ObservedArm m_observedArm = ObservedArm::NotLookedAt;
 
             unsigned int m_program = 0;
@@ -414,7 +415,7 @@ void main() { oColor = vec4(vColor, 1.0); }
         EXPECT_TRUE(WholeSurfaceIs(afterSecond, "red",
                                    "the SECOND write through the same mapping, announced by nothing: "
                                    "this is exit gate E3(b), and a 'push on the next explicit buffer "
-                                   "operation' implementation reads back the FIRST write's colour here"));
+                                   "operation' implementation reads back the FIRST write's color here"));
         // E3(d) again, AFTER the draws: b1-v1.md 4.1 item 5 asks that the arm hold across the
         // whole scenario, not only at the map. A late adoption - the owner declining once and
         // minting on a later validate point - would leave the first assertion true and this one
@@ -439,9 +440,63 @@ void main() { oColor = vec4(vColor, 1.0); }
         WriteThroughTheMapThenDraw(m_map, 1.0f, 0.0f, 0.0f);
         const Image second = ReadPixels(Gl().Width(), Gl().Height());
         EXPECT_EQ(FirstGLError(), 0u);
-        EXPECT_TRUE(WholeSurfaceIs(second, "red",
-                                   "frame 1's write through the SAME mapping, after a Present"));
+        EXPECT_TRUE(WholeSurfaceIs(second, "red", "frame 1's write through the SAME mapping, after a Present"));
         AssertOrRecordArm(m_vbo, "after a frame boundary and two draws");
+        Gl().EndFrame();
+    }
+
+    // E3(a): the push is the ONLY route a coherent write takes to the server. The cases above go
+    // green just as well if something else delivered the bytes - an unmap or flush record, a
+    // whole-buffer re-sync, the live-host-writes state record, an inproc server reading client
+    // memory - so this one takes the push away and requires the draws to miss the write, within
+    // one frame and across a Present (the two shapes the cases above draw). Forget is what an
+    // unmap or a destroy calls and leaves the mapping itself alone; the re-announce is the call
+    // every map-state change makes, and the next draw must see the latest write.
+    TEST_F(PersistentCoherentMapScenario, ThePushIsTheOnlyRouteAWriteTakesToTheServer) {
+        if (!Ready() || IsSkipped()) return;
+        if (!SplitLane::IsSplitLane() || SplitLane::DeclaredPersistentMapArm() != "emulated") {
+            GTEST_SKIP() << "the push exists only on the emulated arm of a split transport, and this lane "
+                            "declares no such arm (MGITEST_PERSISTENT_MAP_ARM=emulated, set per entry by "
+                            "Harness/SplitLogPaths.cmake.in); monolith adopts the store and has no push";
+        }
+        if (!PersistentMapTrackerAvailable()) {
+            GTEST_SKIP() << "Harness/PersistentMapPeek cannot reach the tracker in this build, so the push "
+                            "cannot be taken away";
+        }
+        ArmTheDrawState();
+
+        WriteThroughTheMapThenDraw(m_map, 0.0f, 1.0f, 0.0f);
+        const Image pushed = ReadPixels(Gl().Width(), Gl().Height());
+        EXPECT_EQ(FirstGLError(), 0u);
+        ASSERT_TRUE(WholeSurfaceIs(pushed, "green", "the write the push carries, before it is taken away"));
+
+        ASSERT_TRUE(ForgetLivePersistentMap(m_vbo)) << "no frontend BufferObject behind GL buffer " << m_vbo;
+        WriteThroughTheMapThenDraw(m_map, 1.0f, 0.0f, 0.0f);
+        const Image unpushed = ReadPixels(Gl().Width(), Gl().Height());
+        EXPECT_EQ(FirstGLError(), 0u);
+        EXPECT_TRUE(WholeSurfaceIs(unpushed, "green",
+                                   "a write through a mapping the tracker has forgotten: red here means "
+                                   "something other than the persistent-map push delivered it, and the "
+                                   "two cases above would stay green without the push"));
+        Gl().EndFrame();
+
+        ArmTheDrawState();
+        WriteThroughTheMapThenDraw(m_map, 0.0f, 0.0f, 1.0f);
+        const Image nextFrame = ReadPixels(Gl().Width(), Gl().Height());
+        EXPECT_EQ(FirstGLError(), 0u);
+        EXPECT_TRUE(WholeSurfaceIs(nextFrame, "green",
+                                   "the next frame's write through the forgotten mapping, after a Present: "
+                                   "red or blue here means the frame boundary delivered a write the push "
+                                   "did not carry"));
+
+        ASSERT_TRUE(ReannounceLivePersistentMap(m_vbo)) << "no frontend BufferObject behind GL buffer " << m_vbo;
+        glDrawArrays(GL_TRIANGLES, 0, 6);
+        const Image repushed = ReadPixels(Gl().Width(), Gl().Height());
+        EXPECT_EQ(FirstGLError(), 0u);
+        EXPECT_TRUE(WholeSurfaceIs(repushed, "blue",
+                                   "the latest write after the map is announced again: the tracker must "
+                                   "push the whole mapping once, or the green above proves nothing"));
+        AssertOrRecordArm(m_vbo, "after the push was taken away and given back");
         Gl().EndFrame();
     }
 
@@ -466,6 +521,10 @@ void main() { oColor = vec4(vColor, 1.0); }
         }
 
         Gl().EndFrame(); // close the setup window; SetUp's own store and map go in it
+        // The window is emitted where the SERVER applies that present, and the client runs ahead
+        // of it (a buffer create no longer waits since P15): without this the counted window's
+        // map can be tallied before the setup window closes and land in it.
+        glFinish();
         unsigned long long acquisitionsBefore = 0, pushedBefore = 0;
         const bool separateClientStats = PeekSeparateClientMapStats(&acquisitionsBefore, &pushedBefore);
 
@@ -510,14 +569,13 @@ void main() { oColor = vec4(vColor, 1.0); }
             RecordProperty("stats_counter_owner", "client process totals over the counted workload");
         }
         const long long roundtrips = separateClientStats
-            ? static_cast<long long>(acquisitionsAfter - acquisitionsBefore)
-            : PipeStatsWindow::CounterOrAbsent(window, "mpr");
+                                         ? static_cast<long long>(acquisitionsAfter - acquisitionsBefore)
+                                         : PipeStatsWindow::CounterOrAbsent(window, "mpr");
         ASSERT_GE(roundtrips, 0) << "the summary line carries no mpr= field: " << window.line;
         EXPECT_EQ(roundtrips, kExpectedRoundtrips)
             << "one PERSISTENT|WRITE|COHERENT map of one freshly defined store is ONE acquisition "
-               "attempt, mint or decline (ARCHITECTURE.md:492). This window mapped once and drew "
-            << kDrawsInTheWindow << " times, so " << kExpectedRoundtrips << " is the whole cost; "
-            << kDrawsInTheWindow
+               "attempt, mint or decline (ARCHITECTURE.md §12). This window mapped once and drew "
+            << kDrawsInTheWindow << " times, so " << kExpectedRoundtrips << " is the whole cost; " << kDrawsInTheWindow
             << " would mean the acquisition moved onto the draw path. The number is counted as "
                "ATTEMPTS precisely so that it is the SAME on the adopted and the emulated arm and "
                "under both transports - which is what makes exit gate E3(c)'s 'mpr equal to the "
@@ -534,9 +592,8 @@ void main() { oColor = vec4(vColor, 1.0); }
         // cross-check. Deriving the arm from pmap would have made "the push was never wired" and
         // "the store was adopted" the same reading, and they are different defects with different
         // owners.
-        const double pushedBytes = separateClientStats
-            ? static_cast<double>(pushedAfter - pushedBefore)
-            : PipeStatsWindow::CounterAsDoubleOrAbsent(window, "pmap");
+        const double pushedBytes = separateClientStats ? static_cast<double>(pushedAfter - pushedBefore)
+                                                       : PipeStatsWindow::CounterAsDoubleOrAbsent(window, "pmap");
         ASSERT_GE(pushedBytes, 0.0) << "the summary line carries no pmap= field: " << window.line;
         RecordProperty("persistent_map_push_bytes_per_frame", std::to_string(pushedBytes).c_str());
         RecordProperty("map_persistent_roundtrips", std::to_string(roundtrips).c_str());
@@ -547,17 +604,14 @@ void main() { oColor = vec4(vColor, 1.0); }
                    "a window with "
                 << kDrawsInTheWindow
                 << " writes and as many draws through a live coherent mapping cannot have pushed "
-                   "zero bytes. Zero here with MOBILEGL_IPC_PERSISTENT_BLOCK_KB at its default "
-                   "means the push is not reaching this buffer - which is a DIFFERENT defect from "
-                   "the store having been adopted, and the arm assertion above has already ruled "
-                   "that one out. Zero with the knob set to 0 is exit gate E3(a)'s negative control "
-                   "working as intended. Line: "
+                   "zero bytes. Zero here means the push is not reaching this buffer - which is a "
+                   "DIFFERENT defect from the store having been adopted, and the arm assertion "
+                   "above has already ruled that one out. Line: "
                 << window.line;
         } else {
             // Recorded, not asserted: on this arm the number is whatever the driver's adoption
             // decision makes it, and it is the figure MEASUREMENTS wants beside the split one.
-            RecordProperty("persistent_map_push_note",
-                           "recorded only - this lane declares no emulated arm");
+            RecordProperty("persistent_map_push_note", "recorded only - this lane declares no emulated arm");
         }
 
         unsigned int vbo = store.vbo;

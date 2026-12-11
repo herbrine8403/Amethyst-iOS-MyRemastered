@@ -18,17 +18,17 @@
 #include <vector>
 
 #if defined(__unix__) || defined(__APPLE__) || defined(__ANDROID__)
-#    define MOBILEGL_SERVER_SPAWN_POSIX 1
-#    include <dirent.h>
-#    include <fcntl.h>
-#    include <dlfcn.h>
-#    include <sys/socket.h>
-#    include <sys/stat.h>
-#    include <sys/types.h>
-#    include <sys/wait.h>
-#    include <unistd.h>
+#define MOBILEGL_SERVER_SPAWN_POSIX 1
+#include <dirent.h>
+#include <fcntl.h>
+#include <dlfcn.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #else
-#    define MOBILEGL_SERVER_SPAWN_POSIX 0
+#define MOBILEGL_SERVER_SPAWN_POSIX 0
 #endif
 
 namespace MobileGL::MG_Remote::Server {
@@ -46,7 +46,7 @@ namespace MobileGL::MG_Remote::Server {
             if (path.empty()) {
                 return false;
             }
-            struct stat st {};
+            struct stat st{};
             if (::stat(path.c_str(), &st) != 0) {
                 return false;
             }
@@ -66,8 +66,7 @@ namespace MobileGL::MG_Remote::Server {
                 return configured;
             }
             Dl_info info{};
-            if (::dladdr(reinterpret_cast<void*>(&ResolveImage), &info) != 0 &&
-                info.dli_fname != nullptr) {
+            if (::dladdr(reinterpret_cast<void*>(&ResolveImage), &info) != 0 && info.dli_fname != nullptr) {
                 const std::string self(info.dli_fname);
                 const std::size_t slash = self.find_last_of('/');
                 if (slash != std::string::npos) {
@@ -77,34 +76,18 @@ namespace MobileGL::MG_Remote::Server {
             return std::string();
         }
 
-        // Every MOBILEGL_TRANSPORT and MOBILEGL_IPC_* goes. Built BEFORE fork:
-        // between fork and execve only async-signal-safe calls are allowed, and
-        // allocating a vector of strings is not one of them.
-        //
-        // EXCEPT A KNOB THE SERVER READS, named here one by one. P7 wave 4 M2's
-        // MOBILEGL_IPC_WIRE_DEFERRED_MB bounds the server's own orphaned wire buffer stores;
-        // nothing in the client reads it, so scrubbing it did not make the child safer - it made
-        // the knob mean something under inproc and silently nothing under spawn, the worst of
-        // the three states (the tcp server reads its supervisor's environment, as for every
-        // knob). It names no endpoint, no role and no segment size, so neither anti-recursion
-        // catch has anything to say about it.
-        //
-        // M2 round 2 (review): three more the server reads and that were silently defaulting in
-        // the spawned child for the same reason - MOBILEGL_IPC_SPIN_US (the doorbell spin budget,
-        // read by BOTH roles, so the child should spin as the parent was told to),
-        // MOBILEGL_IPC_SERVER_AFFINITY (the apply thread's CPU mask, read only by the server) and
-        // MOBILEGL_IPC_AUDIT (the server's 0xDD fill of retired stage bytes). Each is a tuning or
-        // audit value, none names an endpoint, a role, a path or a segment size, and ServerMain's
-        // catch (b) keeps verifying the four it verifies (TRANSPORT, SERVER_PATH, RING_MB,
-        // STAGE_MB). Everything else under the prefix still goes.
-        //
-        // PH-6 (ID-P7-2) adds MOBILEGL_IPC_EVENT_WAIT_MS on the same argument: it is the server's
-        // patience with a client that has stopped draining SEG_EVENT, nothing on the client reads
-        // it, and scrubbing it would make a spawned server wait the default whatever the lane set.
+        // Scrubs MOBILEGL_TRANSPORT and every MOBILEGL_IPC_* from the child's environment; built
+        // before fork, because allocating is not async-signal-safe between fork and execve.
+        // kServerOwned lists the exceptions, knobs the server itself reads (wire
+        // deferred budget, spin budget, apply-thread affinity, stage audit fill, event wait, T0
+        // allow switch): scrubbing them would silently default them under spawn. None names an
+        // endpoint, role, path or segment size, so ServerMain's environment catch is unaffected.
+        // MOBILEGL_IPC_ADOPT_TIER is scrubbed: the client's ask travels in its Hello.
         bool ShouldScrub(const char* entry) {
             static constexpr const char* kServerOwned[] = {
-                "MOBILEGL_IPC_WIRE_DEFERRED_MB=", "MOBILEGL_IPC_SPIN_US=", "MOBILEGL_IPC_SERVER_AFFINITY=",
-                "MOBILEGL_IPC_AUDIT=", "MOBILEGL_IPC_EVENT_WAIT_MS=",
+                "MOBILEGL_IPC_WIRE_DEFERRED_MB=", "MOBILEGL_IPC_SPIN_US=",
+                "MOBILEGL_IPC_SERVER_AFFINITY=",  "MOBILEGL_IPC_AUDIT=",
+                "MOBILEGL_IPC_EVENT_WAIT_MS=",    "MOBILEGL_IPC_ALLOW_ADOPT_T0=",
             };
             for (const char* kept : kServerOwned) {
                 if (std::strncmp(entry, kept, std::strlen(kept)) == 0) {
@@ -145,26 +128,11 @@ namespace MobileGL::MG_Remote::Server {
             // §3.1 is the whole argument for why those are two axes.
             env.storage.emplace_back("MOBILEGL_IPC_ROLE=server");
             env.storage.emplace_back("MOBILEGL_IPC_DIAL=no");
-            // LD_LIBRARY_PATH, BECAUSE THE SERVER IS EXEC'd AND NOT dlopen'd.
-            //
-            // It links libMobileGL.so, and an exec'd process gets a FRESH linker
-            // namespace with the default search path - not the one the app built
-            // for its own libraries. An APK's lib/<abi>/ is not on that path, and
-            // the failure is total and immediate:
-            //
-            //   CANNOT LINK EXECUTABLE ".../libMobileGLServer.so":
-            //   library "libMobileGL.so" not found: needed by main executable
-            //
-            // It is invisible on desktop, where CMake gives build-tree targets an
-            // absolute RPATH of their own - so the WSL server had been resolving
-            // its dependency through a path no phone has.
-            //
-            // $ORIGIN WOULD BE THE TIDIER ANSWER and the target asks for it, but
-            // the NDK toolchain drops RPATH from the link: measured with readelf
-            // on the APK's own copy, which carries NEEDED libMobileGL.so and no
-            // RUNPATH at all. So the launcher states it instead - it is the one
-            // component that has already resolved where the image lives, and a
-            // pair that is not co-located is not a pair.
+            // LD_LIBRARY_PATH: the server is exec'd, not dlopen'd, so the linker uses its default
+            // search path, which lacks the APK's lib/<abi>/, and libMobileGL.so is not found.
+            // Desktop builds hide this behind CMake's absolute build-tree RPATH. $ORIGIN would be
+            // tidier, but the NDK link drops RPATH (the APK's copy has no RUNPATH), so the
+            // launcher, which already resolved the image's directory, states it.
             if (!imageDir.empty()) {
                 env.storage.emplace_back("LD_LIBRARY_PATH=" + imageDir);
             }
@@ -216,14 +184,12 @@ namespace MobileGL::MG_Remote::Server {
         return children;
     }
 
-    MobileGLResult LaunchServer(const std::string& imagePath, const std::string& endpoint,
-                                LaunchedServer* out) {
+    MobileGLResult LaunchServer(const std::string& imagePath, const std::string& endpoint, LaunchedServer* out) {
         return LaunchServerWithArgs(imagePath, endpoint, {}, out);
     }
 
     MobileGLResult LaunchServerWithArgs(const std::string& imagePath, const std::string& endpoint,
-                                        const std::vector<std::string>& extraArgs,
-                                        LaunchedServer* out) {
+                                        const std::vector<std::string>& extraArgs, LaunchedServer* out) {
         if (out == nullptr || endpoint.empty()) {
             return MOBILEGL_ERR_INVALID_ARGUMENT;
         }
@@ -234,27 +200,27 @@ namespace MobileGL::MG_Remote::Server {
             // NAMED, never a fallback. ConfigLoader.cpp's own comment names the
             // accident this prevents: a lane that asked for spawn, silently got
             // monolith, and went green on the wrong arm.
-            Transport::WireLogError(
-                "MG_Remote spawn: the server image is not executable: \"%s\" - refusing. Set "
-                "MOBILEGL_IPC_SERVER_PATH, or place libMobileGLServer.so beside libMobileGL.so. "
-                "There is NO monolith fallback from here.",
-                image.empty() ? "<unresolved>" : image.c_str());
+            Transport::WireLogError("MG_Remote spawn: the server image is not executable: \"%s\" - refusing. Set "
+                                    "MOBILEGL_IPC_SERVER_PATH, or place libMobileGLServer.so beside libMobileGL.so. "
+                                    "There is NO monolith fallback from here.",
+                                    image.empty() ? "<unresolved>" : image.c_str());
             return MOBILEGL_ERR_INVALID_ARGUMENT;
         }
 
         // The image's directory, which is where its libMobileGL.so is.
         const std::string::size_type slash = image.find_last_of('/');
-        ScrubbedEnv env =
-            BuildChildEnv(slash == std::string::npos ? std::string() : image.substr(0, slash));
+        ScrubbedEnv env = BuildChildEnv(slash == std::string::npos ? std::string() : image.substr(0, slash));
         // Built before the fork: the child may only make async-signal-safe calls until execve.
         std::vector<std::string> args;
         args.reserve(2 + extraArgs.size());
         args.push_back(image);
         args.push_back(endpoint);
-        for (const std::string& arg : extraArgs) args.push_back(arg);
+        for (const std::string& arg : extraArgs)
+            args.push_back(arg);
         std::vector<char*> argvStorage;
         argvStorage.reserve(args.size() + 1);
-        for (std::string& arg : args) argvStorage.push_back(arg.data());
+        for (std::string& arg : args)
+            argvStorage.push_back(arg.data());
         argvStorage.push_back(nullptr);
         char** argv = argvStorage.data();
 
@@ -298,8 +264,8 @@ namespace MobileGL::MG_Remote::Server {
         const ssize_t got = ::read(report[0], &childErrno, sizeof(childErrno));
         ::close(report[0]);
         if (got == static_cast<ssize_t>(sizeof(childErrno))) {
-            Transport::WireLogError("MG_Remote spawn: execve(\"%s\") failed in the child: %s",
-                                    image.c_str(), std::strerror(childErrno));
+            Transport::WireLogError("MG_Remote spawn: execve(\"%s\") failed in the child: %s", image.c_str(),
+                                    std::strerror(childErrno));
             int status = 0;
             ::waitpid(pid, &status, 0);
             return MOBILEGL_ERR_INVALID_ARGUMENT;
@@ -313,8 +279,7 @@ namespace MobileGL::MG_Remote::Server {
         return MOBILEGL_OK;
     }
 
-    MobileGLResult ReapServer(LaunchedServer& server, std::uint32_t timeoutMs,
-                              int* outExitCode) {
+    MobileGLResult ReapServer(LaunchedServer& server, std::uint32_t timeoutMs, int* outExitCode) {
         if (server.pid < 0) {
             return MOBILEGL_ERR_INVALID_ARGUMENT;
         }
@@ -350,7 +315,7 @@ namespace MobileGL::MG_Remote::Server {
 
     MobileGLResult LaunchServer(const std::string&, const std::string&, LaunchedServer*) {
         Transport::WireLogError("MG_Remote spawn: unsupported on this platform - P6 lands POSIX only "
-                     "(CONTRACT-P6 §2.6); there is no fork() to build a second process from");
+                                "(CONTRACT-P6 §2.6); there is no fork() to build a second process from");
         return MOBILEGL_ERR_UNSUPPORTED;
     }
     MobileGLResult LaunchServerWithArgs(const std::string& imagePath, const std::string& endpoint,
@@ -360,7 +325,9 @@ namespace MobileGL::MG_Remote::Server {
     MobileGLResult ReapServer(LaunchedServer&, std::uint32_t, int*) {
         return MOBILEGL_ERR_UNSUPPORTED;
     }
-    int CountOwnChildren() { return -1; }
+    int CountOwnChildren() {
+        return -1;
+    }
 
 #endif
 

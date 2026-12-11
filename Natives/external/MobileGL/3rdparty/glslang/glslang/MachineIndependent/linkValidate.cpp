@@ -535,6 +535,13 @@ void TIntermediate::mergeModes(TInfoSink& infoSink, TIntermediate& unit)
             error(infoSink, "number of invocations must match between compilation units");
     }
 
+    if (unit.numViews != TQualifier::layoutNotSet) {
+        if (numViews == TQualifier::layoutNotSet)
+            numViews = unit.numViews;
+        else if (numViews != unit.numViews)
+            error(infoSink, "num_views must match between compilation units");
+    }
+
     if (vertices == TQualifier::layoutNotSet)
         vertices = unit.vertices;
     else if (unit.vertices != TQualifier::layoutNotSet && vertices != unit.vertices) {

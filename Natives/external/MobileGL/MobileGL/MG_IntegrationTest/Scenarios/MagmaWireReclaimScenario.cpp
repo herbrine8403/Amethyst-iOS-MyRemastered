@@ -101,7 +101,7 @@ namespace MGITest {
         constexpr std::size_t kAbaPinStoreBytes = static_cast<std::size_t>(kMiB);
         constexpr std::size_t kAbaNewStoreBytes = 64 * 1024;
         constexpr GLuint64 kAbaWaitNs = 2000000000ull; // 2 s: a 64x16 draw on lavapipe retires in ms
-        constexpr int kDescriptorDraws = 2049; // one past UniformManager's wire epoch budget
+        constexpr int kDescriptorDraws = 2049;         // one past UniformManager's wire epoch budget
 
         constexpr const char* kVertex = R"(#version 330 core
 layout(location = 0) in vec2 aPos;
@@ -134,10 +134,11 @@ void main() { fragColor = color[0]; })";
             const float l = -1.0f + 2.0f * static_cast<float>(x0) / kWidth;
             const float r = -1.0f + 2.0f * static_cast<float>(x1) / kWidth;
             const float quad[12] = {l, -1.0f, r, -1.0f, r, 1.0f, l, -1.0f, r, 1.0f, l, 1.0f};
-            for (int i = 0; i < 12; ++i) out[i] = quad[i];
+            for (int i = 0; i < 12; ++i)
+                out[i] = quad[i];
         }
 
-        // A colour per strip that no neighbour shares and the clear (all zero) is not.
+        // A color per strip that no neighbor shares and the clear (all zero) is not.
         Rgba8 StripColor(int strip) {
             Rgba8 c;
             c.r = static_cast<std::uint8_t>(40 + (strip * 37) % 200);
@@ -171,7 +172,8 @@ void main() { fragColor = color[0]; })";
                     GTEST_SKIP() << "the reclaim under test is the Magma wire arm's VkBufferManager";
                 }
                 if (std::getenv(kLaneMarker) == nullptr) {
-                    GTEST_SKIP() << kLaneMarker << " is not set: this run has no private stats "
+                    GTEST_SKIP() << kLaneMarker
+                                 << " is not set: this run has no private stats "
                                     "channel to read the server's wbuf[] gauges from";
                 }
                 const SplitRuntimeState runtime = PeekSplitRuntime();
@@ -270,7 +272,8 @@ void main() { fragColor = color[0]; })";
             ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR));
             EXPECT_TRUE(Near(image.At(kWidth / 2, kHeight / 2), StripColor(7)))
                 << "read " << image.At(kWidth / 2, kHeight / 2) << ", wanted " << StripColor(7)
-                << ": the draw from the last of " << kUndrawnRespecifies << " respecified stores did "
+                << ": the draw from the last of " << kUndrawnRespecifies
+                << " respecified stores did "
                    "not land - the store it names was reclaimed, or never reached";
 
             const PipeStatsWindow::Window window = CloseFrameAndReadServerWindow(mark);
@@ -286,7 +289,8 @@ void main() { fragColor = color[0]; })";
                 << "the Magma server held " << livePeak << " VkBuffers at once for " << wireBuffers
                 << " wire buffer record(s) inside one frame of " << kUndrawnRespecifies
                 << " glBufferData calls. Orphans no GPU command named are dead at the park; a count "
-                   "that tracks the respecifies is the bsl-esc-menu-854 leak (ID-P7-32). " << window.line;
+                   "that tracks the respecifies is the bsl-esc-menu-854 leak (ID-P7-32). "
+                << window.line;
         }
 
         // --------------------------------------------------------------------------------------
@@ -294,7 +298,7 @@ void main() { fragColor = color[0]; })";
         // Every orphan is named by recorded, unsubmitted work; only the watermark's forced sync
         // point can retire it before the frame ends. Before M2: 48 MiB parked against the lane's
         // 8 MiB budget. The strips are the soundness half: a store destroyed while its draw was
-        // still pending does not leave its own colour behind.
+        // still pending does not leave its own color behind.
         TEST_F(MagmaWireReclaimScenario, RespecifyAndDrawEachStoreInOneFrameStaysWithinTheDeferredBudget) {
             if (!Ready() || IsSkipped()) return;
             const PipeStatsWindow::LogMark mark = SetupFrame();
@@ -340,15 +344,14 @@ void main() { fragColor = color[0]; })";
             // One store past the budget is the most a park can add before the watermark answers it.
             const long long deferredBound = static_cast<long long>(budget + kDrawnStoreBytes);
             EXPECT_LE(deferredPeak, deferredBound)
-                << "the Magma server parked " << deferredPeak << " bytes of orphaned stores inside one "
-                   "frame against a MOBILEGL_IPC_WIRE_DEFERRED_MB budget of " << budget
-                << " bytes (+ one " << kDrawnStoreBytes << "-byte store). " << window.line;
-            const long long liveBound =
-                wireBuffers + static_cast<long long>(budget / kDrawnStoreBytes) + 2;
+                << "the Magma server parked " << deferredPeak
+                << " bytes of orphaned stores inside one "
+                   "frame against a MOBILEGL_IPC_WIRE_DEFERRED_MB budget of "
+                << budget << " bytes (+ one " << kDrawnStoreBytes << "-byte store). " << window.line;
+            const long long liveBound = wireBuffers + static_cast<long long>(budget / kDrawnStoreBytes) + 2;
             EXPECT_LE(livePeak, liveBound)
-                << "the Magma server held " << livePeak << " VkBuffers at once; the records ("
-                << wireBuffers << ") plus a budget's worth of parked stores allow " << liveBound
-                << ". " << window.line;
+                << "the Magma server held " << livePeak << " VkBuffers at once; the records (" << wireBuffers
+                << ") plus a budget's worth of parked stores allow " << liveBound << ". " << window.line;
         }
 
         // --------------------------------------------------------------------------------------
@@ -370,8 +373,8 @@ void main() { fragColor = color[0]; })";
             ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR));
             const Rgba8 want = StripColor((kSmallDrawnRespecifies - 1) % 200);
             EXPECT_TRUE(Near(image.At(kWidth / 2, kHeight / 2), want))
-                << "read " << image.At(kWidth / 2, kHeight / 2) << ", wanted " << want
-                << ": the last of " << kSmallDrawnRespecifies << " draws did not land on top";
+                << "read " << image.At(kWidth / 2, kHeight / 2) << ", wanted " << want << ": the last of "
+                << kSmallDrawnRespecifies << " draws did not land on top";
 
             const PipeStatsWindow::Window window = CloseFrameAndReadServerWindow(mark);
             ASSERT_TRUE(window.found) << "no 'MGPipe stats:' window in the server log "
@@ -390,9 +393,10 @@ void main() { fragColor = color[0]; })";
             // records is the most the arm can hold.
             const long long liveBound = wireBuffers + kDeferredCountCeiling + 2;
             EXPECT_LE(livePeak, liveBound)
-                << "the Magma server held " << livePeak << " VkBuffers at once after "
-                << kSmallDrawnRespecifies << " small respecify-and-draw rounds in one frame; the "
-                   "records plus the " << kDeferredCountCeiling << "-store ceiling allow " << liveBound
+                << "the Magma server held " << livePeak << " VkBuffers at once after " << kSmallDrawnRespecifies
+                << " small respecify-and-draw rounds in one frame; the "
+                   "records plus the "
+                << kDeferredCountCeiling << "-store ceiling allow " << liveBound
                 << ". A count that tracks the rounds is the bsl-esc-menu-854 shape. " << window.line;
         }
 
@@ -408,7 +412,7 @@ void main() { fragColor = color[0]; })";
         // Fatal. The fix folds VkBufferManager's wire-store destroy epoch into both memos.
         //
         // THE SHAPE, all in one frame, every step deterministic (no sleep, no fence poll race):
-        //   1. D1 draws with UBO store S1 (256 B, colour A): the memo now maps S1's handle to
+        //   1. D1 draws with UBO store S1 (256 B, color A): the memo now maps S1's handle to
         //      D1's descriptor set.
         //   2. glBufferData(U, 0) orphans S1 - parked, tagged for the batch D1 is recorded in -
         //      and mints nothing in its place, so the handle value stays free once S1 dies.
@@ -422,7 +426,7 @@ void main() { fragColor = color[0]; })";
         //   6. glBufferData(V, 0) parks the vertex store, and THAT park's sweep finds S1's
         //      batch complete and destroys S1: its handle value is free, its memory a 256-byte
         //      hole bounded by the pin store minted right after it.
-        //   7. glBufferData(U, 64 KiB, colour B) mints through the freed handle value; 64 KiB
+        //   7. glBufferData(U, 64 KiB, color B) mints through the freed handle value; 64 KiB
         //      cannot land in the hole, so the dead store's bytes stay where D1's set points.
         //   8. D2 draws with U: it resolves (S1's handle value, 16 bytes) - a memo hit before
         //      the fix, and D1's set reads A off the dead store.
@@ -439,10 +443,10 @@ void main() { fragColor = color[0]; })";
             const PipeStatsWindow::LogMark mark = SetupFrame();
             ClearTo(0.0f, 0.0f, 0.0f, 0.0f);
 
-            const Rgba8 colourA{200, 60, 30, 255};
-            const Rgba8 colourB{60, 200, 90, 255};
+            const Rgba8 colorA{200, 60, 30, 255};
+            const Rgba8 colorB{60, 200, 90, 255};
             const auto blockBytes = [](std::size_t size, const Rgba8& c) {
-                // The block's vec4 at offset 0; every other slot holds a colour no step draws, so a
+                // The block's vec4 at offset 0; every other slot holds a color no step draws, so a
                 // read off any other offset is as visible as a read off the dead store.
                 std::vector<std::uint8_t> bytes(size, 0);
                 float* f = reinterpret_cast<float*>(bytes.data());
@@ -459,7 +463,7 @@ void main() { fragColor = color[0]; })";
             glGenBuffers(1, &ubo);
             glGenBuffers(1, &pin);
             glBindBuffer(GL_UNIFORM_BUFFER, ubo);
-            const std::vector<std::uint8_t> bytesA = blockBytes(kAbaDeadStoreBytes, colourA);
+            const std::vector<std::uint8_t> bytesA = blockBytes(kAbaDeadStoreBytes, colorA);
             glBufferData(GL_UNIFORM_BUFFER, GLsizeiptr(bytesA.size()), bytesA.data(), GL_DYNAMIC_DRAW);
             glBindBufferBase(GL_UNIFORM_BUFFER, 0, ubo);
             glBindBuffer(GL_COPY_WRITE_BUFFER, pin);
@@ -484,13 +488,15 @@ void main() { fragColor = color[0]; })";
             // Step 5: D1's batch retires; the memos survive because step 4 is still recorded.
             const GLenum waited = glClientWaitSync(fence, 0, kAbaWaitNs);
             ASSERT_TRUE(waited == GL_ALREADY_SIGNALED || waited == GL_CONDITION_SATISFIED)
-                << "glClientWaitSync returned " << waited << ": the batch that drew from the first "
-                   "store did not retire within " << (kAbaWaitNs / 1000000) << " ms";
+                << "glClientWaitSync returned " << waited
+                << ": the batch that drew from the first "
+                   "store did not retire within "
+                << (kAbaWaitNs / 1000000) << " ms";
             // Step 6: the vertex store's park sweeps S1 out - the destroy the memos must notice.
             glBufferData(GL_ARRAY_BUFFER, 0, nullptr, GL_STREAM_DRAW);
             // Step 7: a new store through the freed handle value, holding B.
             glBindBuffer(GL_UNIFORM_BUFFER, ubo);
-            const std::vector<std::uint8_t> bytesB = blockBytes(kAbaNewStoreBytes, colourB);
+            const std::vector<std::uint8_t> bytesB = blockBytes(kAbaNewStoreBytes, colorB);
             glBufferData(GL_UNIFORM_BUFFER, GLsizeiptr(bytesB.size()), bytesB.data(), GL_DYNAMIC_DRAW);
             glBindBufferBase(GL_UNIFORM_BUFFER, 0, ubo);
             glBindBuffer(GL_ARRAY_BUFFER, m_buffer);
@@ -502,9 +508,9 @@ void main() { fragColor = color[0]; })";
             const Image image = ReadPixels(kWidth, kHeight);
             ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR));
             const Rgba8 got = image.At(kWidth / 2, kHeight / 2);
-            EXPECT_TRUE(Near(got, colourB))
-                << "read " << got << ", wanted " << colourB << " (the live store's bytes). " << colourA
-                << " is the DEAD store's colour: the draw through the re-minted VkBuffer handle reused a "
+            EXPECT_TRUE(Near(got, colorB))
+                << "read " << got << ", wanted " << colorB << " (the live store's bytes). " << colorA
+                << " is the DEAD store's color: the draw through the re-minted VkBuffer handle reused a "
                    "descriptor set memoized under the first store's handle and read its freed memory "
                    "(ID-P7-43); anything else is that memory already reused";
 
@@ -513,8 +519,9 @@ void main() { fragColor = color[0]; })";
             glDeleteBuffers(1, &ubo);
             glDeleteProgram(program);
             const PipeStatsWindow::Window window = CloseFrameAndReadServerWindow(mark);
-            if (window.found) RecordProperty("wire_stores_peak",
-                                             static_cast<int>(PipeStatsWindow::CounterOrAbsent(window, "wlivepk")));
+            if (window.found)
+                RecordProperty("wire_stores_peak",
+                               static_cast<int>(PipeStatsWindow::CounterOrAbsent(window, "wlivepk")));
         }
 
         // M3: a fixed SSBO store and one live layout, but 2049 distinct aligned
@@ -551,8 +558,7 @@ void main() { fragColor = color[0]; })";
             glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<GLsizeiptr>(bytes.size()), bytes.data(), GL_STATIC_DRAW);
             glUseProgram(program);
             for (int i = 0; i < kDescriptorDraws; ++i) {
-                glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, storage,
-                                  static_cast<GLintptr>(stride * i), 16);
+                glBindBufferRange(GL_SHADER_STORAGE_BUFFER, 0, storage, static_cast<GLintptr>(stride * i), 16);
                 glDrawArrays(GL_TRIANGLES, 0, 6);
             }
             const Image image = ReadPixels(kWidth, kHeight);

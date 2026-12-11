@@ -13,22 +13,19 @@
 // the live context happens on the client side, in MG_Impl/Pipe/PipeFill.cpp.
 #include <MG_State/GLState/Core.h>
 
-#if MOBILEGL_BUILD_DISAGGREGATED
 // P5c (rv, CONTRACT-P5C.md §5.3): the three texture shutters' server-side answer lives in the
 // applier - MGPipeApplierTextureShutterSerial() / MGPipeApplierContextSerial(), declared here
 // so the accessors below can answer with them under a server-stamped verb. MG_Pipe is below
 // MG_Backend, so this direction is the layering's, and PipeApply.h forward-declares
 // PipeInputs rather than including this header, so there is no cycle.
 #include <MG_Pipe/PipeApply.h>
-#endif
 
 // MOBILEGL_PIPE_POISON: the per-verb generation stamps and the read-side
 // Fatal{UnmigratedPipeInput} check. Derived here, once. The repository's debug gate is
 // MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG (Defines.h); the verify CI build is
 // Release/INFO with MOBILEGL_BUILD_DISAGGREGATED=OFF, so the third arm is what arms the poison
 // there without dragging MG_Remote in.
-#if MOBILEGL_PIPE_PUSH && (MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG || MOBILEGL_BUILD_DISAGGREGATED || \
-                           MOBILEGL_PIPE_VERIFY)
+#if (MOBILEGL_LOG_ACTIVE_LEVEL <= MOBILEGL_LOG_LEVEL_DEBUG || MOBILEGL_BUILD_DISAGGREGATED || MOBILEGL_PIPE_VERIFY)
 #define MOBILEGL_PIPE_POISON 1
 #else
 #define MOBILEGL_PIPE_POISON 0
@@ -38,9 +35,9 @@ namespace MobileGL::MG_Pipe {
 // TABLE 2 (CONTRACT-P5.md section 3, R-7): the four ownership classes, one per field, plus
 // the seven sticky forwards' own rows. Included HERE rather than from MG_Pipe/MGPipe.h with
 // gen_pipe.py's seven outputs, deliberately: MGPipe.h is in the PULL build's include closure
-// and G1 admits no symbol motion there, while this header is reached only through
-// PipeInputsSwitch.h's MOBILEGL_PIPE_PUSH arm. It is also exactly the header the poison check
-// below and the server's verb stamp both already see.
+// and G1 admitted no symbol motion there (until P13 retired the pull build), while this header is
+// what the backends include directly. It is also exactly the header the poison check below and the
+// server's verb stamp both already see.
 #include <MG_Pipe/generated/PipeFieldOwnership.inc>
 
     // PipeInputs.cpp. The poison Fatal with the verb's name ("<none>" before the first
@@ -49,32 +46,13 @@ namespace MobileGL::MG_Pipe {
     [[noreturn]] void MGPipeInputPoisonFatalForVerb(MGPipeInputField field, MGPipeVerb verb);
     // kMGPipeVerbNames[verb], or "<none>" for kVerbCount (no verb has been filled yet).
     const char* MGPipeVerbName(MGPipeVerb verb);
-    // Name lookups for the runtime knobs (MOBILEGL_PIPE_VERIFY_CORRUPT names a field,
-    // MOBILEGL_PIPE_POISON_OMIT a Verb:Field pair). Empty on an unknown name.
-    Optional<MGPipeInputField> MGPipeFindInputField(const char* name);
-    Optional<MGPipeVerb> MGPipeFindVerb(const char* name);
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-    // ---- P5: the split arm of the read check (R-7.2, R-7.3) ------------------------------
-    //
-    // A stale read stops being one answer and becomes FOUR, keyed on the field's table-2 class
-    // - which is what turns the generated table from a document into a runtime mechanism:
-    //
-    //   RECORD-SUPPLIED / APPLIER-DERIVED  the server could answer it and did not: a real
-    //                                      defect. Fatal, exactly as today.
-    //   BARRIER-PULLED                     the server is reading the value the client's
-    //                                      residual fill left in gPipeInputs while the verb
-    //                                      barrier holds both threads apart (R-1). LEGAL, and
-    //                                      COUNTED: PipeStats::CallClass::ResidualPulls. Under
-    //                                      MOBILEGL_IPC_STRICT_ERRORS=1 it is Fatal instead.
-    //   FATAL                              no carrier and the reduced path never reads it.
-    //
-    // AND IT IS ARMED ONLY INSIDE A SERVER-STAMPED VERB (PipeInputs::ServerStampedVerb).
-    // A split BUILD running monolith transport - which is every unit and integration-gpu lane
-    // of build-split - has a client that fills and stamps all 63 fields at every verb, so a
-    // stale read there is the same defect it is in a verify build and gets the same Fatal.
-    // Without that condition the leniency would apply to lanes whose stamps are the client's,
-    // and 1842 unit cases would quietly stop being able to go red.
+    // The server-side read check (ARCHITECTURE.md §9.2.1). Inside a server-stamped verb
+    // (PipeInputs::ServerStampedVerb) a stale read is judged by the field's ownership class:
+    // RECORD_SUPPLIED or APPLIER_DERIVED is a role violation, FATAL aborts, and BARRIER_PULLED
+    // (no production row) inside the verb's class counts as a residual pull unless
+    // CountBarrierPull (PipeInputs.cpp) aborts it. Outside such a verb every stale read is the
+    // plain poison Fatal, because there the client stamped every field itself.
     void MGPipeInputUnfreshRead(MGPipeInputField field, MGPipeVerb verb, Bool serverStamped);
     // The same decision for an accessor that takes an argument the table narrows on
     // (kMGPipeFieldArgumentOwnership). Called BEFORE the freshness test, because the narrowed
@@ -88,37 +66,26 @@ namespace MobileGL::MG_Pipe {
     // from either counting the same read twice or - worse, because the field's own class would
     // not be BARRIER-PULLED - aborting a read the argument row had just declared legal.
     Bool MGPipeInputArgumentRead(MGPipeInputField field, Uint32 arg0, MGPipeVerb verb, Bool serverStamped);
-#endif
 
     // The read-side poison check, on every non-forwarded accessor. Under MOBILEGL_PIPE_POISON
     // a read of a field whose stamp is older than the current verb serial is
     // Fatal{UnmigratedPipeInput, "Field@Verb"}; otherwise the accessor is a plain load.
 #if MOBILEGL_PIPE_POISON
-#if MOBILEGL_BUILD_DISAGGREGATED
 #define MGP_INPUT_CHECK(Field)                                                                                         \
     do {                                                                                                               \
-        if ((m_serverStampedVerb && ::MobileGL::MG_Pipe::MGPipeFieldOwnershipOf(Field) ==                            \
-                                      ::MobileGL::MG_Pipe::MGPipeFieldOwnership::kFatal) ||                           \
+        if ((m_serverStampedVerb && ::MobileGL::MG_Pipe::MGPipeFieldOwnershipOf(Field) ==                              \
+                                        ::MobileGL::MG_Pipe::MGPipeFieldOwnership::kFatal) ||                          \
             !::MobileGL::MG_Pipe::MGPipeInputFieldIsFresh(m_filled, (Field))) {                                        \
             ::MobileGL::MG_Pipe::MGPipeInputUnfreshRead((Field), m_currentVerb, m_serverStampedVerb);                  \
         }                                                                                                              \
     } while (0)
 #define MGP_INPUT_CHECK_ARG(Field, Arg0)                                                                               \
     do {                                                                                                               \
-        if (!::MobileGL::MG_Pipe::MGPipeInputArgumentRead((Field), static_cast<Uint32>(Arg0), m_currentVerb,            \
+        if (!::MobileGL::MG_Pipe::MGPipeInputArgumentRead((Field), static_cast<Uint32>(Arg0), m_currentVerb,           \
                                                           m_serverStampedVerb)) {                                      \
             MGP_INPUT_CHECK(Field);                                                                                    \
         }                                                                                                              \
     } while (0)
-#else
-#define MGP_INPUT_CHECK(Field)                                                                                         \
-    do {                                                                                                               \
-        if (!::MobileGL::MG_Pipe::MGPipeInputFieldIsFresh(m_filled, (Field))) {                                        \
-            ::MobileGL::MG_Pipe::MGPipeInputPoisonFatalForVerb((Field), m_currentVerb);                                \
-        }                                                                                                              \
-    } while (0)
-#define MGP_INPUT_CHECK_ARG(Field, Arg0) MGP_INPUT_CHECK(Field)
-#endif
 #else
 #define MGP_INPUT_CHECK(Field) ((void)0)
 #define MGP_INPUT_CHECK_ARG(Field, Arg0) ((void)0)
@@ -209,25 +176,14 @@ namespace MobileGL::MG_Pipe {
     static_assert(kMGPipeForwardedFieldCount == kMGPipeInputStickyFieldCount,
                   "the forwarded (F-class) fields and the sticky fields of PipeFields.def are the same seven rows");
 
-    // The block the backends read instead of GLContext (ARCHITECTURE.md 9.2 phase A, P1 brief
-    // D4). One struct, three storage classes, and every accessor keeps the NAME, PARAMETERS
-    // and RETURN TYPE of its GLContext counterpart (MG_State/GLState/Core.h) so the strangler
-    // sed is type-neutral:
-    //
-    //   V (value)            copied out of GLContext at fill time by calling the same accessor;
-    //                        no derivation logic is re-implemented here, which is what keeps the
-    //                        copy semantically identical by construction.
-    //   O (object reference) a SharedPtr copy, or a raw pointer to the live GLContext-owned
-    //                        slot/array for the accessors that return a non-const reference into
-    //                        the context. Identity is what phase C turns into a handle.
-    //   F (forwarded)        argument-keyed lookups and reverse-channel calls, defined out of
-    //                        line in MG_Impl/Pipe/PipeFill.cpp (the client side, where the live
-    //                        context may be spelled). Sticky: stamped once by the first fill that
-    //                        sees a live context.
-    //
-    // Every non-forwarded accessor is MGP_INPUT_CHECK (poison) -> MGP_INPUT_VERIFY_READ
-    // (compare-at-read) -> the storage. Both macros expand to nothing when their switch is
-    // off, so a plain MOBILEGL_PIPE_PUSH build's accessor is a load.
+    // The block the backends read instead of GLContext (ARCHITECTURE.md §9.2). Each accessor
+    // keeps the name, parameters and return type of its GLContext counterpart (Core.h).
+    //   V (value)    copied from GLContext at fill time through the same accessor, so no
+    //                derivation is re-implemented here.
+    //   O (object)   a SharedPtr copy, or a raw pointer into a GLContext-owned slot or array.
+    //   F (forward)  argument-keyed lookups and reverse-channel calls, defined in PipeFill.cpp
+    //                (MG_Impl/Pipe); sticky, stamped by the first fill that sees a live context.
+    // Other accessors run MGP_INPUT_CHECK then MGP_INPUT_VERIFY_READ; both compile away when off.
     struct PipeInputs {
         using GLContext = MG_State::GLState::GLContext;
         using BufferObject = MG_State::GLState::BufferObject;
@@ -256,37 +212,24 @@ namespace MobileGL::MG_Pipe {
         };
 
         // ---- identity / liveness (not fields) ----
-        // Whether a live GLContext exists. Forwarded (PipeFill.cpp): under push MGB_CTX_LIVE
+        // Whether a live GLContext exists. Forwarded (PipeFill.cpp): under push gPipeInputs
         // must be true as soon as a context exists, fill or no fill, which is what today's
         // null-context guards test.
         Bool IsLive() const;
-        // The live GLContext's address at the last fill; serves MGB_CTX_IDENTITY.
+        // The live GLContext's address at the last fill; serves gPipeInputs.
         const void* ContextIdentity() const { return m_contextIdentity; }
         // The verb of the last fill, kVerbCount before the first one.
         MGPipeVerb CurrentVerb() const { return m_currentVerb; }
 #if MOBILEGL_PIPE_POISON
         const MGPipeFilledState& FilledState() const { return m_filled; }
 #endif
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // TRUE between the server's verb-boundary stamp and whoever clears it. It is the
-        // arming condition of the whole split read path: only inside a server-stamped verb is
-        // a BARRIER-PULLED read counted rather than Fatal, and only there is a sticky forward
-        // a residual pull rather than an ordinary monolith call. A split build running
-        // monolith transport never sets it, which is why build-split's unit and integration
-        // cases behave exactly as a verify build's do.
-        //
-        // CLEARING IT IS THE APPLIER'S JOB AND NOT THE CLIENT'S, even though the client also
-        // does it. MGPipeValidateForVerb and MGPipeLeaveVerb both call
-        // MGPipeServerClearVerbBoundary, which is sufficient for inproc, where both roles share
-        // one process and one gPipeInputs - and misleading for P6, where MG_Impl is not in the
-        // server at all. There this flag would latch TRUE for the life of the server after the
-        // first stamp, every later read anywhere would be judged against the last verb's mask,
-        // and MGPipeStickyForwardPull would stop being a no-op outside a verb - so
-        // InvalidateCompileEnv reached from a later context's backend initialisation, the exact
-        // case the sticky exemption was written for, would be counted and, under strict, would
-        // abort. So: PipeApplier clears on leaving the applier. Not optional.
+        // True between the server's verb-boundary stamp and the applier clearing it. Only inside
+        // such a verb is a BARRIER_PULLED read counted rather than Fatal, and only there is a
+        // sticky forward a residual pull. PipeApplier::LeaveApplier must clear it after every
+        // record: a server process has no client half to do it, so the flag would stay set and
+        // later reads (InvalidateCompileEnv during another context's backend initialization)
+        // would be judged against the last verb's mask.
         Bool ServerStampedVerb() const { return m_serverStampedVerb; }
-#endif
 
         // ---- V: values ----
         Int GetActiveTextureUnit() const {
@@ -440,12 +383,13 @@ namespace MobileGL::MG_Pipe {
         }
         // THE ONE FIELD TABLE 2 NARROWS BY ARGUMENT. m_pixelStore[2] is one array indexed by
         // this accessor's own argument, exactly as m_bufferBindingSlot[15] is indexed by a
-        // BufferTarget, and Coverage.def:62-69 already rules that such a field stays ONE row.
+        // BufferTarget, and Coverage.def's GetBufferBindingSlot row already rules that such a field stays ONE row.
         // Only [0] (pack) has a carrier - set_pixel_pack_state, which the applier writes
-        // (PipeApply.cpp:1373) - so the field is APPLIER-DERIVED and the UNPACK half is FATAL:
-        // every MGB_CTX->GetPixelStoreParameters site in the tree passes false
-        // (DirectGLES.cpp:7924, :9399, :10893, :11272, Utils.cpp:2302,
-        // VulkanRenderer.cpp:10980), and PipeFill.cpp's EmitPixelPackState says the same from
+        // (MGPipeApplySetPixelPackState) - so the field is APPLIER-DERIVED and the UNPACK half is FATAL:
+        // every gPipeInputs->GetPixelStoreParameters site in the tree passes false
+        // (DirectGLES.cpp's PackStateFromContext, StoreReadbackRowsToClient and ReadPixels, Utils.cpp's
+        // ClientReadback::StoreClientRows, RecordVerbSink::ReadBoundFramebufferTight and
+        // VulkanRenderer::ReadDepthStencilImageToClient), and PipeFill.cpp's EmitPixelPackState says the same from
         // the other side: "nothing on the far side of the boundary reads unpack state".
         PixelStoreParameters GetPixelStoreParameters(Bool isUnpack) const {
             MGP_INPUT_CHECK_ARG(MGPipeInputField::GetPixelStoreParameters, isUnpack ? 1u : 0u);
@@ -492,9 +436,7 @@ namespace MobileGL::MG_Pipe {
         Uint64 GetSamplingResolutionGeneration() const {
             MGP_INPUT_CHECK(MGPipeInputField::GetSamplingResolutionGeneration);
             MGP_INPUT_VERIFY_READ(MGPipeInputField::GetSamplingResolutionGeneration, 0, 0);
-#if MOBILEGL_BUILD_DISAGGREGATED
             if (m_serverStampedVerb) return MGPipeApplierTextureShutterSerial();
-#endif
             return m_samplingResolutionGeneration;
         }
         const IntVec4& GetScissorBox() const {
@@ -510,21 +452,17 @@ namespace MobileGL::MG_Pipe {
         Uint64 GetTextureBindGeneration() const {
             MGP_INPUT_CHECK(MGPipeInputField::GetTextureBindGeneration);
             MGP_INPUT_VERIFY_READ(MGPipeInputField::GetTextureBindGeneration, 0, 0);
-#if MOBILEGL_BUILD_DISAGGREGATED
             // See GetSamplingResolutionGeneration: the server answers from its own Serial.
             if (m_serverStampedVerb) return MGPipeApplierTextureShutterSerial();
-#endif
             return m_textureBindGeneration;
         }
         Uint64 GetTextureContextId() const {
             MGP_INPUT_CHECK(MGPipeInputField::GetTextureContextId);
             MGP_INPUT_VERIFY_READ(MGPipeInputField::GetTextureContextId, 0, 0);
-#if MOBILEGL_BUILD_DISAGGREGATED
             // A context IDENTITY rather than a generation: stable within the served context,
             // moved by every MGPipeApplierReset - which is all the backends' per-context memo
             // keys ask of it.
             if (m_serverStampedVerb) return MGPipeApplierContextSerial();
-#endif
             return m_textureContextId;
         }
         Uint64 GetTransformFeedbackCapturedVertices() const {
@@ -684,7 +622,7 @@ namespace MobileGL::MG_Pipe {
         // them with handle tables and callbacks.
         // They carry no MGP_INPUT_CHECK / MGP_INPUT_VERIFY_READ (the declared exception to
         // P1 brief D4's "every accessor body"): a forward is a live call, not a stored value,
-        // and InvalidateCompileEnv is reached from backend initialisation before any verb has
+        // and InvalidateCompileEnv is reached from backend initialization before any verb has
         // filled, where a check would be Fatal{...@<none>} on every start. Their sticky stamp
         // is therefore consulted by no accessor; the tests pin it through
         // MGPipeInputFieldIsFresh directly.
@@ -748,13 +686,17 @@ namespace MobileGL::MG_Pipe {
         // ---- identity ----
         const void* m_contextIdentity = nullptr;
         Bool m_live = false;
+        // MGPipeServerSetContextLive's flag. In the block, not in a process global, because the
+        // in-process display server runs several sessions at once and each has its own served
+        // context: one session's teardown or eglMakeCurrent(NO_CONTEXT) must not mark a
+        // neighbor's context dead mid-frame (P14; the per-thread block resolution below is
+        // what makes this the calling session's).
+        Bool m_serverContextLive = false;
         MGPipeVerb m_currentVerb = MGPipeVerb::kVerbCount;
 #if MOBILEGL_PIPE_POISON
         MGPipeFilledState m_filled{};
 #endif
-#if MOBILEGL_BUILD_DISAGGREGATED
         Bool m_serverStampedVerb = false;
-#endif
 
         // ---- V ----
         Int m_activeTextureUnit = 0;
@@ -810,6 +752,11 @@ namespace MobileGL::MG_Pipe {
         BindingSlot<BufferObject>* m_bufferBindingSlot[kBufferTargetCount]{};
         BindingSlotRange1D<BufferObject>* m_bufferBindingPointBase[kBufferTargetCount]{};
         BindingSlot<FramebufferObject>* m_framebufferBindingSlot[kFramebufferTargetCount]{};
+        // The context the three address tables above were taken from: they point into that
+        // context's fixed binding storage, so they change only when the context does.
+        const void* m_bufferBindingSlotContext = nullptr;
+        const void* m_bufferBindingPointContext = nullptr;
+        const void* m_framebufferBindingSlotContext = nullptr;
         ImageTextureBinding* m_imageTextureBindingBase = nullptr;
         SharedPtr<ProgramObject> m_programForDispatch;
         SharedPtr<ProgramObject> m_programForDraw;
@@ -817,47 +764,65 @@ namespace MobileGL::MG_Pipe {
         TextureUnit* m_textureUnitBase = nullptr;
     };
 
-    // The single global the backends read through MGB_CTX (ARCHITECTURE.md 9.2). An inline
-    // variable: no .cpp is needed for the definition.
-    //
-    // LEAK-AT-EXIT STORAGE, and it is the same rule Init.cpp and GlobalObjects.cpp state for
-    // pGLContext and pActiveBackendObject: "a process that exits without eglTerminate simply
-    // leaks the global singletons to the OS instead of running destructors during static
-    // teardown". This block breaks that rule if it is a value, because its O-class members
-    // are SharedPtrs to FRONTEND objects: a VertexArrayObject that the application deleted
-    // while it was bound has its last reference here, and destroying this block from
-    // __run_exit_handlers therefore runs ~VertexArrayObject -> ~BufferObject at exit. Those
-    // destructors are not exit-safe and cannot be made so - they reach the client's slot
-    // allocator, the resource tracker, the vertex-input emitter, the applier AND, through
-    // MGPipeApplyResourceDestroy, the backend's own twin tables, deferred-release queue,
-    // buffer pool and driver entry points, every one of which is either already destroyed or
-    // about to be. So the reference is never dropped: nothing here can start such a chain.
-    // A live context releases these SharedPtrs the ordinary way, at the fill point.
-    // (P3a; the exit-time heap corruption this closes is p3a-results/exit-order-v1.md.)
-    inline PipeInputs& gPipeInputs = *new PipeInputs();
+    // The process-wide block, used by every thread outside a served session (see gPipeInputs
+    // below). Deliberately leaked at exit, like pGLContext and pActiveBackendObject: its O-class
+    // members can hold the last reference to frontend objects (a deleted but still bound VAO),
+    // and destroying them from exit handlers would reach the slot allocator, emitters, applier
+    // and backend twin tables after they are gone. A live context releases these references at
+    // the fill point.
+    inline PipeInputs& gPipeInputsDefault = *new PipeInputs();
+
+    // ============================================================================
+    // Which block `gPipeInputs` names
+    // ============================================================================
+    // Each served session applies on its own thread, so gPipeInputs resolves per thread through
+    // g_pipeInputsThreadResolver, installed once by the server's session registry (null in a
+    // client: every thread gets gPipeInputsDefault). The slot is a constant-initialized pointer
+    // (no TLS init call per access) bound at first use, so a thread enters its session's scope
+    // first: the control thread before the Hello, the apply thread in ServerLoop::ApplyThreadMain.
+    using PipeInputsThreadResolver = PipeInputs* (*)();
+    inline PipeInputsThreadResolver g_pipeInputsThreadResolver = nullptr;
+
+    inline PipeInputs& MGPipeServerInputsForCallingThread() {
+        const PipeInputsThreadResolver resolve = g_pipeInputsThreadResolver;
+        if (resolve != nullptr) {
+            if (PipeInputs* const block = resolve()) return *block;
+        }
+        return gPipeInputsDefault;
+    }
+
+    class PipeInputsThreadSlot {
+    public:
+        constexpr PipeInputsThreadSlot() = default;
+        PipeInputsThreadSlot(const PipeInputsThreadSlot&) = delete;
+        PipeInputsThreadSlot& operator=(const PipeInputsThreadSlot&) = delete;
+        // The block's address is `&*gPipeInputs`; the slot's own address names nothing.
+        void operator&() const = delete;
+
+        PipeInputs& Get() {
+            PipeInputs* bound = m_bound;
+            if (bound == nullptr) [[unlikely]]
+                bound = m_bound = &MGPipeServerInputsForCallingThread();
+            return *bound;
+        }
+        PipeInputs* operator->() { return &Get(); }
+        PipeInputs& operator*() { return Get(); }
+        operator PipeInputs&() { return Get(); }
+
+    private:
+        PipeInputs* m_bound = nullptr;
+    };
+    inline constinit thread_local PipeInputsThreadSlot gPipeInputs;
 
 #if MOBILEGL_BUILD_DISAGGREGATED
     // ============================================================================
-    // P5f (f1), P5F-WIRE-COMPLETENESS.md §4: THE DUAL-BLOCK REHEARSAL
+    // The client block (MOBILEGL_IPC_ROLE_SPLIT_STATE)
     // ============================================================================
-    //
-    // One gPipeInputs served both roles because the verb barrier (R-1) made "the client filled
-    // it" and "the server is reading it" mutually exclusive in TIME on the same object. The
-    // rehearsal removes the same-object half of that sentence: under
-    // MOBILEGL_IPC_ROLE_SPLIT_STATE=1 the client's residual fill writes the CLIENT block below
-    // and the backend/applier keep reading gPipeInputs, which is the SERVER block. Every path
-    // that worked only because the two were one object - a BARRIER-PULLED field, a sticky
-    // forward's read of the fill side's stamps - then has no value to read, and the read
-    // becomes a NAMED Fatal{UnmigratedPipeInput, "<field>@<verb>"} (CountBarrierPull's
-    // dual-block arm, PipeInputs.cpp) instead of a silent cross-role answer.
-    //
-    // THE READ SIDE'S SPELLING DOES NOT MOVE. gPipeInputs remains the server-role block, so the
-    // 379 MGB_CTX sites and PipeApply.cpp's applier writes are untouched; the only new spelling
-    // is on the fill side (MG_Impl/Pipe/PipeFill.cpp), which asks MGPipeClientInputs(). Under
-    // monolith transport - every unit and integration-gpu lane of a split build - the selection
-    // folds back to the single shared block and behaviour is byte-for-byte the old one.
-    //
-    // Same leak-at-exit storage as gPipeInputs above, for the same reason.
+    // With the knob on and a real transport, the client's residual fill writes this block
+    // (MGPipeClientInputs) while the applier and backend read gPipeInputs, the server block; a
+    // read that relied on one shared object then aborts by name (CountBarrierPull) instead of
+    // returning a cross-role value. Otherwise both roles use the one shared block. Leaked at
+    // exit like gPipeInputsDefault.
     inline PipeInputs& gPipeInputsClientBlock = *new PipeInputs();
 
     // PipeInputs.cpp. Whether the REHEARSAL is armed: the knob AND a real transport (and not
@@ -906,9 +871,15 @@ namespace MobileGL::MG_Pipe {
     void MGPipeSetApplyThreadProbe(Bool (*probe)());
     void MGPipeSetSessionLive(Bool live);
 #else
-    inline constexpr Bool MGPipeServerArm() { return false; }
-    inline constexpr Bool MGPipeSessionLive() { return false; }
-    inline constexpr Bool MGPipeBlocksAreDistinct() { return false; }
+    inline constexpr Bool MGPipeServerArm() {
+        return false;
+    }
+    inline constexpr Bool MGPipeSessionLive() {
+        return false;
+    }
+    inline constexpr Bool MGPipeBlocksAreDistinct() {
+        return false;
+    }
     // Setters too: a caller guarded only at its own site would still need these to LINK.
     inline void MGPipeSetServerProcessRole(Bool) {}
     inline void MGPipeSetApplyThreadProbe(Bool (*)()) {}
@@ -930,7 +901,7 @@ namespace MobileGL::MG_Pipe {
     // from MGPipeApplierContextSerial() - the server's own served-context clock, which is what
     // moves when the served context does. Without it the server block's ContextIdentity() would
     // stay nullptr, and DirectGLES' fb-slot memo cache compares identity FIRST (a nullptr
-    // against its own nullptr initialiser reads as a hit and hands out a null slot): an
+    // against its own nullptr initializer reads as a hit and hands out a null slot): an
     // unnamed crash where the rehearsal exists to produce a named one. A no-op with the
     // rehearsal off, so the client's per-verb SetIdentity keeps owning the shared block there.
     void MGPipeServerBlockNoteIdentity();
@@ -945,12 +916,24 @@ namespace MobileGL::MG_Pipe {
     // earlier session relied on. Apply thread only.
     void MGPipeServerSetOwnedWindow(const void* window);
     const void* MGPipeServerOwnedWindow();
+    // That window's extent as the display last reported it (ServerLoop sets it from ServerDisplay with the
+    // lease and on every resize; 0x0 with no lease). The ONE size a backend publishes for it: a surface's own
+    // query can still answer the buffer before the resize. False while unknown. Apply thread only.
+    void MGPipeServerSetOwnedWindowExtent(Uint32 width, Uint32 height);
+    Bool MGPipeServerOwnedWindowExtent(Uint32* width, Uint32* height);
 #else
     // The push-without-transport build has one role and one block, so the fill side's spelling
     // folds onto gPipeInputs and PipeFill.cpp reads identically in both build flavours. An
     // inline that no caller in such a build ever has a reason to call twice - the disaggregated
     // arm above is the real one.
-    inline PipeInputs& MGPipeClientInputs() { return gPipeInputs; }
+    inline PipeInputs& MGPipeClientInputs() {
+        return gPipeInputs;
+    }
+    // P13 W5: one block, no client-role stamp to withdraw - and no server role to be on.
+    inline void MGPipeClientClearVerbBoundary() {}
+    inline constexpr Bool MGPipeServerArm() {
+        return false;
+    }
 #endif
 
     // Every field has storage or is forwarded, and nothing else.
@@ -961,54 +944,14 @@ namespace MobileGL::MG_Pipe {
     // The docs budget ~20 KB; the block is a few KB.
     static_assert(sizeof(PipeInputs) < 20 * 1024, "PipeInputs outgrew its budget");
 
-#if MOBILEGL_BUILD_DISAGGREGATED
     // ============================================================================
-    // P5: the server-side verb stamp, and the counter that sizes what it leaves behind
+    // The server-side verb stamp
     // ============================================================================
-    //
-    // THE PREREQUISITE NOBODY ELSE OWNS (CONTRACT-P5.md section 3). Nothing stamps the poison
-    // generations on the applier side today and that is deliberate (see MGPipeApplyAccess'
-    // comment above: a stamp is the filler's statement, not the applier's). Under split the
-    // filler is in the other role, so without this every FilledGen[] would stay 0,
-    // MGPipeInputFieldIsFresh would answer false for EVERYTHING, and a purely server-side read
-    // would abort on the first field inside SyncRenderState - before any interesting case.
-    //
-    // THE RULE, in three lines, and the third one is the load-bearing one:
-    //
-    //   1. bump CurrentVerbSerial and set the verb, so a Fatal names it instead of "<none>";
-    //   2. stamp every RECORD-SUPPLIED and APPLIER-DERIVED field with the new serial - those
-    //      are exactly the fields the records this verb carried can answer;
-    //   3. ZERO every BARRIER-PULLED and FATAL field's stamp.
-    //
-    // (3) is what makes the instrumentation real. The client's residual fill stamps ALL 63
-    // fields at its own verb boundary (PipeFill.cpp step 4), so without the zeroing every
-    // field would read fresh on the server, `rsp` would be identically 0, and the gate would
-    // be decoration - the precise "an inproc implementation proves nothing" failure R-2
-    // exists to prevent. Zeroing also cancels the sticky exemption for free: generated/
-    // PipeFilled.inc tests "never filled" BEFORE it tests sticky, so gen == 0 wins.
-    //
-    // The value a BARRIER-PULLED read then gets is still the client's residual fill's, and it
-    // is still CORRECT - because the verb barrier (R-1) leaves exactly one of the two threads
-    // runnable. That is the debt, not a bug; `rsp` is its size.
-    //
-    // v1 calls this from Server/PipeApplier::StampVerbBoundary. MGPipeVerbForWireOp maps the
-    // record's op onto a verb and answers kVerbCount for an op that is not verb-shaped, which
-    // is the case the applier must NOT stamp on: a set_dynamic_state between two draws is not
-    // a new verb, and stamping there would retire the previous verb's answers early.
-    //
-    // TWO THINGS THE CALLER INHERITS AND SHOULD NOT REDISCOVER:
-    //
-    //   (a) The records BETWEEN two boundaries apply under the earlier boundary's stamp - its
-    //       serial, its class mask and its verb NAME. That is correct today because every
-    //       MGPipeApply* entry point touches gPipeInputs through MGPipeApplyAccess, which
-    //       carries no MGP_INPUT_CHECK; the day one of them calls back into the backend, its
-    //       reads will be judged against a verb they do not belong to.
-    //   (b) The verb a draw record stamps is MGPipeVerb::DrawArrays for ALL TWENTY draw verbs.
-    //       The class mask is right (FillPoints.def puts all twenty in kDraw) and the NAME in a
-    //       Fatal is not: a glDrawElements that aborts will say "@DrawArrays". draw_vbo carries
-    //       no verb id, so fixing it means either a field on the record or a second argument
-    //       here; it is cosmetic for the verdict and misleading for the reader, and it belongs
-    //       with whatever phase widens draw_vbo to the multi-draw family (P8).
+    // Called by PipeApplier::StampVerbBoundary for each op MGPipeVerbForWireOp maps to a verb.
+    // Bumps CurrentVerbSerial, sets the verb, stamps the RECORD_SUPPLIED and APPLIER_DERIVED
+    // fields in the verb's class and zeroes every other stamp; without the zeroing every read
+    // would look fresh, since the client's fill stamped all fields. Records between boundaries
+    // apply under the earlier stamp; all draws stamp as DrawArrays (ARCHITECTURE.md §9.2.1).
     void MGPipeServerStampVerbBoundary(MGPipeVerb verb);
     // MANDATORY for the applier when it leaves the verb. The client's own MGPipeValidateForVerb
     // and MGPipeLeaveVerb call it too, which is enough for inproc and NOT enough for a spawned
@@ -1023,9 +966,7 @@ namespace MobileGL::MG_Pipe {
     // PLAIN, NOT ATOMIC, AND THAT IS THE SAME RULING TABLE 3 MAKES FOR gPipeInputS ITSELF
     // (CONTRACT-P5.md section 4): the verb barrier leaves at most one of {GL thread, apply
     // thread} runnable, so there is one writer at any instant. This counter, m_serverStampedVerb
-    // and FilledGen[] all rest on that and on nothing else - so MOBILEGL_IPC_VERB_BARRIER=0,
-    // R-1's negative control, is a data race on all three as well as the correctness failure it
-    // is there to show. It is expected to be red; it is not expected to be meaningful.
+    // and FilledGen[] all rest on that and on nothing else.
     Uint64 MGPipeResidualPullCount();
     void MGPipeResetResidualPullCountForTesting();
 
@@ -1036,7 +977,6 @@ namespace MobileGL::MG_Pipe {
     // object or write into the frontend. This is what puts them in `rsp` and, under
     // MOBILEGL_IPC_STRICT_ERRORS=1, makes them Fatal like any other BARRIER-PULLED row.
     void MGPipeStickyForwardPull(MGPipeInputField field);
-#endif
 
 #if MOBILEGL_PIPE_VERIFY
     // PipeInputs.cpp. Per-field equality for the entry compare (P1 brief D8): V by value
@@ -1057,6 +997,13 @@ namespace MobileGL::MG_Pipe {
     // dereferenced, the snapshot is only ever compared). Returns false for a forwarded field,
     // which has nothing to corrupt.
     Bool MGPipeApplyVerifyCorruption(PipeInputs& snapshot, MGPipeInputField field);
+    // PipeInputs.cpp. Name lookups for MOBILEGL_PIPE_VERIFY_CORRUPT (a field) and
+    // MGPipeSetPoisonOmission (a verb and a field). Empty on an unknown name.
+    Optional<MGPipeInputField> MGPipeFindInputField(const char* name);
+    Optional<MGPipeVerb> MGPipeFindVerb(const char* name);
+    // PipeInputs.cpp. Negative control B's server half, armed by MGPipeSetPoisonOmission: the
+    // server's verb stamp withholds the stamp of `field` at `verb` too.
+    void MGPipeServerSetPoisonOmission(MGPipeVerb verb, MGPipeInputField field);
     // PipeFill.cpp. Writes the MOBILEGL_PIPE_VERIFY_FATAL=0 summary line ("N divergence(s)
     // survived") NOW, while the role's log file is still open. MobileGL::Destroy calls it right
     // before MG_Util::Debug::Close(): the line used to come from a namespace-scope static's

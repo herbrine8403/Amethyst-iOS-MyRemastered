@@ -37,7 +37,7 @@ namespace {
     // The capability block is a process-global the backend fills in at init; restore whatever
     // was there so ordering between this suite and any other that touches it cannot matter.
     struct ScopedGLESCapabilitiesOverride {
-        ScopedGLESCapabilitiesOverride(): saved(g_GLESCapabilities) {}
+        ScopedGLESCapabilitiesOverride() : saved(g_GLESCapabilities) {}
         ~ScopedGLESCapabilitiesOverride() { g_GLESCapabilities = saved; }
         ScopedGLESCapabilitiesOverride(const ScopedGLESCapabilitiesOverride&) = delete;
         ScopedGLESCapabilitiesOverride& operator=(const ScopedGLESCapabilitiesOverride&) = delete;
@@ -80,8 +80,7 @@ TEST(BaseInstanceInjectionGate, DriverWithVertexStorageBlocksGetsTheIndirectView
     g_GLESCapabilities.MaxShaderStorageBufferBindings = 13;
     g_GLESCapabilities.MaxVertexShaderStorageBlocks = 1;
 
-    const String rewritten =
-        PromoteDrawParameterGlobalsToUniforms(kLoweredBaseInstanceVertexShader, GL_VERTEX_SHADER);
+    const String rewritten = PromoteDrawParameterGlobalsToUniforms(kLoweredBaseInstanceVertexShader, GL_VERTEX_SHADER);
 
     EXPECT_TRUE(Contains(rewritten, "layout(std430, binding = 12) readonly buffer mg_IndirectParams"));
     EXPECT_TRUE(Contains(rewritten, "uniform highp int mg_BaseInstanceWordIndex;"));
@@ -99,8 +98,7 @@ TEST(BaseInstanceInjectionGate, DriverWithoutVertexStorageBlocksDeclaresNoBlockA
     g_GLESCapabilities.MaxShaderStorageBufferBindings = 13;
     g_GLESCapabilities.MaxVertexShaderStorageBlocks = 0;
 
-    const String rewritten =
-        PromoteDrawParameterGlobalsToUniforms(kLoweredBaseInstanceVertexShader, GL_VERTEX_SHADER);
+    const String rewritten = PromoteDrawParameterGlobalsToUniforms(kLoweredBaseInstanceVertexShader, GL_VERTEX_SHADER);
 
     EXPECT_FALSE(Contains(rewritten, "mg_IndirectParams")) << rewritten;
     EXPECT_FALSE(Contains(rewritten, "buffer"));
@@ -118,8 +116,7 @@ TEST(BaseInstanceInjectionGate, WithoutTheBlockBaseInstanceFallsBackToThePlainUn
     g_GLESCapabilities.MaxShaderStorageBufferBindings = 13;
     g_GLESCapabilities.MaxVertexShaderStorageBlocks = 0;
 
-    const String rewritten =
-        PromoteDrawParameterGlobalsToUniforms(kLoweredBaseInstanceVertexShader, GL_VERTEX_SHADER);
+    const String rewritten = PromoteDrawParameterGlobalsToUniforms(kLoweredBaseInstanceVertexShader, GL_VERTEX_SHADER);
 
     EXPECT_TRUE(Contains(rewritten, "uniform highp int mg_BaseInstance;")) << rewritten;
     EXPECT_TRUE(Contains(rewritten, "#define mg_BaseInstanceLowered (mg_BaseInstance)")) << rewritten;
@@ -127,21 +124,84 @@ TEST(BaseInstanceInjectionGate, WithoutTheBlockBaseInstanceFallsBackToThePlainUn
     EXPECT_FALSE(Contains(rewritten, "highp int mg_BaseInstanceLowered;\n"));
 }
 
-// On a driver that both leaks baseInstance into gl_InstanceID and has no vertex storage block,
-// the rebase has nothing to subtract. Subtracting the uniform instead would remove the base
-// twice from every non-indirect draw, which is worse than not rebasing at all.
-TEST(BaseInstanceInjectionGate, WithoutTheBlockInstanceIdRebaseCollapsesToIdentity) {
+// A driver that both adds baseInstance to gl_InstanceID and has no vertex storage block (a
+// Mali-G1-Ultra is one) cannot read the command buffer, and mg_BaseInstance is no substitute:
+// it is non-zero on direct baseInstance draws, where gl_InstanceID is already zero-based, so
+// subtracting it would remove the base twice there. The rebase takes its own uniform, which
+// only the native indirect executors write.
+TEST(BaseInstanceInjectionGate, WithoutTheBlockInstanceIdRebasesByItsOwnUniform) {
     const ScopedGLESCapabilitiesOverride capsGuard;
     g_GLESCapabilities.IndirectDrawInstanceIdIncludesBaseInstance = true;
     g_GLESCapabilities.MaxShaderStorageBufferBindings = 13;
     g_GLESCapabilities.MaxVertexShaderStorageBlocks = 0;
 
-    const String rewritten =
-        PromoteDrawParameterGlobalsToUniforms(kLoweredBaseInstanceVertexShader, GL_VERTEX_SHADER);
+    const String rewritten = PromoteDrawParameterGlobalsToUniforms(kLoweredBaseInstanceVertexShader, GL_VERTEX_SHADER);
 
-    EXPECT_TRUE(Contains(rewritten, "#define mg_ZeroBasedInstanceID gl_InstanceID")) << rewritten;
-    EXPECT_FALSE(Contains(rewritten, "gl_InstanceID - ("));
+    EXPECT_TRUE(Contains(rewritten, "uniform highp int mg_InstanceIDBias;")) << rewritten;
+    EXPECT_TRUE(Contains(rewritten, "#define mg_ZeroBasedInstanceID (gl_InstanceID - mg_InstanceIDBias)")) << rewritten;
+    EXPECT_TRUE(Contains(rewritten, "int instance = mg_ZeroBasedInstanceID + mg_BaseInstanceLowered;")) << rewritten;
+    EXPECT_TRUE(Contains(rewritten, "#define mg_BaseInstanceLowered (mg_BaseInstance)")) << rewritten;
+    EXPECT_FALSE(Contains(rewritten, "gl_InstanceID - mg_BaseInstance)"));
     EXPECT_FALSE(Contains(rewritten, "mg_indirectWords"));
+}
+
+// The command-buffer rebase is reached only through the gl_BaseInstance declaration, so a
+// shader that reads gl_InstanceID alone needs the uniform on every leaking driver, with or
+// without vertex storage blocks. It declares no block and leaves the word index alone.
+TEST(BaseInstanceInjectionGate, InstanceIdWithoutBaseInstanceRebasesByTheUniform) {
+    const String source = R"(#version 310 es
+#extension GL_EXT_shader_io_blocks : require
+layout(location = 0) in vec4 position;
+void main() {
+    gl_Position = position + vec4(float(gl_InstanceID));
+}
+)";
+    for (const int vertexStorageBlocks : {0, 4}) {
+        const ScopedGLESCapabilitiesOverride capsGuard;
+        g_GLESCapabilities.IndirectDrawInstanceIdIncludesBaseInstance = true;
+        g_GLESCapabilities.MaxShaderStorageBufferBindings = 13;
+        g_GLESCapabilities.MaxVertexShaderStorageBlocks = vertexStorageBlocks;
+
+        const String rewritten = PromoteDrawParameterGlobalsToUniforms(source, GL_VERTEX_SHADER);
+
+        // After the directives, which have to precede every other token, and before the use.
+        EXPECT_TRUE(Contains(rewritten, "#extension GL_EXT_shader_io_blocks : require\n"
+                                        "uniform highp int mg_InstanceIDBias;\n"
+                                        "#define mg_ZeroBasedInstanceID (gl_InstanceID - mg_InstanceIDBias)\n"))
+            << rewritten;
+        EXPECT_TRUE(Contains(rewritten, "vec4(float(mg_ZeroBasedInstanceID))")) << rewritten;
+        EXPECT_FALSE(Contains(rewritten, "mg_IndirectParams")) << rewritten;
+        EXPECT_FALSE(Contains(rewritten, "mg_BaseInstanceWordIndex")) << rewritten;
+    }
+}
+
+// A conforming driver keeps gl_InstanceID zero-based by itself; nothing may be rewritten or
+// declared, or every instanced program would carry a uniform and lose the one-call multi-draw.
+TEST(BaseInstanceInjectionGate, InstanceIdIsLeftAloneOnAConformingDriver) {
+    const ScopedGLESCapabilitiesOverride capsGuard;
+    g_GLESCapabilities.IndirectDrawInstanceIdIncludesBaseInstance = false;
+    g_GLESCapabilities.MaxVertexShaderStorageBlocks = 0;
+    const String source = "#version 310 es\nvoid main() { gl_Position = vec4(float(gl_InstanceID)); }\n";
+
+    EXPECT_EQ(PromoteDrawParameterGlobalsToUniforms(source, GL_VERTEX_SHADER), source);
+}
+
+// The declaration must not land inside a conditional block of the preamble, where a false
+// condition would remove it while the body still uses the define.
+TEST(BaseInstanceInjectionGate, InstanceIdUniformIsDeclaredOutsideConditionalDirectives) {
+    const ScopedGLESCapabilitiesOverride capsGuard;
+    g_GLESCapabilities.IndirectDrawInstanceIdIncludesBaseInstance = true;
+    const String source = R"(#version 310 es
+#ifdef GL_EXT_shader_io_blocks
+#extension GL_EXT_shader_io_blocks : enable
+#endif
+precision highp float;
+void main() { gl_Position = vec4(float(gl_InstanceID)); }
+)";
+
+    const String rewritten = PromoteDrawParameterGlobalsToUniforms(source, GL_VERTEX_SHADER);
+
+    EXPECT_TRUE(Contains(rewritten, "#endif\nuniform highp int mg_InstanceIDBias;\n")) << rewritten;
 }
 
 // The gate is scoped to the block, not to the whole pass: mg_DrawID and mg_BaseVertex are plain

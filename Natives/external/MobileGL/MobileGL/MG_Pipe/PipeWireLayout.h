@@ -1,3 +1,11 @@
+// MobileGL - MobileGL/MG_Pipe/PipeWireLayout.h
+// Copyright (c) 2025-2026 MobileGL-Dev
+// Licensed under the GNU Lesser General Public License v3.0:
+//   https://www.gnu.org/licenses/gpl-3.0.txt
+//   https://www.gnu.org/licenses/lgpl-3.0.txt
+// SPDX-License-Identifier: LGPL-3.0-only
+// End of Source File Header
+
 // MobileGL - P6.5 wire compatibility facts. Generated member coverage is checked by gen_pipe.py.
 #pragma once
 #include "MGPipe.h"
@@ -31,13 +39,15 @@ namespace MobileGL::MG_Pipe {
         }
         return hash;
     }
-    inline constexpr Uint64 kMGPipeWireMemberLayoutDigest = WireMemberLayoutDigest(
-        kMGPipeWireLayoutMembers, sizeof(kMGPipeWireLayoutMembers) / sizeof(WireLayoutMember));
+    inline constexpr Uint64 kMGPipeWireMemberLayoutDigest =
+        WireMemberLayoutDigest(kMGPipeWireLayoutMembers, sizeof(kMGPipeWireLayoutMembers) / sizeof(WireLayoutMember));
     // Bump when a fixed-layout pipe carrier keeps its bytes but changes their meaning. The
     // mutable-level extent carrier reuses BufOffset/BufSize only on named image respecifies.
-    inline constexpr Uint32 kMGPipeResourceRespecifyExtentCarrierRevision = 1;
+    // 2 (P14): bind_vertex_elements re-applies the array's kept vertex-buffer and index
+    // bindings (PipeApply.h, MGPipeVertexElementsRecord), which a revision-1 peer would not.
+    inline constexpr Uint32 kMGPipeResourceRespecifyExtentCarrierRevision = 2;
 
-    constexpr Uint64 WireCatalogueDigest() {
+    constexpr Uint64 WireCatalogDigest() {
         Uint64 hash = 1469598103934665603ull;
         for (const auto& call : kMGPipeWireCallLayouts) {
             WireMixName(hash, call.Name);
@@ -48,11 +58,12 @@ namespace MobileGL::MG_Pipe {
         }
         return hash;
     }
-    inline constexpr Uint64 kMGPipeWireCatalogueDigest = WireCatalogueDigest();
+    inline constexpr Uint64 kMGPipeWireCatalogDigest = WireCatalogDigest();
     constexpr Uint64 WireRenderStateDigest() {
         Uint64 hash = 1469598103934665603ull;
         WireMixNumber(hash, kMGPipeRenderStateChunkTableVersion);
-        for (SizeT boundary : kMGPipeRenderStateChunkBoundaries) WireMixNumber(hash, boundary);
+        for (SizeT boundary : kMGPipeRenderStateChunkBoundaries)
+            WireMixNumber(hash, boundary);
         return hash;
     }
 } // namespace MobileGL::MG_Pipe

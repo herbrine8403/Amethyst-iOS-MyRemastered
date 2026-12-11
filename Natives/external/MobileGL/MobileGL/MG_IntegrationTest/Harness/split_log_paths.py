@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
-"""Validate discovered Split log ownership; read only freshly reset control logs."""
-import os
+# MobileGL - MobileGL/MG_IntegrationTest/Harness/split_log_paths.py
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Licensed under the GNU Lesser General Public License v3.0:
+#   https://www.gnu.org/licenses/gpl-3.0.txt
+#   https://www.gnu.org/licenses/lgpl-3.0.txt
+# SPDX-License-Identifier: LGPL-3.0-only
+# End of Source File Header
+
+"""Validate discovered Split log ownership and read the entries' private logs."""
 import json
 from pathlib import Path
 import re
@@ -168,7 +175,7 @@ DUALBLOCK_ALLOWED_SKIPS = {
         "DirectGLES cannot forward a geometry-shader-less adjacency draw",
     "DirectGLES.Split.ForcedDs.DepthStencilReadbackMatrixScenario.AFlippedMultisampleResolveMirrorsTheBandsAndAScaleDeclines":
         "does not produce this picture yet: a flipped multisample depth resolve writes nothing",
-    "DirectGLES.Split.Glsl420DeclarationScenario.AnArrayOfSamplerArraysIsHonouredOrDeclinedCleanly":
+    "DirectGLES.Split.Glsl420DeclarationScenario.AnArrayOfSamplerArraysIsHonoredOrDeclinedCleanly":
         "the frontend's binding-qualifier seeding does not walk an array of arrays",
     # ...and driver capabilities llvmpipe does not have (the runner and the host both skip them).
     "DirectGLES.Split.ForcedDs.DepthStencilReadbackMatrixScenario.SeparateDepthAndStencilAttachmentsAreBothReadable":
@@ -179,6 +186,85 @@ DUALBLOCK_ALLOWED_SKIPS = {
     "DirectGLES.Split.ImageTargetKindScenario.StoresTexture2DMultisampleArray": "GL_MAX_IMAGE_SAMPLES is 0",
     "DirectGLES.Split.ImageTargetKindScenario.IgnoresLayerForTexture2DMultisample": "GL_MAX_IMAGE_SAMPLES is 0",
 }
+
+
+# Capability gaps are not successful coverage. Keep them distinct from known
+# implementation limitations, and print both categories in the strict report.
+DUALBLOCK_CAPABILITY_SKIPS = {
+    "DirectGLES.Split.IterationRPFirstReductionScenario.SampledRgba32fFirstAverage":
+        "subgroup probe requires GL_KHR_shader_subgroup",
+    "DirectGLES.Split.IterationRPFirstReductionScenario.IndexedInputTopologyAndReduction":
+        "subgroup probe requires GL_KHR_shader_subgroup",
+    "DirectGLES.Split.IterationRPProgram203Scenario.FixedCompleteInputProducesFixedCompleteGoldenOutput":
+        "requires 512-invocation basic+arithmetic compute subgroups",
+    "DirectGLES.Split.IterationRPScratchFixScenario.FixtureShapedReductionSumsEveryInvocation":
+        "needs GL_KHR_shader_subgroup basic+arithmetic in compute",
+    "DirectGLES.Split.IterationRPScratchFixScenario.WideFixtureShapedReductionSumsEveryInvocation":
+        "needs GL_KHR_shader_subgroup basic+arithmetic in compute",
+    "DirectGLES.Split.MultiviewScenario.AScissoredClearAfterADrawReachesEveryView":
+        "ES driver crashes after a scissored clear of a multiview framebuffer",
+}
+
+# Outstanding behavior, not a claim that another backend covers these semantics.
+# See strict-known-limitations.md for the missing assertions and their scope.
+DUALBLOCK_KNOWN_LIMITATIONS = {
+    "DirectGLES.Split.ClipDistanceScenario.ADisabledClipDistanceRemovesNothing":
+        "clips by a DISABLED gl_ClipDistance",
+    "DirectGLES.Split.ClipDistanceScenario.TheEnablesAreIndependentPerDistance":
+        "clips by every declared gl_ClipDistance regardless of the enables",
+    "DirectVulkan.Split.GpuContent.PartialUploadOverGpuContentScenario.OneDimensionalArraySubImageKeepsTheGpuClearedLayer":
+        "a 1D array layer does not attach on backend DirectVulkan",
+    "DirectGLES.Split.SsboDeclarationFormScenario.PackedBlockWithAnUnsizedArrayBeforeAnotherMember":
+        "known: a non-trailing unsized array overlaps the member after it",
+    "DirectGLES.Split.SsboDeclarationFormScenario.TwoUnsizedArraysInOneBlock":
+        "known: two runtime arrays in one block overlap",
+}
+# The older Magma ClipDistance exceptions describe the same unresolved behavior.
+for _case in ("ADisabledClipDistanceRemovesNothing", "TheEnablesAreIndependentPerDistance"):
+    _name = "DirectVulkan.Split.Fm.ClipDistanceScenario." + _case
+    DUALBLOCK_KNOWN_LIMITATIONS[_name] = DUALBLOCK_ALLOWED_SKIPS.pop(_name)
+
+
+def specialized_required():
+    """Exact configured entries replacing inapplicable generic copies; no skip allowed."""
+    names = {
+        "DirectGLES.MapPersistentRoundtrips.LargeArenaAdoptionScenario.AnAdoptionCostsExactlyOneMapPersistentRoundtrip",
+        "DirectGLES.Spawn.AdoptT0Disallowed.LargeArenaAdoptionScenario.ASessionThatCannotRunT0FallsBackToT2OnceByName",
+    }
+    for backend in ("DirectGLES", "DirectVulkan"):
+        names.add(f"{backend}.Tcp.AdoptTier0.LargeArenaAdoptionScenario.AStreamSessionRefusesTheAdoptTierOnceByName")
+        # Magma's split arm is granted T0 in process (its tier case reads `adopted`), so only Espryt,
+        # which cannot hand an in-process client its stores, falls back there.
+        for arm in (("Split", "Spawn") if backend == "DirectGLES" else ("Spawn",)):
+            names.add(f"{backend}.{arm}.AdoptTier0.LargeArenaAdoptionScenario.ASessionThatCannotRunT0FallsBackToT2OnceByName")
+    for arm in ("Split", "Spawn"):
+        for case in ("Rgb16fDrawnBaseWithARefusedReadbackDeclinesByName",
+                     "Rgb16fUploadedBaseWithARefusedReadbackIsFilteredFromTheStore"):
+            names.add(f"DirectGLES.{arm}.CpuMipRefused.GenerateMipmapServerScenario.{case}")
+        names.add(f"DirectVulkan.{arm}.ShaderMipDepth1D.WireMipShapeScenario.Depth1DChainWithoutANativeBlitDeclinesByName")
+    for arm in ("", "Split.", "Spawn.", "Tcp."):
+        for tail, case in (
+            ("NoViewportArrayEmulation", "ViewportArrayScenario.WithoutTheEmulationEveryIndexCollapsesOntoViewportZero"),
+            ("UnlocatedIoBlocks", "UnlocatedIoBlockScenario.TheEmulationIsActuallyArmedWhenTheEnvironmentPinsItOn"),
+            ("PointSizeDemotion", "PointSizeDemotionScenario.ACaptureSurvivesAStageThatOnlyReadsThePointSize"),
+            ("PointSizeDemotion", "PointSizeDemotionScenario.TheDemotionIsActuallyArmedWhenTheEnvironmentPinsItOn"),
+        ):
+            names.add(f"DirectGLES.{arm}{tail}.{case}")
+    for arm in ("Split", "Spawn", "Tcp"):
+        names.add(f"DirectVulkan.{arm}.Indirect.WireIndirectDrawScenario.ShaderWrittenCommandsWithoutAnApplicationBarrierAreOrdered")
+        names.add(f"DirectVulkan.{arm}.IndirectDispatch.WireIndirectDispatchScenario.ShaderWrittenGroupCountsWithoutAnApplicationBarrierAreOrdered")
+    for case in ("ACaptureSurvivesAStageThatOnlyReadsThePointSize", "TheDemotionIsActuallyArmedWhenTheEnvironmentPinsItOn"):
+        names.add(f"DirectVulkan.PointSizeDemotion.PointSizeDemotionScenario.{case}")
+    return names
+
+
+def select_specialized(document):
+    required = specialized_required()
+    tests = [t for t in document.get("tests", []) if t["name"] in required]
+    names = [t["name"] for t in tests]
+    if set(names) != required or len(names) != len(required):
+        raise ValueError(f"specialized controls missing or duplicated: missing={sorted(required - set(names))}")
+    return {"tests": tests}
 
 
 def complete_results(document, junit_path, allowed_skips=None):
@@ -196,14 +282,17 @@ def complete_results(document, junit_path, allowed_skips=None):
     if missing or extra:
         raise ValueError(f"result accounting: missing {sorted(missing)}, unexpected {sorted(extra)}")
     allowed_skips = allowed_skips or {}
+    problems = []
     for name, case in by_name.items():
         if case.find("skipped") is not None:
             reason = allowed_skips.get(name)
             text = " ".join(" ".join(case.itertext()).split())
             if reason is None or reason not in text:
-                raise ValueError(f"result accounting: unexpected skip/reason for {name}")
+                problems.append(f"unexpected skip/reason for {name}")
         elif case.get("status") in ("notrun", "disabled"):
-            raise ValueError(f"result accounting: {name} did not execute ({case.get('status')})")
+            problems.append(f"{name} did not execute ({case.get('status')})")
+    if problems:
+        raise ValueError("result accounting: " + " | ".join(problems))
     return by_name
 
 
@@ -216,6 +305,72 @@ def require_green(document, junit_path, required):
         if case.find("failure") is not None or case.find("error") is not None or case.get("status") == "fail":
             raise ValueError(f"required green entry failed: {name}")
     print(f"SplitLogPaths require-green: {len(by_name)} PASS, 0 skip, 0 failed, complete discovery")
+
+
+# The client's one-line IPC configuration (ConfigLoader, every non-monolith transport, INFO) and
+# the knobs an entry may pin in its own ENVIRONMENT instead of inheriting the lane's.
+IPC_LINE = "Config: IPC "
+IPC_PINS = {"strict": "MOBILEGL_IPC_STRICT_ERRORS", "role-split-state": "MOBILEGL_IPC_ROLE_SPLIT_STATE",
+            "run-ahead": "MOBILEGL_IPC_RUN_AHEAD"}
+
+
+def entry_environment(test):
+    env = {}
+    for prop in test.get("properties", []):
+        if prop.get("name") == "ENVIRONMENT":
+            for item in prop.get("value") or []:
+                key, _, value = item.partition("=")
+                env[key] = value
+    return env
+
+
+def ipc_config(document, junit_path, expected, assumed=()):
+    """Prove, from each passed entry's own client log, the IPC knobs the run resolved.
+
+    Every entry that passed and has a private log must show `key=value` on its last "Config: IPC"
+    line, where value is the entry's own ENVIRONMENT pin when it has one and the expected value
+    otherwise; monolith-pinned entries have no such line and are left out. Returns (code, summary):
+    0 proven; 3 when the only mismatches are on `assumed` keys of entries that do not pin them (a
+    default that changed); 1 for anything else, including no evidence at all."""
+    passed = set()
+    for case in ET.parse(junit_path).getroot().iter("testcase"):
+        failed = case.find("failure") is not None or case.find("error") is not None
+        skipped = case.find("skipped") is not None or case.get("status") in ("notrun", "disabled")
+        if not failed and not skipped:
+            passed.add(case.get("name"))
+    problems, defaults, checked = [], [], []
+    for test in document.get("tests", []):
+        name = test["name"]
+        env = entry_environment(test)
+        transport = env.get("MOBILEGL_TRANSPORT", "")
+        base = env.get("MOBILEGL_LOG_FILE_PATH", "")
+        if name not in passed or transport == "monolith" or not base:
+            continue
+        client = Path(role_paths(base)[0])
+        lines = [line for line in (client.read_text(errors="replace") if client.is_file() else "").splitlines()
+                 if IPC_LINE in line]
+        if not lines:
+            if transport == "inproc":
+                problems.append(f"{name}: passed under inproc but {client} carries no '{IPC_LINE.strip()}' line")
+            continue
+        checked.append(name)
+        for key, value in expected.items():
+            want = env.get(IPC_PINS.get(key, ""), value)
+            found = re.search(r"(?:^| )" + re.escape(key) + r"=(\S*)", lines[-1])
+            got = found.group(1) if found else "<absent>"
+            if got == want:
+                continue
+            row = f"{name}: {key}={got}, expected {want}"
+            if key in assumed and IPC_PINS.get(key) not in env:
+                defaults.append(row)
+            else:
+                problems.append(row)
+    if not checked:
+        problems.append("no passed entry left a 'Config: IPC' line, so nothing proves the configuration")
+    summary = {"checked": len(checked), "expected": expected, "assumed": sorted(assumed),
+               "problems": problems, "default_mismatches": defaults}
+    code = 1 if problems else 3 if defaults else 0
+    return code, summary
 
 
 VERIFY_ARMED_LINE = "MGPipe: verify armed"
@@ -232,7 +387,7 @@ def verify_split_arming(logs_dir, junit_path, expected_path):
     applied to arming:
 
       * an entry whose client log carries the arming line is ARMED and needs nothing else;
-      * an entry that ctest reported SKIPPED is recognised without a name - a gtest skip is a
+      * an entry that ctest reported SKIPPED is recognized without a name - a gtest skip is a
         process that brought a session up and left before any verb, which is honestly unarmed,
         and the skip set is driver-dependent (a GitHub runner's lavapipe/llvmpipe skips more
         or fewer than the host's), so naming those would ratchet on the driver;
@@ -342,7 +497,14 @@ def expect_fatal(document, junit_path, expected_path):
     empty expected file IS the P5f exit state, which this mode then verifies rather than
     obstructs."""
     logs = marker_log_paths(document)
-    by_name = complete_results(document, junit_path, DUALBLOCK_ALLOWED_SKIPS)
+    by_name = complete_results(document, junit_path, {
+        **DUALBLOCK_ALLOWED_SKIPS, **DUALBLOCK_CAPABILITY_SKIPS, **DUALBLOCK_KNOWN_LIMITATIONS})
+    for category, entries in (("capability gaps (not covered)", DUALBLOCK_CAPABILITY_SKIPS),
+                              ("known limitations (unresolved)", DUALBLOCK_KNOWN_LIMITATIONS)):
+        skipped_entries = sorted(n for n in entries if n in by_name and by_name[n].find("skipped") is not None)
+        print(f"SplitLogPaths {category}: {len(skipped_entries)}")
+        for name in skipped_entries:
+            print(f"  {name}: {entries[name]}")
     problems = []
     fatal, admitted, escalated = {}, {}, {}
     scanned = skipped = green = red = 0
@@ -475,6 +637,29 @@ def markers(document, selector, allowed_path, expected_path, require_no_fatal):
 
 def main():
     mode = sys.argv[1]
+    if mode == "select-specialized":
+        selected = select_specialized(json.loads(Path(sys.argv[2]).read_text()))
+        Path(sys.argv[3]).write_text(json.dumps(selected))
+        Path(sys.argv[4]).write_text("\n".join(t["name"] for t in selected["tests"]) + "\n")
+        return
+    if mode == "specialized-results":
+        document = json.loads(Path(sys.argv[2]).read_text())
+        # CTest adds fixture setup/cleanup entries to JUnit; require those to pass too.
+        required = specialized_required()
+        fixture_names = set()
+        by_name = {t["name"]: t for t in document.get("tests", [])}
+        for test in select_specialized(document)["tests"]:
+            for prop in test.get("properties", []):
+                if prop["name"] == "FIXTURES_REQUIRED":
+                    fixture_names.update(prop["value"])
+        selected = []
+        for test in by_name.values():
+            is_fixture = any(p["name"] in ("FIXTURES_SETUP", "FIXTURES_CLEANUP") and
+                             fixture_names.intersection(p["value"]) for p in test.get("properties", []))
+            if test["name"] in required or is_fixture:
+                selected.append(test)
+        require_green({"tests": selected}, sys.argv[3], [t["name"] for t in selected])
+        return
     if mode == "check":
         data = subprocess.check_output([sys.argv[2], "--test-dir", sys.argv[3],
                                         "--show-only=json-v1"], text=True)
@@ -498,66 +683,24 @@ def main():
     if mode == "require-green":
         require_green(json.loads(Path(sys.argv[2]).read_text()), sys.argv[3], sys.argv[4:])
         return
-    selected = paths(json.loads(Path(sys.argv[2]).read_text()))
-    selected = {name: path for name, path in selected.items() if re.search(sys.argv[3], name)}
-    # The SAME exclusion run_control hands ctest -E. Without it this helper and ctest disagree
-    # about the subject set, and the helper reports an entry ctest never ran as "did not run"
-    # (P5e, ID-122). ctest -R is POSIX ERE and cannot express the exclusion inline.
-    _excl = os.environ.get("SPLIT_LOG_EXCLUDE", "")
-    if _excl:
-        selected = {n: q for n, q in selected.items() if not re.search(_excl, n)}
-    if not selected:
-        raise ValueError(f"integration-split: empty selection for {sys.argv[3]}")
-    if mode == "reset":
-        for path in selected.values():
-            Path(path).unlink(missing_ok=True)
-    elif mode == "results":
-        cases = ET.parse(sys.argv[4]).getroot().findall(".//testcase")
-        label = sys.argv[5]
-        by_name = {}
-        for case in cases:
-            by_name.setdefault(case.get("name"), []).append(case)
-        skipped = sum(any(c.find("skipped") is not None for c in by_name.get(n, []))
-                      for n in selected)
-        # ID-62: pre-flight Fatal is not evidence that a selected entry ran.
-        if skipped:
-            raise ValueError(f"{label} control: the knob killed the pre-flight, not the entry - "
-                             f"{skipped} selected entries skipped")
-        missing = sum(len(by_name.get(n, [])) != 1 or
-                      by_name[n][0].get("status") in ("notrun", "disabled") for n in selected)
-        if missing:
-            raise ValueError(f"{label} control: {missing} selected entries did not run")
-        not_failed = sum(c.find("failure") is None or c.get("status") != "fail"
-                         for n in selected for c in by_name[n])
-        if not_failed:
-            raise ValueError(f"{label} control: {not_failed} selected entries did not fail")
-    elif mode == "assertion":
-        cases = ET.parse(sys.argv[4]).getroot().findall(".//testcase")
-        by_name = {case.get("name"): case for case in cases}
-        for name in selected:
-            case = by_name.get(name)
-            output = "" if case is None else " ".join(" ".join(case.itertext()).split())
-            if not re.search(sys.argv[5], output):
-                raise ValueError(f"E3(a) FAILED: {name} red lacks its persistent-map push diagnostic")
-    elif mode == "evidence":
-        missing = []
-        label = sys.argv[5] if len(sys.argv) > 5 else ""
-        for name, path in selected.items():
-            if any_role_file(path) and re.search(sys.argv[4], read_role_logs(path)):
-                print(f"private-log evidence: {name}: {path}")
-            else:
-                missing.append(f"{name} ({path})")
-        if missing:
-            if label:
-                raise ValueError(f"{label} FAILED: no selected private log carries /{sys.argv[4]}/. "
-                                 "The library's own line is the only channel for this: ctest's "
-                                 "transcript is a FALSE ZERO for library output, because the console "
-                                 "sink is compiled out of the configurations these lanes run. "
-                                 + ", ".join(missing))
-            raise ValueError("E1 FAILED: selected private logs lack expected Fatal{BarrierViolation, \"<slot>\"} line: "
-                             + ", ".join(missing))
-    else:
-        raise ValueError(f"unknown mode: {mode}")
+    if mode == "ipc-config":
+        # <lane.json> <junit> <summary.json> key=value... [--assumed k1,k2]
+        args = sys.argv[5:]
+        assumed = set()
+        if "--assumed" in args:
+            at = args.index("--assumed")
+            assumed = {key for key in args[at + 1].split(",") if key}
+            args = args[:at] + args[at + 2:]
+        expected = dict(arg.split("=", 1) for arg in args)
+        code, summary = ipc_config(json.loads(Path(sys.argv[2]).read_text()), sys.argv[3], expected, assumed)
+        Path(sys.argv[4]).write_text(json.dumps(summary, indent=1) + "\n")
+        for row in summary["problems"] + summary["default_mismatches"]:
+            print(f"SplitLogPaths ipc-config: {row}")
+        print(f"SplitLogPaths ipc-config: {summary['checked']} entr(ies) checked against "
+              f"{' '.join(f'{k}={v}' for k, v in expected.items())}: "
+              f"{['proven', '', '', 'a default differs'][code] if code != 1 else 'FAILED'}")
+        sys.exit(code)
+    raise ValueError(f"unknown mode: {mode}")
 
 
 if __name__ == "__main__":

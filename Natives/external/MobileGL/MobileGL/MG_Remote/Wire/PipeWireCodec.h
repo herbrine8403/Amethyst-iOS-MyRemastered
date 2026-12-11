@@ -6,42 +6,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
-// G3: the MGPipe record codec. Owner: package w1.
-//
-// This header is the CONTRACT (MG_Remote/CONTRACT-P5.md) in C++ form; P5's c0 package wrote
-// it so the other seven could compile on day one against signatures that cannot then move
-// under them. Every body below is a named Fatal until w1 lands the real one.
-//
-// WHAT THIS LAYER IS, AND WHAT IT IS NOT
-//
-// It turns one MGPipe call into bytes in SEG_CMD (+ SEG_STAGE), and bytes back into ONE CALL
-// OF AN EXISTING MGPipeApply* FREE FUNCTION. It owns NO semantics: MG_Pipe/PipeApply.cpp is
-// not edited by this package, and a decoder arm that "handles" a record itself rather than
-// delegating is a review failure (R-4's rule, one level down).
-//
-// THE FIVE HONESTY RULES (R-2), because they are what make `inproc` worth running at all.
-// In the same address space every shortcut works: MGHostSpan::Ptr dereferences, a blobref
-// whose Offset is a host address resolves, and MGPipeApplyMapPersistent's return value is a
-// usable pointer. So the codec is held to the SPAWN rules even when it does not need to be:
-//   1. encoder writes MGHostSpan::Ptr == nullptr and points Seg/Offset at SEG_STAGE;
-//   2. encoder fills a real Seg, a real in-segment Offset and a NON-ZERO Size for every
-//      MGPBlobRef that carries content;
-//   3. decoder Fatal{ProtocolCorruption} on: Ptr != nullptr; a content record with
-//      Blob.Size == 0; Size != 0 with Seg == kSegNone; Offset + Size past the segment;
-//   4. MGPipeApplyMapPersistent returns nullptr under split (R-6; b1's half);
-//   5. with MOBILEGL_IPC_AUDIT=1 the server fills a retired record's SEG_STAGE bytes with
-//      0xDD, so an implementation that kept a pointer past apply reads 0xDD next frame.
-//
-// SEQ. The record ordinal IS the sequence number and IS the reply-slot id (R-3): there is no
-// per-record seq field on the wire (ARCHITECTURE.md:124) and no second id space. Seq is
-// 1-based so that 0 can mean "nothing encoded". A kRecPad wrap filler DOES NOT ADVANCE SEQ -
-// both sides must skip it before counting, or every ring wrap offsets the two sides'
-// numbering permanently and nothing checksums it (R-9, Ring.h's header).
+// The MGPipe record codec: one MGPipe call becomes a record in SEG_CMD (its blob bytes in
+// SEG_STAGE), and a decoded record becomes one call of an existing MGPipeApply* function. The
+// codec owns no semantics; a decoder arm must delegate, never handle a record itself. It follows
+// the cross-process rules even in one address space (ARCHITECTURE.md §4.2).
+// Seq is the record ordinal, 1-based (0 = nothing encoded), and also addresses the record's
+// reply; there is no seq field on the wire. A kRecPad wrap filler does not advance seq: both
+// sides skip it before counting, or their numbering drifts apart at every wrap, undetected.
 
 #pragma once
 #include <Includes.h>
 
 #include <MG_Pipe/MGPipe.h>
+#include <MG_Pipe/PipeVerbSink.h>
 
 #include "../Transport/Ring.h"
 #include "../Transport/Doorbell.h"
@@ -95,10 +72,23 @@ namespace MobileGL::MG_Remote::Wire {
         const void* Resolve(Uint32 seg, Uint64 offset, Uint64 size) const;
 
         // Points MG_Pipe::gMGPipeSegmentResolver at this table. Server role only; asserts if
-        // a resolver is already installed, because two roles racing on one inline variable is
-        // the failure this function exists to make loud.
+        // a DIFFERENT table is already installed ON THE CALLING THREAD, because one thread
+        // serving two sessions at once is the failure this function exists to make loud.
+        //
+        // P14 S2: THE TABLE IS PER THREAD, THE HOOK IS PER PROCESS. Several sessions in one
+        // process each have their own table and their own threads, so a second session's install
+        // is neither a race nor an error: it installs the one process-wide thunk (idempotent) and
+        // binds the calling thread to ITS table. g_processResolverTable stays as the fallback for
+        // a thread that bound nothing - the inproc one-process client+server shape, whose apply
+        // thread is created after the app thread's Accept and does not bind.
         void InstallProcessResolver();
+        // Unbinds the CALLING thread and clears the process-wide fallback. The hook itself stays
+        // installed: another session may still be live, and a null answer from a table-less thunk
+        // is exactly what a null hook answered.
         static void UninstallProcessResolver();
+        // P14 S2: binds the CALLING thread to this table (ThreadSessionScope's two calls).
+        void BindThreadResolver();
+        static void UnbindThreadResolver();
 
     private:
         Transport::ILink* m_link = nullptr;
@@ -122,35 +112,21 @@ namespace MobileGL::MG_Remote::Wire {
     Bool WireProtocolLatch(const char* what, const char* detail);
     Bool WireProtocolLatchAt(const char* what, Uint64 got, Uint64 expected);
 
-    // R-2.3 arms 1-4 over one record's blobref. Split only; a monolith emission is exempt by
-    // construction because it never reaches this layer.
-    //
-    // ARMS 3 AND 4 ONLY, PLUS ONE THIS FUNCTION HAD TO INVENT. A blobref is honest when it is
-    // EITHER fully declared - a real Seg, a non-zero Size and an Offset+Size inside that
-    // segment - OR fully absent, which is all three fields zero. The third shape, a Seg or an
-    // Offset with Size == 0, is neither, and it is the shape a monolith emitter produces
-    // today (Seg = None, Offset = a host address, Size = 0), so under split it has to be
-    // Fatal rather than "absent": a decoder that read it as absent would silently drop the
-    // bytes of every record an unconverted emitter sent.
-    //
-    // ARM 2 - "Blob.Size == 0 on a CONTENT record" - is NOT here and cannot be: whether a
-    // record carries content is a property of the record's OTHER fields (ChunkMask, the
-    // destination range, GlobalUboSize, the stage mask), which this signature does not see.
-    // RequireDeclaredBlob below is arm 2, and the decoder's per-op arm calls it exactly where
-    // the payload says content is implied.
-    //
-    // PH-1 (3): EVERY HONESTY ARM NOW ANSWERS. `true` = honest; `false` = a named fault latched
-    // (armed session child only - unarmed, the arm dies exactly as before and never returns
-    // false). A decode-path caller returns on false; an encoder-side caller may discard it.
-    Bool CheckBlobIsHonest(MG_Pipe::MGPWireOp op, const MG_Pipe::MGPBlobRef& blob,
-                           const SegmentTable& segments);
+    // Checks one record's blobref (split only; monolith emissions never reach this layer).
+    // Honest is fully declared (real Seg, non-zero Size, Offset+Size inside the segment) or fully
+    // absent (all zero). A Seg or Offset with Size == 0 is the monolith emitter's shape and is
+    // rejected, since reading it as absent would drop the record's bytes (ARCHITECTURE.md §4.2).
+    // "A content record needs a declared blob" depends on the payload's other fields, so that is
+    // RequireDeclaredBlob, called by the decoder where the payload implies content.
+    // Returns true when honest; false when a fault was latched (armed session child only;
+    // elsewhere the check does not return). Decode-path callers return on false.
+    Bool CheckBlobIsHonest(MG_Pipe::MGPWireOp op, const MG_Pipe::MGPBlobRef& blob, const SegmentTable& segments);
     // R-2.3 arm 2: the record's other fields say it carries content, so the blob must be
     // declared. Fatal on an absent blob, then CheckBlobIsHonest on a present one.
-    Bool RequireDeclaredBlob(MG_Pipe::MGPWireOp op, const MG_Pipe::MGPBlobRef& blob,
-                             const SegmentTable& segments);
-    // R-2.3 arms 1 and 3 for MGHostSpan. P5's reduced path should produce ZERO host spans
-    // (kCapNeedsHostIndexBytes / kCapNeedsHostUboBytes are both 0 in P5, table 0), so this
-    // firing at all is a finding, not just a corruption check.
+    Bool RequireDeclaredBlob(MG_Pipe::MGPWireOp op, const MG_Pipe::MGPBlobRef& blob, const SegmentTable& segments);
+    // R-2.3 arms 1 and 3 for MGHostSpan. Our client produces ZERO host spans
+    // (kCapNeedsHostIndexBytes / kCapNeedsHostUboBytes are RESERVED since P8-F, never set), so
+    // this firing at all is a finding, not just a corruption check.
     //
     // IT CANNOT DO ARM 4 - it has no segment table - so a span that names a real segment and a
     // run PAST THE END OF IT passes this function. Use the overload below on any path that has
@@ -167,37 +143,21 @@ namespace MobileGL::MG_Remote::Wire {
     // A legal segment run must also contain every index the draw will consume. Shared by
     // the encoder, decoder and sink so a direct sink call cannot bypass the extent gate.
     // PH-1 (3): answers like the arms above (false = latched).
-    Bool CheckDrawUserIndices(const MG_Pipe::MGPDrawInfo& info,
-                              const MG_Pipe::MGPDrawRange* ranges,
+    Bool CheckDrawUserIndices(const MG_Pipe::MGPDrawInfo& info, const MG_Pipe::MGPDrawRange* ranges,
                               const MG_Pipe::MGHostSpan& span);
 
-    // ---- one record's shape, computed ONCE and read by both sides ----------------------
-    //
-    // THE TAIL CROSS-CHECK LIVES HERE AND NOWHERE ELSE (BRIEF §5 w1, contract table 1 group
-    // B). MGP_WIRE_CHECK_BOUNDS only proves `size >= sizeof(MGPWireRec_X)` - IT CANNOT SEE
-    // THE TAIL - so a record declaring Count = 4000 while carrying 8 bytes passes it. The
-    // encoder computes this layout from the payload it is about to write and REFUSES a caller
-    // whose tails disagree; the decoder computes the same layout from the payload it just
-    // received and REFUSES a record whose MGPWireRecHeader::Size disagrees. Two readers, one
-    // arithmetic, so the two sides cannot drift.
-    //
-    // EVERY TAIL STARTS 8-BYTE ALIGNED WITHIN THE RECORD, and the encoder zero-fills the gap.
-    // Eight of the nine kVarTail rows are already aligned by construction (their payload and
-    // element sizes are multiples of 8); DrawVbo is not - MGPDrawRange is TWELVE bytes, so an
-    // odd NumDraws leaves the conditional MGHostSpan on a 4-byte boundary, and MGHostSpan
-    // holds a pointer and two Uint64s. P5 emits no host span at all, so this rule costs
-    // nothing now and is stated now because the phase that arms kDrawHasUserIndices would
-    // otherwise have to discover it as a misaligned load on a device.
-    // THREE TAILS AND NOT TWO SINCE P5e. set_program_bindings (opcode 80,
-    // MG_Remote/CONTRACT-P5E.md §1) carries the uniform-block bindings, the sampler units and
-    // the storage-override map as three arrays in three different index spaces, so the array
-    // that used to be exactly "the two-tail rows plus draw_vbo's conditional second" grew by
-    // one. Every loop over TailCount below already reads the count rather than the literal 2;
-    // what changed is the storage and the assembly.
+    // ---- one record's shape, computed once and read by both sides ----------------------
+    // MGP_WIRE_CHECK_BOUNDS only proves the payload fits, not the tails: a record declaring
+    // Count = 4000 with 8 tail bytes passes it. The encoder computes this layout from the payload
+    // and refuses tails that disagree; the decoder computes it from the received payload and
+    // refuses a record whose header Size disagrees. Every tail starts 8-byte aligned within the
+    // record (the encoder zero-fills the gap): MGPDrawRange is 12 bytes, so DrawVbo's second
+    // tail, an MGHostSpan, could otherwise land on a 4-byte boundary. set_program_bindings uses
+    // three tails, hence kMaxWireRecordTails.
     inline constexpr Uint32 kMaxWireRecordTails = 3;
 
     struct WireRecordLayout {
-        Uint64 PayloadBytes = 0;   // sizeof the op's payload struct
+        Uint64 PayloadBytes = 0;                            // sizeof the op's payload struct
         Uint64 TailOffset[kMaxWireRecordTails] = {0, 0, 0}; // from the START of the record,
                                                             // header included
         Uint64 TailBytes[kMaxWireRecordTails] = {0, 0, 0};
@@ -213,22 +173,17 @@ namespace MobileGL::MG_Remote::Wire {
 
     // `payload` must already be known to hold at least the op's payload struct - that is what
     // MGP_WIRE_CHECK_BOUNDS proves, and this function is only ever called after it. Returns
-    // false for an opcode outside the catalogue; a count past its own GL bound is Fatal,
+    // false for an opcode outside the catalog; a count past its own GL bound is Fatal,
     // because a decoder holding such a record has nothing safe left to do with it - and in an
     // armed session child (PH-1 (3)) that Fatal latches instead and this returns false too, which
     // is why the decoder asks the opcode question itself before calling.
     Bool MGPipeWireRecordLayout(MG_Pipe::MGPWireOp op, const void* payload, WireRecordLayout& out);
 
-    // The catalogue's own spelling of an opcode, for a Fatal line. Out of range is "<opcode>".
+    // The catalog's own spelling of an opcode, for a Fatal line. Out of range is "<opcode>".
     const char* WireOpName(MG_Pipe::MGPWireOp op);
 
-    // One tail array. Two of the rows carry two (SetShaderBuffers, SetStreamOutputTargets),
-    // DrawVbo carries a conditional second one and P5e's SetProgramBindings carries three,
-    // which is why EncodeRecord's one-tail form could not stay the only one.
-    struct WireTail {
-        const void* Bytes = nullptr;
-        Uint64 Size = 0;
-    };
+    // P13 W5: the tail is MG_Pipe's (PipeVerbSink.h) - the record arm's in-process port speaks it too.
+    using WireTail = ::MobileGL::MG_Pipe::MGPipeVerbTail;
 
     // ---- encoder -----------------------------------------------------------------------
     //
@@ -238,8 +193,8 @@ namespace MobileGL::MG_Remote::Wire {
     public:
         PipeWireEncoder() = default;
         PipeWireEncoder(Transport::ILink* link, SegmentTable* segments);
-        PipeWireEncoder(Transport::RingControl* control, Transport::RingProducer* cmd,
-                        Transport::RingProducer* stage, SegmentTable* segments);
+        PipeWireEncoder(Transport::RingControl* control, Transport::RingProducer* cmd, Transport::RingProducer* stage,
+                        SegmentTable* segments);
 
         Bool Valid() const;
 
@@ -273,29 +228,25 @@ namespace MobileGL::MG_Remote::Wire {
         // tail holds 8 bytes is Fatal HERE, on the producing side, rather than on a peer that
         // can only report a corrupt stream. That is the same arithmetic the decoder runs, so
         // the check is real rather than a restatement of the caller's own belief.
-        Uint64 EncodeRecord(MG_Pipe::MGPWireOp op, const void* payload, Uint64 payloadBytes,
-                            const WireTail* tails, Uint32 tailCount);
+        Uint64 EncodeRecord(MG_Pipe::MGPWireOp op, const void* payload, Uint64 payloadBytes, const WireTail* tails,
+                            Uint32 tailCount, Bool noReply = false);
 
-        // Releases every SEG_STAGE run named by a record the apply side has RETIRED
-        // (RingControl::retiredSeq, R-9, which this class only ever READS). Called from
-        // Publish() and whenever StageBytes runs short, so nothing outside this package has to
-        // remember to; the allocator reclaims behind retiredSeq and nothing else may
-        // (table 1's "retires" column, R-11).
-        //
-        // THE MARK IS HELD ON THIS SIDE, NOT ON THE WIRE. A record does not carry where its
-        // staged bytes end, so the encoder remembers {seq, stage cursor} per record and
-        // reclaims to the newest mark whose seq the server has retired. That is exact, needs
-        // no wire field, and does not depend on the verb barrier - so it keeps working when
-        // R-1's barrier retires family by family.
-        //
-        // SEG_STAGE'S CURSOR TRIPLE IN RingControl IS NOT USED BY EITHER SIDE IN P5, and this
-        // is the reason. Ring.h makes stageAppliedTail / stageRetiredTail CONSUMER-owned, the
-        // server never Pops the stage ring (the decoder resolves by offset), and a producer
-        // that wrote those cursors would be the very shape R-9 forbids one segment over. So
-        // the allocator below is entirely encoder-local and the triple is left at its
-        // InitRingControl values. **s1 must not attach a RingConsumer to
-        // RingCursorSet::Stage**: its m_localTail would never move, and PublishApplied /
-        // PublishRetired would then walk both cursors BACKWARDS under this allocator.
+        // `noReply` (P12) stamps Transport::kRecNoReply, which tells the server it may SKIP the
+        // answer for this record. IT IS NOT "the caller is not waiting" - that is `wantReply` on
+        // ClientSession::EmitAndWaitTails, and the two are deliberately different questions: the
+        // create window emits without waiting and READS the answer later, so its records must not
+        // carry this. Only a record whose answer nobody will ever read may set it, and the client
+        // is where that is known - the server cannot recover it from the opcode, because the same
+        // row answers both ways (set_texture_params waits for an unconfirmed object and does not
+        // for a confirmed one).
+
+        // Releases every SEG_STAGE run named by a record the apply side has retired
+        // (RingControl::retiredSeq, only read here). Called from Publish() and when StageBytes
+        // runs short; nothing else reclaims stage bytes. The encoder keeps a {seq, stage cursor}
+        // mark per record and reclaims to the newest retired mark, so no wire field is needed.
+        // RingControl's stage cursor triple is unused by both sides: never attach a RingConsumer
+        // to RingCursorSet::Stage. Its local tail would never move, so PublishApplied /
+        // PublishRetired would walk both cursors backwards under this allocator.
         void ReclaimStagedBytes();
         // Staged bytes not yet reclaimed. The number MOBILEGL_IPC_STAGE_MB has to cover.
         Uint64 StagedBytesInFlight() const;
@@ -332,27 +283,13 @@ namespace MobileGL::MG_Remote::Wire {
         // 0 when this encoder has no command ring (a default-constructed one).
         Uint64 MaxRecordBytesCap() const;
 
-        // ---- R-9's producer readings, and why they are three rather than one ---------------
-        //
-        // `CmdWraps()` counts SEG_CMD going ROUND: the number of times the producer's monotonic
-        // head crossed a multiple of the ring capacity and the byte area was reused from the
-        // start. It is what exit gate E3(e)'s small-ring lane asserts, because it is the one
-        // that is GUARANTEED once a workload writes more bytes than the ring holds, and
-        // therefore the one a lane can be red for not reaching.
-        //
-        // `CmdWrapPads()` counts the kRecPad fillers Reserve lays when a record would have
-        // STRADDLED that boundary. R-9's last clause - "a pad record does not advance seq, both
-        // sides must skip it and count again" - is about this one, and it is RECORDED rather
-        // than asserted: measured, a stream of clears and draws repeats at a stride that
-        // divides a power-of-two capacity exactly, so 1310824 bytes through a 1 MiB SEG_CMD
-        // produced one and a half trips round the ring and ZERO pads. A gate written against
-        // this number would have been red for the arithmetic of the record catalogue rather
-        // than for anything about the ring.
-        //
-        // `StageReclaimWaits()` counts allocations blocked on an outstanding retiredSeq
-        // after immediate reclamation still left insufficient space. Reclaiming bytes
-        // the consumer had already retired does not increment it. One allocation counts
-        // once even if it waits for several marks; this is staging, not command-ring pressure.
+        // ---- the producer's ring and staging counters --------------------------------------
+        // CmdWraps(): times the SEG_CMD head crossed a multiple of the ring capacity. Guaranteed
+        // once a workload writes more than the ring holds, so a test may assert it.
+        // CmdWrapPads(): kRecPad fillers laid when a record would straddle that boundary. Recorded,
+        // not asserted: a record stream whose stride divides the capacity wraps with zero pads.
+        // StageReclaimWaits(): allocations that had to wait for retiredSeq after reclaiming what
+        // was already retired; one per allocation, however many marks it waited for.
         Uint64 CmdWraps() const;
         Uint64 CmdWrapPads() const;
         Uint64 StageReclaimWaits() const;
@@ -362,16 +299,17 @@ namespace MobileGL::MG_Remote::Wire {
         void SetStageRetirementDoorbell(Transport::Doorbell* bell) { m_stageRetirementBell = bell; }
         using CancellationHook = Bool (*)(void* self);
         void SetCancellationState(const std::atomic<bool>* lost, CancellationHook hook, void* self) {
-            m_sessionLost = lost; m_cancellationHook = hook; m_cancellationSelf = self;
+            m_sessionLost = lost;
+            m_cancellationHook = hook;
+            m_cancellationSelf = self;
         }
         // The fast check is used on encode; the doorbell probe only runs while
         // staging or at an unsuccessful wait boundary.
-        Bool Cancelled() const {
-            return m_cancelled || (m_sessionLost && m_sessionLost->load(std::memory_order_acquire));
+        Bool Canceled() const {
+            return m_canceled || (m_sessionLost && m_sessionLost->load(std::memory_order_acquire));
         }
         Bool CheckCancellation();
         void SetStageWaitTimeoutMs(Uint32 timeoutMs) { m_stageWaitTimeoutMs = timeoutMs; }
-
 
         // P5e (ra, CONTRACT-P5E §2.6): THE STAGE BELL IS A CLIENT WAIT, so it has to drain the
         // reverse channel like every other one. The encoder cannot drain it itself - SEG_EVENT
@@ -435,7 +373,7 @@ namespace MobileGL::MG_Remote::Wire {
         const std::atomic<bool>* m_sessionLost = nullptr;
         CancellationHook m_cancellationHook = nullptr;
         void* m_cancellationSelf = nullptr;
-        Bool m_cancelled = false;
+        Bool m_canceled = false;
         Uint32 m_stageWaitTimeoutMs = 120000;
 
         // P5e (ra): the session's event drain, called around the stage-bell park (§2.6).
@@ -451,205 +389,18 @@ namespace MobileGL::MG_Remote::Wire {
 
     // ---- decoder -----------------------------------------------------------------------
 
-    // Where a kReplySlot answer goes. Declared HERE and not in Server/ so the codec does not
-    // depend on the server session: the decoder's job ends at "produce the answer bytes".
-    //
-    // The slot is addressed seq % slots and the server writes the seq back into the slot
-    // header for self-check (table 0's slot header row). Status: 0 = OK, 1 = DECLINED,
-    // 2 = ERROR. DECLINED IS A REAL ANSWER, not a failure - it is how MapPersistent says
-    // nullptr (R-6) and how the four Bool acceptance entry points say false (R-5).
-    class ReplySink {
-    public:
-        virtual ~ReplySink() = default;
-        static constexpr Int32 kStatusOk = 0;
-        static constexpr Int32 kStatusDeclined = 1;
-        static constexpr Int32 kStatusError = 2;
-        virtual void PostReply(Uint64 seq, Int32 status, const void* bytes, Uint64 size) = 0;
-    };
-
-    // ---- the verb sink: the five rows with no MGPipeApply* to delegate to ---------------
-    //
-    // The decoder owns NO semantics, so every arm ends in an existing MGPipeApply* free
-    // function - except five, and they are exactly contract §7's class B: Clear (57), Blit
-    // (56), ReadPixels (58), DrawVbo (59) and Present (67). Those are GLFunctionsTable VERBS.
-    // MG_Pipe has no applier for any of them (the 37 MGPipeApply* entry points are the object
-    // and state families), so for these five P5 writes the first consumer as well as the first
-    // producer - and the consumer is the SERVER'S backend call, which is v1's, not the codec's.
-    //
-    // So the codec does what it can prove and stops there: it bounds-checks, cross-checks the
-    // tail, resolves the segments and hands over a DECODED, VALIDATED argument list. With no
-    // sink installed those five arms return false ("this build does not implement it"), which
-    // is the same answer the other unimplemented rows give.
-    //
-    // SetShaderBuffers (38) and SetStreamOutputTargets (39) also have no applier entry point,
-    // and they deliberately get NO sink method: both are off P5's reduced path (BRIEF §4's
-    // exclusion list), so inventing a consumer for them would be building a semantics nobody
-    // can test this phase. Their arms validate both tails - which is the part a later phase
-    // must not have to re-derive - and return false.
-    struct QueryResultReply {
-        Uint64 Value = 0;
-        Uint32 Produced = 0;
-        Uint32 Reserved = 0;
-    };
-    static_assert(sizeof(QueryResultReply) == 16);
-
-    class WireVerbSink {
-    public:
-        virtual ~WireVerbSink() = default;
-        virtual Bool OnFenceCreate(const MG_Pipe::MGPHandleOnly&) { return false; }
-        virtual Bool OnFenceDestroy(const MG_Pipe::MGPHandleOnly&) { return false; }
-        virtual Bool OnFenceStatus(const MG_Pipe::MGPHandleOnly&, Uint32&) { return false; }
-        virtual Bool OnFenceWait(const MG_Pipe::MGPFenceWait&, Uint32&) { return false; }
-        virtual Bool OnFenceWaitServer(const MG_Pipe::MGPFenceWait&) { return false; }
-        virtual Bool OnQueryCreate(const MG_Pipe::MGPQueryDesc&) { return false; }
-        virtual Bool OnQueryBegin(const MG_Pipe::MGPQueryDesc&) { return false; }
-        virtual Bool OnQueryEnd(const MG_Pipe::MGPQueryDesc&) { return false; }
-        virtual Bool OnQueryCounter(const MG_Pipe::MGPQueryDesc&) { return false; }
-        virtual Bool OnQueryAvailable(const MG_Pipe::MGPHandleOnly&, Uint32&) { return false; }
-        virtual Bool OnQueryResult(const MG_Pipe::MGPQueryResultRequest&, QueryResultReply&) { return false; }
-        virtual Bool OnQueryDestroy(const MG_Pipe::MGPHandleOnly&) { return false; }
-        virtual Bool OnQueryTimestamp(const MG_Pipe::MGPTimestampRequest&, Int64&) { return false; }
-        virtual Bool OnDeleteStreamOutput(const MG_Pipe::MGPStreamOutputBind&) { return false; }
-        virtual Bool OnClear(const MG_Pipe::MGPClear& clear) {
-            (void)clear;
-            return false;
-        }
-        virtual Bool OnBlit(const MG_Pipe::MGPBlit& blit) {
-            (void)blit;
-            return false;
-        }
-        virtual Bool OnPresent(const MG_Pipe::MGPPresent& present) {
-            (void)present;
-            return false;
-        }
-        // The pixels go back in the reply slot (contract table 1 row 23: the destination is
-        // ALWAYS SEG_REPLY in P5, which is why MGPReadbackInfo gains no Seg field), so the
-        // sink is handed the seq and the sink it must answer into.
-        virtual Bool OnReadPixels(const MG_Pipe::MGPReadbackInfo& info, Uint64 seq, ReplySink* replies) {
-            (void)info;
-            (void)seq;
-            (void)replies;
-            return false;
-        }
-        virtual Bool OnGetTextureImage(const MG_Pipe::MGPReadbackInfo&, Uint64, ReplySink*) {
-            return false;
-        }
-        // `ranges` is info.NumDraws entries. `userIndices` is null unless the record set
-        // kDrawHasUserIndices; `indirect` is null unless it set kDrawIsIndirect (P5b d1,
-        // CONTRACT-P5B.md). The layout refuses a record that sets both, so at most one of the
-        // two is non-null. The span is VALIDATED (all four R-2 arms, the segment-range one
-        // included) and names a SEG_STAGE run the client staged; the sink resolves it through
-        // MG_Pipe::MGPipeHostBytes and never holds the pointer past its return (rule C).
-        virtual Bool OnDrawVbo(const MG_Pipe::MGPDrawInfo& info, const MG_Pipe::MGPDrawRange* ranges,
-                               const MG_Pipe::MGHostSpan* userIndices,
-                               const MG_Pipe::MGPDrawIndirect* indirect) {
-            (void)info;
-            (void)ranges;
-            (void)userIndices;
-            (void)indirect;
-            return false;
-        }
-
-        // ---- P5b (MG_Remote/CONTRACT-P5B.md): the rows the four migration packages consume.
-        //
-        // Every one below is a GLFunctionsTable verb with NO MGPipeApply* entry point - the
-        // census's correction - so, exactly like the five above, the codec validates and hands
-        // over and the SERVER'S sink (Server/PipeApplier.cpp's ServerVerbSink) makes the
-        // backend call. The default bodies return false ("this build does not implement it");
-        // ServerVerbSink's stubs die Fatal{UnmigratedVerb, "<GL slot>"} by name until the owning
-        // package lands the real body, so a client that flips a slot ahead of its server half
-        // aborts with the same line the census greps rather than rendering nothing.
-        //
-        //   i1  OnLaunchGrid, OnMemoryBarrier, OnResourceCopyRegion, OnBindShaderImage,
-        //       OnSetStorageBlockBinding
-        //   t2  OnBeginStreamOutput, OnEndStreamOutput, OnPauseStreamOutput,
-        //       OnResumeStreamOutput, OnBindStreamOutput, OnPatchParameter
-        //   f1  OnGenerateMipmap, OnCopyFramebufferToTexture (and OnClear's non-Whole kinds)
-        //   d1  OnDrawVbo's indirect tail and user-index span (above)
-        virtual Bool OnLaunchGrid(const MG_Pipe::MGPGridInfo& grid) {
-            (void)grid;
-            return false;
-        }
-        virtual Bool OnMemoryBarrier(const MG_Pipe::MGPMemoryBarrier& barrier) {
-            (void)barrier;
-            return false;
-        }
-        virtual Bool OnResourceCopyRegion(const MG_Pipe::MGPCopyRegion& copy) {
-            (void)copy;
-            return false;
-        }
-        virtual Bool OnBindShaderImage(const MG_Pipe::MGPImageBind& bind) {
-            (void)bind;
-            return false;
-        }
-        // `name` is the NUL-terminated block name the decoder copied out of the record's
-        // SEG_STAGE blob; valid for the call only.
-        virtual Bool OnSetStorageBlockBinding(const MG_Pipe::MGPStorageBlockBinding& binding,
-                                              const char* name) {
-            (void)binding;
-            (void)name;
-            return false;
-        }
-        virtual Bool OnBeginStreamOutput(const MG_Pipe::MGPStreamOutputBegin& begin) {
-            (void)begin;
-            return false;
-        }
-        virtual Bool OnEndStreamOutput(const MG_Pipe::MGPXfbAccounting& accounting) {
-            (void)accounting;
-            return false;
-        }
-        virtual Bool OnPauseStreamOutput(const MG_Pipe::MGPStreamOutputControl& control) {
-            (void)control;
-            return false;
-        }
-        virtual Bool OnResumeStreamOutput(const MG_Pipe::MGPStreamOutputControl& control) {
-            (void)control;
-            return false;
-        }
-        virtual Bool OnBindStreamOutput(const MG_Pipe::MGPStreamOutputBind& bind) {
-            (void)bind;
-            return false;
-        }
-        virtual Bool OnPatchParameter(const MG_Pipe::MGPPatchParameter& patch) {
-            (void)patch;
-            return false;
-        }
-        virtual Bool OnGenerateMipmap(const MG_Pipe::MGPMipPlan& plan) {
-            (void)plan;
-            return false;
-        }
-        virtual Bool OnCopyFramebufferToTexture(const MG_Pipe::MGPCopyFromFramebuffer& copy) {
-            (void)copy;
-            return false;
-        }
-
-        // ---- P5c (MG_Remote/CONTRACT-P5C.md §5): the two control records, opcodes 77..78.
-        //
-        // Same hand-over shape as the P5b rows: the codec validates the record (a fixed-size
-        // POD, no blob, no tail) and the SERVER'S sink does the work - OnApplierReset runs the
-        // server's own MGPipeApplierReset() after asserting ContextSerial against the
-        // session's (§5.1: ASSERTED, never dispatched on, P5c has one context per session),
-        // and OnObjectDeath releases the kind's twin table by the handle the record carried
-        // (§5.2). The default bodies return false ("this build does not implement it"), so a
-        // unit decoder without a server declines by the same answer every other unimplemented
-        // row gives.
-        virtual Bool OnApplierReset(const MG_Pipe::MGPApplierReset& reset) {
-            (void)reset;
-            return false;
-        }
-        virtual Bool OnObjectDeath(const MG_Pipe::MGPHandleOnly& death) {
-            (void)death;
-            return false;
-        }
-    };
+    // P13 W5: the reply sink and the verb sink are MG_Pipe's (PipeVerbSink.h): the record arm
+    // applies the same verbs in a library without a transport, through the same interface.
+    using ReplySink = ::MobileGL::MG_Pipe::MGPipeReplySink;
+    using QueryResultReply = ::MobileGL::MG_Pipe::MGPipeQueryResultReply;
+    using WireVerbSink = ::MobileGL::MG_Pipe::MGPipeVerbSink;
 
     // Not thread safe: one decoder on the apply thread, by construction.
     class PipeWireDecoder {
     public:
         PipeWireDecoder() = default;
         PipeWireDecoder(Transport::ILink* link, SegmentTable* segments, ReplySink* replies);
-        PipeWireDecoder(Transport::RingControl* control, SegmentTable* segments,
-                        ReplySink* replies);
+        PipeWireDecoder(Transport::RingControl* control, SegmentTable* segments, ReplySink* replies);
 
         Bool Valid() const;
 
@@ -686,7 +437,7 @@ namespace MobileGL::MG_Remote::Wire {
         //
         // RingControl::appliedSeq has exactly ONE writer - s1's SessionConsumer::ApplyOne, +1
         // per record, pads never counted - and this class writes NO RingControl field at all.
-        // That is deliberate rather than a division of labour: two writers of a watermark is
+        // That is deliberate rather than a division of labor: two writers of a watermark is
         // how a waiter resumes on a record the server has not run, which is what R-9's "never
         // publish a watermark early" forbids, and there is no checksum on this ring that would
         // catch it.
@@ -715,7 +466,7 @@ namespace MobileGL::MG_Remote::Wire {
         // WHAT IT ACTUALLY COVERS is "the blob runs the arm resolved", which today is AT MOST
         // ONE per record: tails live in SEG_CMD and are never noted, and CreateShaderState's
         // six per-stage runs are Fatal rather than resolved, so the one archive is the only
-        // multi-kilobyte run in the catalogue that reaches it. The array is eight deep so a
+        // multi-kilobyte run in the catalog that reaches it. The array is eight deep so a
         // later phase that declares more can fill it without a code change - and overflowing
         // it is Fatal rather than a silent drop, because a poison that quietly stopped
         // covering a run is the same failure as no poison at all.
@@ -739,9 +490,17 @@ namespace MobileGL::MG_Remote::Wire {
         Bool LastAcceptance() const;
         Uint64 AcceptedRecords() const;
         Uint64 DeclinedRecords() const;
+        // P12: HOW MANY ANSWERS WERE WRITTEN AND HOW MANY WERE SKIPPED, counted where the
+        // decision is made. This is the pair a deferral's viability is read off: only the
+        // ANSWERED records compete for the reply pool, so `AnsweredRecords() / creates` is how
+        // many replies stand between two deferred answers. Without it the client can see that
+        // its drain failed but not whether the server was ever told it could stop answering -
+        // and a wire change whose effect is invisible is a wire change nobody can debug.
+        Uint64 AnsweredRecords() const;
+        Uint64 SkippedAnswers() const;
 
         // Points MG_Pipe::gMGPipeWireRecordApply at this layer's thunk. Called once from the
-        // constructor and modelled on SegmentTable::InstallProcessResolver, which is the same
+        // constructor and modeled on SegmentTable::InstallProcessResolver, which is the same
         // shape for the same reason; Uninstall belongs beside that one at teardown. The thunk
         // is inert without a decoder on the calling thread, so installing it early changes
         // nothing for a monolith caller of MGPipeApplyWireRecord.
@@ -756,8 +515,7 @@ namespace MobileGL::MG_Remote::Wire {
         void PoisonResolvedRuns();
         // The ONLY way this class answers a record. Fatals if `op` carries no kReplySlot -
         // see LastAcceptanceKnown() for why that is a Fatal and not a log line.
-        void PostReply(MG_Pipe::MGPWireOp op, Uint64 seq, Int32 status, const void* bytes,
-                       Uint64 size);
+        void PostReply(MG_Pipe::MGPWireOp op, Uint64 seq, Int32 status, const void* bytes, Uint64 size);
 
         friend Bool MGPipeWireRecordApplyThunk(MG_Pipe::MGPWireOp, const void*, Uint64, Uint64);
 
@@ -772,6 +530,8 @@ namespace MobileGL::MG_Remote::Wire {
         Bool m_lastAcceptance = false;
         Uint64 m_accepted = 0;
         Uint64 m_declined = 0;
+        Uint64 m_answered = 0;
+        Uint64 m_skipped = 0;
         // The SEG_STAGE runs the record being applied resolved, for the 0xDD fill. Eight deep
         // so CreateShaderState's seven blob members plus a tail would fit if a later phase
         // declares them; today at most one run is ever noted (see PoisonedStageBytes).
@@ -781,7 +541,6 @@ namespace MobileGL::MG_Remote::Wire {
 
     // The hook MGPipeApplyWireRecord dispatches to once its generated per-opcode bounds gate
     // has passed. Inert unless a decoder is active on the calling thread.
-    Bool MGPipeWireRecordApplyThunk(MG_Pipe::MGPWireOp op, const void* record, Uint64 size,
-                                    Uint64 remaining);
+    Bool MGPipeWireRecordApplyThunk(MG_Pipe::MGPWireOp op, const void* record, Uint64 size, Uint64 remaining);
 
 } // namespace MobileGL::MG_Remote::Wire

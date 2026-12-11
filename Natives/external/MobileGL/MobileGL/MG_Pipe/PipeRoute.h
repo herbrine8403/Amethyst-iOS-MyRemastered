@@ -6,88 +6,22 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
-// THE CLIENT -> WIRE ROUTING OF THE 38 MGPipeApply* ENTRY POINTS (P5, integrator ruling R-17;
-// 38 since P5c rv added set_context_values, CONTRACT-P5C.md section 5.3).
-// Owner: package c1.
-//
-// WHAT WAS MISSING. `gMGPipeWireRecordApply` is the DECODE hook and it has existed since w1:
-// a record arrives, `PipeWireCodec` picks it apart and calls `MGPipeApply<Name>`. There was no
-// encode twin. Every `MG_Impl/Pipe` emitter called `MGPipeApply<Name>` DIRECTLY, so under
-// `MOBILEGL_TRANSPORT=inproc` every resource, CSO, texture and program record still executed
-// synchronously on the GL thread against a context v1 is moving to the apply thread - where
-// all sixteen `IsBackendContextCurrentOnThisThread()` and sixteen `CanTouchGLNow()` guards
-// answer false. `ClearThenReadPixels` might have survived that; `TriangleScenario` needs a VBO
-// and a program and could not.
-//
-// The two generated tables (`gMGPipeScreen`, `gMGPipeContext`, `generated/PipeTables.inc`) are
-// the boundary this repository already had, and they were never installed - every entry null,
-// which `MGPipe.h` correctly calls "precisely the pre-migration state". R-17 installs them.
-// This header is the frontend-facing half: the names `MG_Impl/Pipe` calls, and the mechanism
-// that gets a kReplySlot row's answer back to its call site.
-//
-// ---------------------------------------------------------------------------------------
-// THE SIZE OF R-17, MEASURED RATHER THAN ESTIMATED
-// ---------------------------------------------------------------------------------------
-//
-// R-17 costed this as "37 thin client emitters over EmitAndWait". The emitters are thin. The
-// ROUTING was not, and the reason is that the generated table signature is the P2-era monolith
-// interface: `void (*Name)(const Payload* payload, ...)`, async-with-handle, no return value,
-// and NO COMPANION POINTER. Of the 37 entry points, as the tables stood:
-//
-//     24  the row could carry every argument the call site passes today
-//     13  it could not
-//
-// The thirteen split three ways, and only one of the three is a generator question:
-//
-//  (a) NINE carry a blob companion - `chunkBytes`, `blobBytes`, `parameters`, `bytes`,
-//      `initialBytes` - which is CONTRACT-P5 table 1's "companion pointer today" column. A
-//      kVarTail row already gains `const void* varTail, Uint32 varTailCount`; a kHasBlob row
-//      gained nothing. THE GENERATOR CHANGE IS THAT ONE ASYMMETRY, and nothing else: five
-//      lines in `Call.Signature` giving a kHasBlob row `const void* blobBytes, Uint64
-//      blobByteCount`. Ten rows gained the pair (the nine plus `GetCaps`, which has no applier
-//      entry point). `--check` up to date, `--self-test` 9/9 trips.
-//
-//  (b) FOUR return a value the row cannot: `ResourceCreate`, `ResourceRespecify`,
-//      `ResourceSubData` and `SetTextureParams` return Bool and `MapPersistent` returns void*.
-//      These are exactly CONTRACT-P5 §2's reply-slot rows, and R-5 forbids re-deriving any of
-//      them on the client. The answer therefore has to come back THROUGH the reply slot, which
-//      is what `MGPipeTakeReply*` below is, and it is the part of R-17 that no amount of
-//      "thin emitter" covers: `MGPReplySlot` is `{Uint64 Id;}` - an IDENTIFIER, not a value -
-//      so a reader had to exist for the identifier to be worth minting.
-//
-//  (c) FOUR CANNOT GO THROUGH A GENERATED ROW AT ALL, and each one is a contract ruling
-//      rather than an oversight. They are the ESCAPES below. Saying "four" out loud is the
-//      honest answer to "tell me if it is bigger than it looks": it is, by four rows and one
-//      reply-reading mechanism.
-//
-// ---------------------------------------------------------------------------------------
-// THE REPLY MAILBOX, AND WHY ONE ENTRY IS THE RIGHT DEPTH
-// ---------------------------------------------------------------------------------------
-//
-// `MGPReplySlot` carries an id; the answer lands beside it. The mailbox is ONE ENTRY DEEP and
-// thread-local, and that is not a simplification - it is R-1's verb barrier stated as a data
-// structure. While the barrier holds, the in-flight depth is exactly one (`ReplySlot.h`:
-// "under R-1's verb barrier the in-flight depth is one"), so a second posting before the first
-// is taken is not a capacity problem, it is a barrier that has stopped working. It Fatals.
-//
-// THE MAILBOX HAS NO DEFAULT ANSWER AND THIS IS THE WHOLE POINT. `MGPipeTakeReplyBool` on a
-// slot nothing posted to is `Fatal{ReplyMissing, "<row>"}`, not `false` and emphatically not
-// `true`. "Always accept" is ID-39's 66 lost DirectVulkan uploads with a wire in between, and
-// "always refuse" is an emitter that re-sends for ever. A row that forgets to answer is a bug
-// that must be impossible to ship, so it is impossible to READ.
-//
-// WHEN THE BARRIER RETIRES (R-1 opens family by family) this becomes a real slot pool keyed on
-// seq, which is what `Transport::ReplySlot` already is on the wire side. The mailbox is the
-// frontend-side handle onto it and nothing else; it is deliberately NOT a second id space,
-// because the split arm stamps the record's own seq into `MGPReplySlot::Id` (R-3).
+// Client-side routing of the MGPipe calls. MG_Impl/Pipe emitters call MGPipeRoute<Name>, never
+// MGPipeApply<Name>, so every record goes through the installed tables (gMGPipeScreen,
+// gMGPipeContext, gMGPipeRouteEscapes): the monolith adapters or the client wire emitters.
+// A kReplySlot answer comes back through a thread-local mailbox one entry deep: each route takes
+// its answer before returning, so a second post before the take is Fatal{ReplyOverrun}. Taking
+// an answer nothing posted is Fatal{ReplyMissing}, never a default: assuming acceptance loses
+// uploads, assuming refusal makes the emitter resend for ever. Under split the slot id is the
+// record's own sequence number, so the mailbox adds no second id space.
 
 #pragma once
 #include <Includes.h>
 
-#if MOBILEGL_PIPE_PUSH
-
 #include "MGPipe.h"
 #include "PipeApply.h"
+// P12: MGPipeHandleIsPublished, the latch the respecify predicate below reads.
+#include "PipeMutation.h"
 
 namespace MobileGL::MG_Pipe {
 
@@ -120,45 +54,13 @@ namespace MobileGL::MG_Pipe {
     Uint64 MGPipeRepliesDeclined();
 
     // ---------------------------------------------------------------------------------
-    // The escapes: the four rows no generated signature can express
+    // The escapes: the rows no generated signature can express
     // ---------------------------------------------------------------------------------
-    //
-    // A hand-written third table, installed and uninstalled by the same two functions as the
-    // generated pair, so there is ONE mechanism and not two. Each row's signature is the
-    // applier's own, because that is the shape the monolith arm has to reproduce byte for
-    // byte (G2), and each row is here for a ruling that is written down:
-    //
-    //   ResourceRespecify  `initialBytes` has NO kHasBlob and R-13.3 forbids giving it one
-    //                      ("initialBytes is always nullptr under split; initial content
-    //                      arrives as ResourceSubData records immediately after this one").
-    //                      So the row is correct to omit it AND monolith must still pass it.
-    //   ResourceFlushRange `bytes` likewise, by R-13.2, and for a sharper reason: a blobref
-    //                      here would be "a second, forgeable way to say the same thing".
-    //   MapPersistent      `size` and `seedBytes` have no carrier at all - `MGPHandleOnly` is
-    //                      {Handle, Kind} - and the call returns void*. R-6 makes the split
-    //                      answer a constant DECLINE, so the carrier is not needed; the
-    //                      monolith arm needs both arguments.
-    //   CreateShaderState  SEVEN blobrefs (`Spirv[6]` + `Reflection`) and TWO typed frontend
-    //                      pointers. One `blobBytes` pair cannot express seven runs, and
-    //                      serialising under monolith to un-serialise in the adapter would put
-    //                      `EncodeProgramArtifacts` on the monolith path, which `PipeApply.h`
-    //                      explicitly promises it is not ("zero serialisation cost on the
-    //                      monolith path").
-    //   SetProgramBindings THREE tails in three index spaces plus a PARALLEL NAME ARRAY
-    //                      (P5e, MG_Remote/CONTRACT-P5E.md §1/§5.5). One `varTail` +
-    //                      `varTailCount` pair cannot express three runs at all, and the
-    //                      fourth argument is not a run: the storage-override key is a
-    //                      `MGHostSpan` on the wire and a plain `const char*` under monolith,
-    //                      so the applier takes the resolved names beside the tail rather
-    //                      than resolving segments itself (rule C - a span retires with the
-    //                      record that named it, and the applier copies the bytes it keeps).
-    //                      The generated `gMGPipeContext.SetProgramBindings` row therefore
-    //                      STAYS NULL, which is what PipeCatalogueTest already pins.
-    //
-    // OVERTURN CONDITIONS, one per row: give `MGPResourceDesc` and `MGPFlushRange` a blobref
-    // (overturns R-13.2/R-13.3, and c0 owns `MGPipeTypes.h`); give `MGPHandleOnly` a size
-    // (same owner) and P6 a real remote map; measure that a per-stage SPIR-V run beats one
-    // archive, at which point `CreateShaderState` needs a multi-blob row rather than this one.
+    // A hand-written third table, installed with the generated pair. Each row keeps the applier's
+    // signature because the monolith arm passes what the wire record does not carry:
+    // ResourceRespecify's `initialBytes` and ResourceFlushRange's `bytes` (sent as resource_subdata
+    // records instead), MapPersistent's `size`, `seedBytes` and void* result, CreateShaderState's
+    // seven SPIR-V/reflection blobs (monolith never serializes them), SetProgramBindings' tails.
     struct MGPipeRouteEscapes {
         Bool (*ResourceRespecify)(const MGPResourceDesc* desc, const void* initialBytes,
                                   const MGPRespecifiedLevel* level);
@@ -169,10 +71,9 @@ namespace MobileGL::MG_Pipe {
         // the stage of each lives in `ProgramObject::m_linkedShaderSnapshot`, which is GL-thread
         // state and not an artifact. The client arm frames it in front of the archive; the
         // monolith arm ignores it, because its twin reads the snapshot directly.
-        void (*CreateShaderState)(const MGPProgramDesc* desc,
-                                  const MG_State::GLState::LinkArtifacts* link,
-                                  const MG_State::GLState::SpirvArtifacts* spirv,
-                                  const Uint32* linkedStages, Uint32 linkedStageCount);
+        void (*CreateShaderState)(const MGPProgramDesc* desc, const MG_State::GLState::LinkArtifacts* link,
+                                  const MG_State::GLState::SpirvArtifacts* spirv, const Uint32* linkedStages,
+                                  Uint32 linkedStageCount);
         void (*SetProgramBindings)(const MGPProgramBindings* hdr, const Int32* blockBindings,
                                    const MGPProgramSamplerUnit* samplerUnits,
                                    const MGPProgramStorageOverride* storageOverrides,
@@ -206,24 +107,11 @@ namespace MobileGL::MG_Pipe {
     const MGPipeRouteEscapes& MGPipeMonolithEscapes();
 
     namespace detail {
-        // THE INSTALL THAT CANNOT BE LINKED AWAY, and the first version of this WAS.
-        //
-        // It began as a static initialiser inside PipeRoute.cpp, on the reasoning that
-        // `gMGPipeScreen` and `gMGPipeContext` are inline variables with CONSTANT (zero)
-        // initialisation - sequenced before every dynamic initialiser - so an installer in
-        // dynamic init necessarily beats any GL entry point. That reasoning is correct and the
-        // mechanism still failed, because it assumed PipeRoute.o would be in the link at all:
-        // every MG_Test target is its OWN binary over a static archive, `CsoCache.h` reaches
-        // the table through an inline thunk and names no symbol from PipeRoute.o, so the
-        // linker dropped the object, the initialiser never ran, and five CsoCacheTest cases
-        // took a null function pointer. The shared library linked it and was fine, which is
-        // exactly the shape that ships.
-        //
-        // AN INLINE VARIABLE FIXES BOTH HALVES AT ONCE. Its initialiser is emitted as a COMDAT
-        // in every translation unit that includes this header, so any binary that can call a
-        // thunk has one copy of it; and naming `MGPipeInstallMonolithTables` from a header the
-        // call sites already include is an undefined reference that forces the archive member
-        // into the link. There is still exactly one install, and it still happens before main.
+        // Installs the monolith tables before main in every binary that includes this header.
+        // A static initializer in PipeRoute.cpp is not enough: a test binary linking the static
+        // archive may drop PipeRoute.o (CsoCache.h reaches the tables only through an inline
+        // thunk), leaving the tables null. This inline variable is emitted in each including
+        // translation unit, and its call to MGPipeInstallMonolithTables pulls PipeRoute.o in.
         inline const Bool gMonolithTablesInstalled = (MGPipeInstallMonolithTables(), true);
     } // namespace detail
 
@@ -234,42 +122,39 @@ namespace MobileGL::MG_Pipe {
     // Which arm is installed, so a case can assert the arm it thinks it is testing rather than
     // trusting `MOBILEGL_TRANSPORT`. `MG_Config::Transport` says what was ASKED for; this says
     // what the table actually does.
-    enum class MGPipeRouteArm : Uint8 { kNone, kMonolith, kClientWire };
+    enum class MGPipeRouteArm : Uint8 {
+        kNone,
+        kMonolith,
+        kClientWire
+    };
     MGPipeRouteArm MGPipeInstalledArm();
     void MGPipeNoteInstalledArm(MGPipeRouteArm arm);
 
     // ---------------------------------------------------------------------------------
-    // The call-site names: MGPipeRoute<Name> for each of the thirty-eight
+    // The call-site names: MGPipeRoute<Name> for each routed MGPipeApply* entry point
     // ---------------------------------------------------------------------------------
-    //
-    // EVERY ONE TAKES THE APPLIER'S OWN SIGNATURE, so converting a call site is a rename and
-    // nothing else. That is not tidiness, it is the G1 lesson from round 1 stated as a rule:
-    // rewriting `if (const auto f = TABLE.GL.Slot)` into a Bool-valued macro is semantically
-    // identical and generates DIFFERENT code (-144 bytes, two symbols resized). A wrapper that
-    // took `&expr` would force every site holding a temporary - `HandleOnly(handle)`,
-    // `BufferHandleOnly(handle)` - to grow a named local, which is a second expression shape
-    // change at forty sites. A reference parameter keeps the call site's text identical but
-    // for the name.
-    //
-    // THREE OF THE THIRTY-SEVEN TAKE ONE ARGUMENT MORE THAN THEIR APPLIER, and the extra is
-    // always the same thing: A BYTE COUNT THE RECORD DOES NOT DECLARE. CONTRACT-P5 table 1
-    // rule A requires every kHasBlob row to declare its length under split; five rows already
-    // do and the wrapper reads it back off the record, three do not and their call site is the
-    // only place the number exists:
-    //     SetGlobalConstants     declares 0 (ProgramEmit.h); the length is GetUBOSize()
-    //     ResourceSubData        buffer half declares real, TEXTURE half declares 0 on the
-    //                            grounds that the count is "the server's to compute" - which
-    //                            table 1 row 7 says "cannot be a bounds check". The level
-    //                            shadow's byte size is in scope at that call site.
-    //     BufferSubDataResident  the application's staging store, sized by the caller
-    // A defaulted argument was rejected: a default would let a site that has the number forget
-    // to pass it and still compile, and the failure would be a silently short upload.
+    // Each takes the applier's signature by reference, so converting a call site is a rename and a
+    // site passing a temporary needs no named local. Three also take a byte count the record does
+    // not declare and only the call site knows: SetGlobalConstants (GetUBOSize()), the texture half
+    // of ResourceSubData, and BufferSubDataResident. The count has no default, so a site cannot
+    // forget it and upload short.
 
     // ---- screen ------------------------------------------------------------------------
     inline Bool MGPipeRouteResourceCreate(const MGPResourceDesc& desc) {
         MGPReplySlot reply = MGPipeMintReplySlot();
         MGP_ResourceCreate(&desc, &reply);
         return MGPipeTakeReplyBool(reply, "resource_create");
+    }
+    // Whether a resource_respecify record waits for its answer; the wire emitter reads this same
+    // predicate. Off the client wire arm it always does. The buffer half never waits: its callers
+    // discard the Bool. The texture half waits until the texture's create is accepted
+    // (MGPipeHandleIsPublished; a blocking create at first use), after which acceptance is known
+    // because the applier keeps texture records across make-current. A refused create leaves the
+    // latch clear, so later records keep waiting for the real answer.
+    inline Bool MGPipeResourceRespecifyWantsItsReply(const MGPResourceDesc& desc) {
+        if (MGPipeInstalledArm() != MGPipeRouteArm::kClientWire) return true;
+        if (static_cast<MGPipeResourceTarget>(desc.Target) == MGPipeResourceTarget::Buffer) return false;
+        return !MGPipeHandleIsPublished(MGPipeKind::Texture, desc.Resource);
     }
     inline Bool MGPipeRouteResourceRespecify(const MGPResourceDesc& desc, const void* initialBytes,
                                              const MGPRespecifiedLevel* level = nullptr) {
@@ -278,8 +163,7 @@ namespace MobileGL::MG_Pipe {
     inline void MGPipeRouteResourceDestroy(const MGPHandleOnly& handle) {
         MGP_ResourceDestroy(&handle);
     }
-    inline void* MGPipeRouteMapPersistent(const MGPHandleOnly& handle, Uint64 size,
-                                          const void* seedBytes) {
+    inline void* MGPipeRouteMapPersistent(const MGPHandleOnly& handle, Uint64 size, const void* seedBytes) {
         return gMGPipeRouteEscapes.MapPersistent(&handle, size, seedBytes);
     }
     inline void MGPipeRouteUnmapPersistent(const MGPHandleOnly& handle) {
@@ -288,29 +172,25 @@ namespace MobileGL::MG_Pipe {
 
     // ---- resources ---------------------------------------------------------------------
 
-    // P5e (ra), CONTRACT-P5E §2.5 / ruling 15 (ID-93): DOES THIS SUB-DATA RECORD WANT ITS
-    // ANSWER? One predicate, two callers - this route and the wire emit table - because the
-    // route cannot pass a flag through the thunk (the call table's signature is the
-    // catalogue's) and two hand-written copies of "is this the buffer half" is exactly the
-    // drift that would make the client wait for an answer the emitter told the server not to
-    // bother with, or read a slot that was never posted.
-    //
-    // THE BUFFER HALF DOES NOT: its Bool is discarded at the only call site there is
-    // (MGPipeEmitResourceSubData), and because the row carries kReplySlot the client used to
-    // wait for it anyway - one full round trip per 64 KB persistent-map block, whose answer
-    // nobody looked at. THE TEXTURE HALF DOES: DrainTextureSubData clears the level's dirty
-    // flag on an ACCEPTED reply, so its answer is load-bearing (D-D5; making that half
-    // fire-and-forget is a trailing item, not this package's).
-    //
-    // The test is MGPSubData::Target == kMGPipeResourceTargetBuffer, whole field, which is the
-    // invariant MGPipeTypes.h asserts beside the packer and which the applier's own
-    // SubDataNamesABuffer already reads.
+    // Whether a resource_subdata record waits for the server's answer (ARCHITECTURE.md §13.1.1).
+    // The route and the wire emit table both read this predicate, so neither waits for a reply the
+    // other did not request. On the wire arm no record waits: MGPipeEmitResourceSubData discards
+    // the buffer half's Bool, and a texture record is emitted only when the server consumes the
+    // texture family, so acceptance is known; a record the client cancels still answers false.
+    // Monolith answers for free and keeps the texture half's answer. The test reads the whole
+    // MGPSubData::Target field, as SubDataNamesABuffer does.
     inline Bool MGPipeSubDataWantsItsReply(const MGPSubData& record) {
+        // THE WIRE ARM ONLY. Everything above is an argument about a client talking to a server
+        // over SEG_CMD/SEG_STAGE; a monolith run inside a split build (every unit and
+        // integration-gpu lane is one) keeps the answer it always gave.
+        if (MGPipeInstalledArm() == MGPipeRouteArm::kClientWire) return false;
+        // THE PULL BUILD PREPROCESSES TO EXACTLY THIS LINE AND NOTHING ELSE, which is what G1
+        // compares: the arm test above sits inside the build switch, so the pull arm emits the
+        // expression this function has always had.
         return record.Target != kMGPipeResourceTargetBuffer;
     }
 
-    inline Bool MGPipeRouteResourceSubData(const MGPSubData& record, const void* bytes,
-                                           Uint64 byteCount,
+    inline Bool MGPipeRouteResourceSubData(const MGPSubData& record, const void* bytes, Uint64 byteCount,
                                            const MGPSubRegion* regions = nullptr) {
         // THE SLOT IS STILL MINTED AND STILL TAKEN, even for the buffer half. The row keeps
         // kReplySlot on the wire, the server still posts, and the mailbox's "every minted slot
@@ -321,31 +201,24 @@ namespace MobileGL::MG_Pipe {
         MGPReplySlot reply = MGPipeMintReplySlot();
         MGP_ResourceSubData(&record, bytes, byteCount, regions, record.RegionCount, &reply);
         const Bool accepted = MGPipeTakeReplyBool(reply, "resource_subdata");
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // A cancelled wire upload is declined even when no server reply was requested.
+        // A canceled wire upload is declined even when no server reply was requested.
         if (MGPipeInstalledArm() == MGPipeRouteArm::kClientWire) return accepted;
-#endif
         return MGPipeSubDataWantsItsReply(record) ? accepted : true;
     }
-    inline void MGPipeRouteBufferSubDataResident(const MGPSubData& record, const void* bytes,
-                                                 Uint64 byteCount) {
+    inline void MGPipeRouteBufferSubDataResident(const MGPSubData& record, const void* bytes, Uint64 byteCount) {
         MGP_BufferSubDataResident(&record, bytes, byteCount);
     }
     inline void MGPipeRouteResourceFlushRange(const MGPFlushRange& record, const void* bytes) {
         gMGPipeRouteEscapes.ResourceFlushRange(&record, bytes);
     }
-    inline void MGPipeRouteResourceReadback(const MGPReadback& record) {
+    inline Bool MGPipeRouteResourceReadback(const MGPReadback& record) {
         MGPReplySlot reply = MGPipeMintReplySlot();
         MGP_ResourceReadback(&record, &reply);
-        // The answer is COMPLETION, not a value: the bytes come back through SEG_EVENT's
-        // OnBufferWriteback (table 1 row 22). It is still TAKEN, because an untaken mailbox
-        // entry is what the next row's ReplyOverrun Fatal is looking for.
-        (void)MGPipeTakeReplyBool(reply, "resource_readback");
+        return MGPipeTakeReplyBool(reply, "resource_readback");
     }
 
     // ---- render state ------------------------------------------------------------------
-    inline void MGPipeRouteCreateRenderState(const MGPRenderStateDesc& desc,
-                                             const void* chunkBytes) {
+    inline void MGPipeRouteCreateRenderState(const MGPRenderStateDesc& desc, const void* chunkBytes) {
         MGP_CreateRenderState(&desc, chunkBytes, desc.Blob.Size);
     }
     inline void MGPipeRouteBindRenderState(const MGPBindRenderState& bind) {
@@ -360,30 +233,23 @@ namespace MobileGL::MG_Pipe {
     inline void MGPipeRouteSetPixelPackState(const MGPPixelPackState& pack) {
         MGP_SetPixelPackState(&pack);
     }
-    inline void MGPipeRouteSetPatchState(const MGPPatchState& patch) { MGP_SetPatchState(&patch); }
+    inline void MGPipeRouteSetPatchState(const MGPPatchState& patch) {
+        MGP_SetPatchState(&patch);
+    }
     // P5c (rv, CONTRACT-P5C.md §5.3): emitted ONLY with an active transport (PipeFill.cpp
     // gates on it); under monolith the row is never produced and the fields keep coming
     // through the residual fill (G1). The row IS an ordinary routed set_* otherwise - the
     // monolith adapter exists so the wire emitter's server-role arm has something defined to
-    // forward to, and the catalogue's null-row accounting (PipeCatalogueTest) counts it.
+    // forward to, and the catalog's null-row accounting (PipeCatalogTest) counts it.
     inline void MGPipeRouteSetContextValues(const MGPContextValues& values) {
         MGP_SetContextValues(&values);
     }
-    inline void MGPipeRouteSetVertexAttribDefaults(const MGPVertexAttribDefaults& hdr,
-                                                   const MGPAttribValue* tail) {
+    inline void MGPipeRouteSetVertexAttribDefaults(const MGPVertexAttribDefaults& hdr, const MGPAttribValue* tail) {
         MGP_SetVertexAttribDefaults(&hdr, tail, hdr.Count);
-    }
-    // The block IS the blob (table 1 row 6) and its size is a header constant both sides
-    // read, so no call site has to know it.
-    inline void MGPipeRouteSetResidualValueState(const ResidualValueBlock& block) {
-        MGPResidualValueState record{};
-        record.Version = 0;
-        MGP_SetResidualValueState(&record, &block, sizeof(ResidualValueBlock));
     }
 
     // ---- vertex input ------------------------------------------------------------------
-    inline void MGPipeRouteCreateVertexElements(const MGPVertexElements& desc,
-                                                const void* blobBytes) {
+    inline void MGPipeRouteCreateVertexElements(const MGPVertexElements& desc, const void* blobBytes) {
         MGP_CreateVertexElements(&desc, blobBytes, desc.Blob.Size);
     }
     inline void MGPipeRouteBindVertexElements(const MGPHandleOnly& handle) {
@@ -392,8 +258,7 @@ namespace MobileGL::MG_Pipe {
     inline void MGPipeRouteDeleteVertexElements(const MGPHandleOnly& handle) {
         MGP_DeleteVertexElements(&handle);
     }
-    inline void MGPipeRouteSetVertexBuffers(const MGPVertexBuffers& hdr,
-                                            const MGPVertexBuffer* tail) {
+    inline void MGPipeRouteSetVertexBuffers(const MGPVertexBuffers& hdr, const MGPVertexBuffer* tail) {
         MGP_SetVertexBuffers(&hdr, tail, hdr.Count);
     }
     inline void MGPipeRouteSetIndexBuffer(const MGPIndexBuffer& record) {
@@ -406,8 +271,7 @@ namespace MobileGL::MG_Pipe {
     }
     // The parameters row declares Size 0 today and table 1 row 17 puts it under rule A, so
     // the length is stated here once, from the type the applier stores by value.
-    inline void MGPipeRouteCreateSamplerState(const MGPSamplerDesc& desc,
-                                              const SamplerParameters* parameters) {
+    inline void MGPipeRouteCreateSamplerState(const MGPSamplerDesc& desc, const SamplerParameters* parameters) {
         MGP_CreateSamplerState(&desc, parameters, sizeof(SamplerParameters));
     }
     inline void MGPipeRouteDeleteSamplerState(const MGPHandleOnly& handle) {
@@ -447,10 +311,9 @@ namespace MobileGL::MG_Pipe {
     }
 
     // ---- programs ----------------------------------------------------------------------
-    inline void MGPipeRouteCreateShaderState(const MGPProgramDesc& desc,
-                                             const MG_State::GLState::LinkArtifacts* link,
-                                             const MG_State::GLState::SpirvArtifacts* spirv,
-                                             const Uint32* linkedStages, Uint32 linkedStageCount) {
+    inline void MGPipeRouteCreateShaderState(const MGPProgramDesc& desc, const MG_State::GLState::LinkArtifacts* link,
+                                             const MG_State::GLState::SpirvArtifacts* spirv, const Uint32* linkedStages,
+                                             Uint32 linkedStageCount) {
         gMGPipeRouteEscapes.CreateShaderState(&desc, link, spirv, linkedStages, linkedStageCount);
     }
     inline void MGPipeRouteBindShaderState(const MGPHandleOnly& handle) {
@@ -465,16 +328,14 @@ namespace MobileGL::MG_Pipe {
     inline void MGPipeRouteSetDispatchProgram(const MGPHandleOnly& handle) {
         MGP_SetDispatchProgram(&handle);
     }
-    inline void MGPipeRouteSetGlobalConstants(const MGPGlobalConstants& record, const void* bytes,
-                                              Uint64 byteCount) {
+    inline void MGPipeRouteSetGlobalConstants(const MGPGlobalConstants& record, const void* bytes, Uint64 byteCount) {
         MGP_SetGlobalConstants(&record, bytes, byteCount);
     }
     // P5e (pg), opcode 80. The fifth escape; see MGPipeRouteEscapes above for why this row has
     // no generated shape. `storageOverrideNames` is index-aligned with `storageOverrides` and
     // is what the applier copies into the record - the MGHostSpan inside each override element
     // describes where the name lives on the WIRE and is resolved by the decoder, never here.
-    inline void MGPipeRouteSetProgramBindings(const MGPProgramBindings& hdr,
-                                              const Int32* blockBindings,
+    inline void MGPipeRouteSetProgramBindings(const MGPProgramBindings& hdr, const Int32* blockBindings,
                                               const MGPProgramSamplerUnit* samplerUnits,
                                               const MGPProgramStorageOverride* storageOverrides,
                                               const char* const* storageOverrideNames) {
@@ -483,5 +344,3 @@ namespace MobileGL::MG_Pipe {
     }
 
 } // namespace MobileGL::MG_Pipe
-
-#endif // MOBILEGL_PIPE_PUSH

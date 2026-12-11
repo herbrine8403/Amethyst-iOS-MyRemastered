@@ -163,14 +163,20 @@ MOLTENVK_LIBRARY      ?= $(SOURCEDIR)/Natives/resources/Frameworks/libMoltenVK.d
 MOBILEGL_SOURCE_DIR   ?= $(SOURCEDIR)/Natives/external/MobileGL
 # MobileGL 源码已 vendoring 在 Natives/external/MobileGL（与 MobileGlues 一样是普通
 # 源码目录，不再是 gitlink），可以直接改源码调 iOS 构建。
-# 上游不发布 iOS 预编译产物。2026-08-31 首次编译成功（提交 55256e33），
-# 两个后端 dylib 已提交在 Natives/resources/Frameworks/ 下，日常构建直接用它，
-# 不必重编（编 glslang + SPIRV-Cross 约 30 分钟，Actions 对 macOS 按 10 倍计费）。
+# 上游不发布 iOS 预编译产物。两个后端 dylib 已提交在
+# Natives/resources/Frameworks/ 下，日常构建直接用它，不必重编
+# （编 glslang + SPIRV-Cross 约 30 分钟，Actions 对 macOS 按 10 倍计费）。
 # 改源码时才用 BUILD_MOBILEGL=1 重开。
-# 更新源码：直接用 git 把 MobileGL-Dev/MobileGL 的 dev 分支（子模块取各自默认
-# 分支）同步进 Natives/external/MobileGL，并保持既有剔除规则（SPIRV-Cross/test、
-# glslang/Test、Vulkan-Headers/tests、DiligentCore/Samples|Tutorials、
-# trace_replay/fixtures、android-plugin）。不依赖任何 workflow。
+# 当前 vendoring 的上游版本：MobileGL-Dev/MobileGL dev @ 5bfe17d7（2026-12-08）。
+# 更新源码：把 MobileGL-Dev/MobileGL 的 dev 分支（子模块按 .gitmodules 的 pin）
+# 同步进 Natives/external/MobileGL，并保持既有剔除规则（SPIRV-Cross/test、
+# SPIRV-Cross/reference、glslang/Test、Vulkan-Headers/tests、
+# SPIRV-Reflect/third_party、trace_replay/fixtures、android-plugin，以及不参与编译的
+# tracy/apitrace/flatbuffers/asio 子模块）。不依赖任何 workflow。
+# SPIRV-Tools/SPIRV-Headers 不再是 DiligentCore 的 ThirdParty 拷贝（上游已把
+# DiligentCore 从构建里摘除），改为按 glslang/known_good.json 的 pin 单独 vendoring
+# 在 3rdparty/spirv-tools 与 3rdparty/spirv-headers，再由下面 dep_mobilegl_build
+# 软链进 glslang/External。这样省掉 61MB 的 DiligentCore，也保证与 glslang 版本配套。
 BUILD_MOBILEGL        ?= 0
 MOBILEGL_DYLIB        ?= $(SOURCEDIR)/Natives/resources/Frameworks/libMobileGL.dylib
 MOBILEGL_GLES_DYLIB   ?= $(SOURCEDIR)/Natives/resources/Frameworks/libMobileGL-gles.dylib
@@ -941,7 +947,8 @@ dep_mobilegl:
 	  echo "  cmake               = `cmake --version 2>&1 | head -1`"; \
 	  echo "  moltenvk            = `test -f '$(MOLTENVK_LIBRARY)' && echo yes || echo no` ($(MOLTENVK_LIBRARY))"; \
 	  echo "  glslang dir         = `test -d '$(MOBILEGL_SOURCE_DIR)'/3rdparty/glslang && echo yes || echo no`"; \
-	  echo "  spirv-tools dir     = `test -d '$(MOBILEGL_SOURCE_DIR)'/3rdparty/DiligentCore/ThirdParty/SPIRV-Tools && echo yes || echo no`"; \
+	  echo "  spirv-tools dir     = `test -d '$(MOBILEGL_SOURCE_DIR)'/3rdparty/spirv-tools && echo yes || echo no`"; \
+	  echo "  spirv-headers dir   = `test -d '$(MOBILEGL_SOURCE_DIR)'/3rdparty/spirv-headers && echo yes || echo no`"; \
 	} 2>&1 | tee $(SOURCEDIR)/mobilegl-build.log
 	@if [ '$(BUILD_MOBILEGL)' != '1' ]; then \
 		if [ -f "$(MOBILEGL_DYLIB)" ] && [ -f "$(MOBILEGL_GLES_DYLIB)" ]; then \
@@ -973,6 +980,12 @@ dep_mobilegl:
 #   libMobileGL-gles.dylib -> DirectGLES   (GL -> OpenGL ES)
 # 运行时由环境变量 MOBILEGL_BACKEND_TYPE 选择（见 Natives/JavaLauncher.m）。
 #
+# 当前 vendoring 的上游版本：dev @ 5bfe17d7（2026-12-08）。上游从该区间起默认打开
+# MG_Remote（两进程 disaggregated 拆分，靠 flatbuffers 与 IPC 传输层），那不是 iOS
+# 出货形态：flatbuffers 未 vendoring，且会带进一整套 IPC 代码。上游自己也是用
+# -DMOBILEGL_BUILD_DISAGGREGATED=OFF 出包，故 cmake 里显式关掉它与其 inproc 变体
+#（INPROC 单独默认 ON，且会反过来把 DISAGGREGATED 拉回 ON，两个都要关）。
+#
 # 参考实现：Swung0x48/Amethyst-iOS 提交 dc57bfd3d2 "feat: add MobileGL renderer support"。
 # 下面所有 perl 补丁都用 grep -q 做幂等守卫：上游若已自行修复则整条跳过，
 # 不会因为源码变动而重复插入或报错。
@@ -990,25 +1003,26 @@ dep_mobilegl_build:
 			echo '[Amethyst v$(VERSION)] dep_mobilegl - WARNING: asio fetch failed, build will likely fail'; \
 	fi
 	mkdir -p $(MOBILEGL_SOURCE_DIR)/3rdparty/glslang/External
-	ln -sfn $(MOBILEGL_SOURCE_DIR)/3rdparty/DiligentCore/ThirdParty/SPIRV-Tools $(MOBILEGL_SOURCE_DIR)/3rdparty/glslang/External/spirv-tools
-	ln -sfn $(MOBILEGL_SOURCE_DIR)/3rdparty/DiligentCore/ThirdParty/SPIRV-Headers $(MOBILEGL_SOURCE_DIR)/3rdparty/glslang/External/spirv-headers
-	mkdir -p $(MOBILEGL_SOURCE_DIR)/3rdparty/DiligentCore/ThirdParty/SPIRV-Tools/external
-	ln -sfn $(MOBILEGL_SOURCE_DIR)/3rdparty/DiligentCore/ThirdParty/SPIRV-Headers $(MOBILEGL_SOURCE_DIR)/3rdparty/DiligentCore/ThirdParty/SPIRV-Tools/external/spirv-headers
+	ln -sfn $(MOBILEGL_SOURCE_DIR)/3rdparty/spirv-tools $(MOBILEGL_SOURCE_DIR)/3rdparty/glslang/External/spirv-tools
+	ln -sfn $(MOBILEGL_SOURCE_DIR)/3rdparty/spirv-headers $(MOBILEGL_SOURCE_DIR)/3rdparty/glslang/External/spirv-headers
+	mkdir -p $(MOBILEGL_SOURCE_DIR)/3rdparty/spirv-tools/external
+	ln -sfn $(MOBILEGL_SOURCE_DIR)/3rdparty/spirv-headers $(MOBILEGL_SOURCE_DIR)/3rdparty/spirv-tools/external/spirv-headers
 	grep -q 'Range1D() = default' $(MOBILEGL_SOURCE_DIR)/MobileGL/MG_Util/Types.h || perl -i -pe 'if (/struct Range1D {/) { $$_ .= "        Range1D() = default; Range1D(SizeT s, SizeT e) : start(s), end(e) {}\n" }' $(MOBILEGL_SOURCE_DIR)/MobileGL/MG_Util/Types.h
 	grep -q '#include <type_traits>' $(MOBILEGL_SOURCE_DIR)/MobileGL/MG_Util/Types.h || perl -i -pe 'if (index($$_, "#include <Includes.h>") == 0) { $$_ .= "#include <type_traits>\n" }' $(MOBILEGL_SOURCE_DIR)/MobileGL/MG_Util/Types.h
 	grep -q 'std::is_aggregate_v<T>' $(MOBILEGL_SOURCE_DIR)/MobileGL/MG_Util/Types.h || perl -i -pe 's/        return std::make_unique\x3CT\x3E\(std::forward\x3CArgs\x3E\(args\)\.\.\.\);/        if constexpr (std::is_aggregate_v<T>) {\n            return std::unique_ptr<T>(new T{std::forward<Args>(args)...});\n        } else {\n            return std::make_unique<T>(std::forward<Args>(args)...);\n        }/' $(MOBILEGL_SOURCE_DIR)/MobileGL/MG_Util/Types.h
-	grep -q 'BufferChange() = default' $(MOBILEGL_SOURCE_DIR)/MobileGL/MG_State/GLState/BufferState/BufferObject.h || perl -i -pe 'if (/struct BufferChange {/) { $$_ .= "        BufferChange() = default; BufferChange(Flags<BufferChangeBits> bits) : Bits(bits) {}\n" }' $(MOBILEGL_SOURCE_DIR)/MobileGL/MG_State/GLState/BufferState/BufferObject.h
 	# AppleClang 15（Xcode 15.4）对 P0960（C++20 聚合体圆括号初始化）支持不完整，
-	# 聚合体（DefaultFramebufferInfo/Error/Range1D/BufferChange）用 std::make_unique 圆括号
-	# new T(args) 初始化会失败；但非聚合体（如 spirvtools Instruction 有 uint32_t 构造函数，
+	# 聚合体（DefaultFramebufferInfo/Error）用 std::make_unique 圆括号 new T(args)
+	# 初始化会失败；但非聚合体（如 spirvtools Instruction 有 uint32_t 构造函数，
 	# 调用方传 int）用 brace-init new T{args} 会 int->uint32_t narrowing。两者矛盾。
 	# 方案：用 if constexpr + std::is_aggregate_v<T> 分派——
 	#   聚合体  -> brace-init new T{args}（DefaultFramebufferInfo/Error 安全，不 narrowing）
 	#   非聚合体-> make_unique 圆括号（调用构造函数，int->uint32_t 普通隐式转换不 narrowing）
-	# Range1D/BufferChange 加了显式构造函数补丁后不再是聚合体（is_aggregate_v=false），
-	# 走 make_unique 圆括号调用构造函数 Range1D(SizeT,SizeT)（int->size_t 普通转换）。
-	# Range1D/BufferChange 构造函数补丁必须保留：GL_Buffer.cpp 等仍用 Range1D(x,y) 圆括号
-	# 直接构造临时对象（不经 MakeUnique），若无构造函数则 C++17 聚合体圆括号语法不可用。
+	# Range1D 加了显式构造函数补丁后不再是聚合体（is_aggregate_v=false），走 make_unique
+	# 圆括号调用构造函数 Range1D(SizeT,SizeT)（int->size_t 普通转换）。
+	# Range1D 构造函数补丁必须保留：GL_Buffer.cpp 等仍用 Range1D(x,y) 圆括号直接构造
+	# 临时对象（不经 MakeUnique），若无构造函数则 C++17 聚合体圆括号语法不可用。
+	# （旧版还有一个 BufferChange 构造函数补丁，上游已把它改成宏生成的聚合体通知
+	#  MGP_NOTE_AGGREGATE，结构体本身不存在了，补丁随之删除。）
 	# DirectGLES 后端在 iOS 上的启动崩溃：
 	# ProbeTexture 无条件调用 glTexStorage*Multisample，
 	# 而“指针非空”不等于上下文支持
@@ -1031,6 +1045,8 @@ dep_mobilegl_build:
 		-DMOBILEGL_BUILD_TEST=OFF \
 		-DMOBILEGL_BUILD_BENCHMARK=OFF \
 		-DMOBILEGL_BUILD_TRACE_REPLAY=OFF \
+		-DMOBILEGL_BUILD_DISAGGREGATED=OFF \
+		-DMOBILEGL_BUILD_DISAGGREGATED_INPROC=OFF \
 		-DMOBILEGL_VULKAN_LIBRARY="$(MOLTENVK_LIBRARY)" \
 		$(MOBILEGL_SOURCE_DIR)
 	cmake --build $(WORKINGDIR)/mobilegl --config $(CMAKE_BUILD_TYPE) -j$(JOBS) --target MobileGL

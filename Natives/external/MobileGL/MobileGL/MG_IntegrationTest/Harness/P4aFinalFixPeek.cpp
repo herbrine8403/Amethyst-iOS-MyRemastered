@@ -10,12 +10,10 @@
 
 #if !defined(__ANDROID__)
 #include <MG_Pipe/MGPipe.h>
-#if MOBILEGL_PIPE_PUSH
 #include <MG_Pipe/MGPipeTypes.h>
 #include <MG_Pipe/PipeApply.h>
 #include <MG_Util/Metrics/PipeStats.h>
 #define MGITEST_P4A_FINALFIX_PEEK_LIVE 1
-#endif
 #endif
 
 namespace MGITest {
@@ -63,9 +61,15 @@ namespace MGITest {
         return true;
     }
 #else
-    bool PeekPipeTextureResourceRecord(unsigned, PipeTextureResourceRecordPeek*) { return false; }
-    bool PeekPipeStatsTextureRemintPulls(unsigned long long*) { return false; }
-    bool PeekPipeStatsTextureUploadEmissions(unsigned long long*) { return false; }
+    bool PeekPipeTextureResourceRecord(unsigned, PipeTextureResourceRecordPeek*) {
+        return false;
+    }
+    bool PeekPipeStatsTextureRemintPulls(unsigned long long*) {
+        return false;
+    }
+    bool PeekPipeStatsTextureUploadEmissions(unsigned long long*) {
+        return false;
+    }
 #endif
 
 } // namespace MGITest

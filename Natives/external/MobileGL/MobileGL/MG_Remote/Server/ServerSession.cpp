@@ -10,21 +10,27 @@
 
 #include "../Transport/SocketTransport.h"
 #include "ServerSession.h"
+#include "SessionRuntime.h"
 #include <MG_Remote/FatalFunnel.h>
 
 #include "../CapsCodec.h"
 #include "../Handshake.h"
 #include "../Transport/LinkMetrics.h"
+#include "../Transport/AdoptTier.h"
+#include "../Transport/AdoptT0.h"
 #include "../Protocol/generated/protocol_generated.h"
 #include "../Transport/InProcessTransport.h"
 
 #include <Config.h>
 #include <MGGitHash.h>
 #include <MG_Pipe/MGPipeCallbacks.h>
+#include <MG_Pipe/PipeApply.h>
 #include <MG_Util/Debug/Log.h>
 
 #include <atomic>
+#include <string>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
@@ -40,25 +46,12 @@
 namespace MobileGL::MG_Remote::Server {
 
     namespace {
-        // F1 (P7 wave 2). THE ONLY KNOB THAT CAN MAKE THE FIRST CapsSnapshot LATE.
-        //
-        // MOBILEGL_TEST_DELAY_FIRST_CAPS_MS delays the server's FIRST publication, and only
-        // it - a re-send (R-12) is never delayed, because the question is about the window
-        // before the client has any mask at all. Read once, on the first Accept, so a lane
-        // that does not set it pays one getenv per session and nothing else.
-        //
-        // WHAT IT PROVES, AND WHERE. Under spawn / unix: / tcp:// the publication happens in
-        // the SERVER's process, so the delay is a genuinely late snapshot from the client's
-        // point of view and it exercises the client's step-7 wait (ClientSession.cpp:1284).
-        // Under inproc there is no second process: Accept runs inside ClientSession::Start on
-        // the client's own thread, so the delay simply makes Start slower - which is itself
-        // the proof that under inproc the first snapshot CANNOT be late relative to session
-        // start, and therefore that the only window in which the client could read a
-        // placeholder is the one BEFORE Start is called. That window is F1's defect, and
-        // MobileGL::Initialize closes it by ordering rather than by waiting.
-        //
-        // It is a TEST knob: it exists only in a disaggregated build and does nothing at all
-        // unless it is set, so no production path can reach a delay it did not ask for.
+        // MOBILEGL_TEST_DELAY_FIRST_CAPS_MS: a test-only knob (disaggregated builds, inert unless
+        // set) that delays the server's first CapsSnapshot only; re-sends are never delayed. Read
+        // once per process. Across processes it makes the snapshot genuinely late and exercises the
+        // client's wait for it; under inproc Accept runs inside ClientSession::Start, so it only
+        // slows Start, showing the first snapshot cannot be late relative to session start there
+        // (the window before Start is closed by ordering in MobileGL::Initialize).
         void DelayFirstCapsSnapshotForTest() {
 #if MOBILEGL_BUILD_DISAGGREGATED
             static Bool spent = false;
@@ -89,7 +82,7 @@ namespace MobileGL::MG_Remote::Server {
 
     // THE THREE FLAG-SPACE COLLISIONS, AS TRIPWIRES RATHER THAN AS A COMMENT.
     //
-    // MGPipeCallFlags (MG_Pipe/MGPipe.h:42-54) and RingRecordFlags (Ring.h) are separate spaces
+    // MGPipeCallFlags (MG_Pipe/MGPipe.h) and RingRecordFlags (Ring.h) are separate spaces
     // that overlap, and three bits mean DIFFERENT things in each. Ring.h's enum carries the
     // table; these are the assertions that break the build if either enum is renumbered, so the
     // collision can never become news again. They live here because this is the nearest .cpp
@@ -112,12 +105,11 @@ namespace MobileGL::MG_Remote::Server {
 
     namespace {
 
-        // A control-plane frame is small by construction (ITransport.h:56-58: bulk bytes
+        // A control-plane frame is small by construction (ITransport::SendFrame: bulk bytes
         // belong in shm, never here), so one stack-free vector sized from PeekFrameSize is
         // the whole reader. The BUFFER_TOO_SMALL half of ReceiveFrame's contract is what
         // makes the two-step safe: a short buffer leaves the message queued.
-        MobileGLResult ReceiveEnvelope(Transport::ITransport& transport, std::vector<Uint8>& out,
-                                       Uint32 timeoutMs) {
+        MobileGLResult ReceiveEnvelope(Transport::ITransport& transport, std::vector<Uint8>& out, Uint32 timeoutMs) {
             Uint64 size = 0;
             MobileGLMutableByteSpan empty{nullptr, 0};
             const MobileGLResult probe = transport.ReceiveFrame(empty, &size, timeoutMs);
@@ -131,10 +123,8 @@ namespace MobileGL::MG_Remote::Server {
             return transport.ReceiveFrame(span, &size, 0);
         }
 
-        MobileGLResult SendEnvelope(Transport::ITransport& transport,
-                                    ::flatbuffers::FlatBufferBuilder& builder) {
-            return transport.SendFrame(
-                MobileGLByteSpan{builder.GetBufferPointer(), builder.GetSize()});
+        MobileGLResult SendEnvelope(Transport::ITransport& transport, ::flatbuffers::FlatBufferBuilder& builder) {
+            return transport.SendFrame(MobileGLByteSpan{builder.GetBufferPointer(), builder.GetSize()});
         }
 
         // Every message from the peer is verified before a single field is read: the control
@@ -153,7 +143,7 @@ namespace MobileGL::MG_Remote::Server {
         // MOBILEGL_IPC_RING_MB / MOBILEGL_IPC_STAGE_MB, actually applied.
         //
         // The first version of this file called this only `if (m_sizes.CmdBytes == 0)`, and
-        // SessionSegmentSizes has a default member initialiser of 8 MiB, so the condition was
+        // SessionSegmentSizes has a default member initializer of 8 MiB, so the condition was
         // never true and the whole function was dead: ConfigLoader parsed both knobs, echoed
         // them into the config line, and the session mapped 8/32 MiB regardless. Config.h's
         // own comment four lines above the declaration is the statement of that bug - "an
@@ -188,16 +178,16 @@ namespace MobileGL::MG_Remote::Server {
         // SetCapabilityBits / SetConsumedSubsystems for why the one that used to be here was
         // the phase's marquee defect committed from the server's side.
         [[noreturn]] void FatalUnsetCallMask(Bool capBitsSet, Bool consumedSet) {
-            SessionFail(MGFatalFamily::UnsetCallMask, "MGPipe: Fatal{UnsetCallMask} - %s%s%s was never set on this ServerSession, "
-                    "and there is no default: a guessed consumer mask makes the client's R-8 "
-                    "liveness gates answer from a server-side fact the server never stated. The "
-                    "client would stop emitting whole record families, clear its dirty flags on "
-                    "acceptance anyway, and the lane would go green with the uploads lost "
-                    "(ID-39, reflected). Call SetConsumedSubsystems() and SetCapabilityBits() "
-                    "before Accept(); SetCapabilityBits(0) is a legitimate explicit answer",
-                    capBitsSet ? "" : "SetCapabilityBits",
-                    (!capBitsSet && !consumedSet) ? " and " : "",
-                    consumedSet ? "" : "SetConsumedSubsystems");
+            SessionFail(MGFatalFamily::UnsetCallMask,
+                        "MGPipe: Fatal{UnsetCallMask} - %s%s%s was never set on this ServerSession, "
+                        "and there is no default: a guessed consumer mask makes the client's R-8 "
+                        "liveness gates answer from a server-side fact the server never stated. The "
+                        "client would stop emitting whole record families, clear its dirty flags on "
+                        "acceptance anyway, and the lane would go green with the uploads lost "
+                        "(ID-39, reflected). Call SetConsumedSubsystems() and SetCapabilityBits() "
+                        "before Accept(); SetCapabilityBits(0) is a legitimate explicit answer",
+                        capBitsSet ? "" : "SetCapabilityBits", (!capBitsSet && !consumedSet) ? " and " : "",
+                        consumedSet ? "" : "SetConsumedSubsystems");
         }
 
         // ---- P5c ev: the reverse channel's PRODUCER callbacks (CONTRACT-P5C §4.1) --------
@@ -215,35 +205,22 @@ namespace MobileGL::MG_Remote::Server {
         // a Reserve that returns nullptr is Fatal{EventRingOverflow}. CountDrop and the
         // eventRingFull latch stay built and stay unused-by-policy; P9 owns the policy.
         [[noreturn]] void FatalEventRingOverflow(const char* eventName, Uint64 payloadBytes) {
-            SessionFail(MGFatalFamily::EventRingOverflow, "MGPipe: Fatal{EventRingOverflow} - the producer of %s could not reserve "
-                    "%llu bytes on SEG_EVENT. P5c's events are lossless and a full ring under "
-                    "lockstep is a producer burst no measured workload has, so this is a "
-                    "defect, not a drop (CONTRACT-P5C §4.4; the drop policy is P9's)",
-                    eventName, static_cast<unsigned long long>(payloadBytes));
+            SessionFail(MGFatalFamily::EventRingOverflow,
+                        "MGPipe: Fatal{EventRingOverflow} - the producer of %s could not reserve "
+                        "%llu bytes on SEG_EVENT. P5c's events are lossless and a full ring under "
+                        "lockstep is a producer burst no measured workload has, so this is a "
+                        "defect, not a drop (CONTRACT-P5C §4.4; the drop policy is P9's)",
+                        eventName, static_cast<unsigned long long>(payloadBytes));
         }
 
-        // ---- P5e (ra), CONTRACT-P5E §2.6: the ring stops being a Fatal and becomes a queue --
-        //
-        // THE FATAL'S PREMISE DIES WITH THE LOCKSTEP. "A full ring is a producer burst no
-        // workload has" was true because the client drained at EVERY verb: the ring was empty
-        // whenever the server started a record, so filling 256 KiB inside one apply meant a
-        // defect. A run-ahead client drains at its waits, which on the steady path are one
-        // present apart, so a full ring is now an ordinary backlog and aborting on it would
-        // turn the reverse channel's capacity into a workload limit.
-        //
-        // SO THE PRODUCER BLOCKS. It publishes what is already in the ring and rings the
-        // client (a client that has not yet noticed cannot drain), then parks on its own bell
-        // until the client's Drained() clears the latch and rings back. The deadlock argument
-        // is the contract's, and it needs BOTH halves: the server blocks only here, the client
-        // blocks only on watermarks the server advances, and every client park breaks on
-        // `eventRingFull` as well (SessionProducer::WaitFor*OrEventBacklog) - so a parked
-        // client is always wakeable by the server that is waiting for it.
-        //
-        // ONE NAMED REFUSAL SURVIVES, the impossible case: a single event larger than the ring
-        // can EVER hold (no amount of draining helps). The two BUSY refusals that used to sit
-        // beside it - a wait that ran out of patience, and two rounds against a ring the record
-        // fits - are the PEER's behaviour and became the forfeit latch below (PH-6, ID-P7-2).
-        // A server that does not publish kCapRunAheadApply keeps P5C's Fatal unchanged.
+        // With run-ahead the client drains SEG_EVENT only at its waits, so a full event ring is an
+        // ordinary backlog: the producer publishes what it has, rings the client and parks on its
+        // own bell until the client's Drained() clears the latch and rings back. No deadlock: the
+        // server blocks only here, and every client park also breaks on `eventRingFull`
+        // (SessionProducer::WaitFor*OrEventBacklog). One event larger than the ring can ever hold
+        // is still Fatal; a client that does not drain forfeits the reverse channel
+        // (ServerSession::ForfeitReverseChannel). A server without kCapRunAheadApply keeps the
+        // overflow Fatal. See ARCHITECTURE.md §11.7.
         Bool ServerPublishesRunAhead(const ServerSession& session) {
             if (!session.CallMaskIsSet()) return false;
             return (session.CallMask() & static_cast<Uint64>(MG_Pipe::kCapRunAheadApply)) != 0;
@@ -261,13 +238,13 @@ namespace MobileGL::MG_Remote::Server {
         }
 
         Uint32 MillisecondsSince(std::chrono::steady_clock::time_point start) {
-            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - start).count();
+            const auto elapsed =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
             return elapsed <= 0 ? 0u : static_cast<Uint32>(elapsed);
         }
 
-        void* ReserveEventOrBlock(ServerSession& session, Transport::EventKind kind,
-                                  const char* eventName, Uint64 payloadBytes) {
+        void* ReserveEventOrBlock(ServerSession& session, Transport::EventKind kind, const char* eventName,
+                                  Uint64 payloadBytes) {
             // FORFEITED: every event after the first drop is a drop too, at once - no Reserve and
             // no second wait. The session is on its way down, and the peer has already shown it
             // does not read this ring.
@@ -281,28 +258,25 @@ namespace MobileGL::MG_Remote::Server {
             // be a hang with a comment on it.
             const Uint64 cap = session.Events().Ring().MaxRecordBytes();
             if (payloadBytes + sizeof(Transport::RingRecordHeader) > cap) {
-                SessionFail(MGFatalFamily::EventRingOverflow, "MGPipe: Fatal{EventRingOverflow} - %s needs %llu bytes and SEG_EVENT "
-                        "caps ONE record at %llu (half its capacity). Flow control cannot help: "
-                        "no amount of draining makes a record fit a ring that is too small for "
-                        "it. SEG_EVENT's size is fixed (SessionSegmentSizes::EventRingBytes; the "
-                        "MOBILEGL_IPC_EVENT_KB knob P5e proposed was never built), so slice the "
-                        "event at its producer, as the writeback path already does",
-                        eventName, static_cast<unsigned long long>(payloadBytes),
-                        static_cast<unsigned long long>(cap));
+                SessionFail(MGFatalFamily::EventRingOverflow,
+                            "MGPipe: Fatal{EventRingOverflow} - %s needs %llu bytes and SEG_EVENT "
+                            "caps ONE record at %llu (half its capacity). Flow control cannot help: "
+                            "no amount of draining makes a record fit a ring that is too small for "
+                            "it. SEG_EVENT's size is fixed (SessionSegmentSizes::EventRingBytes; the "
+                            "MOBILEGL_IPC_EVENT_KB knob P5e proposed was never built), so slice the "
+                            "event at its producer, as the writeback path already does",
+                            eventName, static_cast<unsigned long long>(payloadBytes),
+                            static_cast<unsigned long long>(cap));
             }
 
             const auto signals = session.DataLink()->Signals();
             Transport::Doorbell& bell = session.DataLink()->ConsumerBell();
-            const auto drained = [signals] {
-                return signals.EventRingFull->load(std::memory_order_acquire) == 0;
-            };
+            const auto drained = [signals] { return signals.EventRingFull->load(std::memory_order_acquire) == 0; };
             // THE WAIT ALSO ENDS ON A STOP (PH-6 fix round). ServerLoop::Stop() raises the session's
             // request and rings this same bell; a predicate that asked only "drained?" swallowed
             // that ring and parked again for the rest of the knob, so any knob over Stop()'s 5000 ms
             // join turned an ordinary end of the control stream into Fatal{ApplyThreadJoinTimeout}.
-            const auto drainedOrStopping = [&drained, &session] {
-                return drained() || session.ApplyStopRequested();
-            };
+            const auto drainedOrStopping = [&drained, &session] { return drained() || session.ApplyStopRequested(); };
             // ONE DEADLINE FOR THE WHOLE RESERVATION, NOT ONE PER PARK. The loop goes round as
             // often as the client clears the latch - that is how a client that drains in pieces
             // eventually makes room - but every round spends the same budget, so a peer that
@@ -320,13 +294,13 @@ namespace MobileGL::MG_Remote::Server {
             const auto outOfPatience = [&]() {
                 return shortDrains == 0
                            ? session.ForfeitReverseChannel("NotDraining", "the client did not drain SEG_EVENT",
-                                                           eventName, payloadBytes, MillisecondsSince(start),
-                                                           budgetMs, shortDrains)
+                                                           eventName, payloadBytes, MillisecondsSince(start), budgetMs,
+                                                           shortDrains)
                            : session.ForfeitReverseChannel("TooSlow",
                                                            "the client drained SEG_EVENT but never made room for "
                                                            "this record",
-                                                           eventName, payloadBytes, MillisecondsSince(start),
-                                                           budgetMs, shortDrains);
+                                                           eventName, payloadBytes, MillisecondsSince(start), budgetMs,
+                                                           shortDrains);
             };
             // Asked AFTER Dead() everywhere below: under spawn a stop usually FOLLOWS the peer's
             // hangup (control EOF), and the hangup is the more specific answer. The same fact can
@@ -362,7 +336,8 @@ namespace MobileGL::MG_Remote::Server {
                 if (!drained()) {
                     if (session.ApplyStopRequested()) return stopped();
                     const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        deadline - std::chrono::steady_clock::now()).count();
+                                          deadline - std::chrono::steady_clock::now())
+                                          .count();
                     if (left <= 0) return outOfPatience();
                     if (!bell.Wait(*signals.ConsumerParked, drainedOrStopping, /*spinUs=*/0,
                                    static_cast<Uint32>(left))) {
@@ -407,8 +382,10 @@ namespace MobileGL::MG_Remote::Server {
                 // @Ph-declined (ID-P7-1): returns ServerSession& - there is no session to hand
                 // back and no honest "declined" reference, and the input is the backend's own
                 // reverse call, not a peer's bytes. Stays Fatal.
-                SessionFail(MGFatalFamily::RoleViolation, "MGPipe: Fatal{RoleViolation, \"%s.session-missing\"} - "
-                        "a reverse callback has no accepted session owner", callback);
+                SessionFail(MGFatalFamily::RoleViolation,
+                            "MGPipe: Fatal{RoleViolation, \"%s.session-missing\"} - "
+                            "a reverse callback has no accepted session owner",
+                            callback);
             }
             return *session;
         }
@@ -428,8 +405,7 @@ namespace MobileGL::MG_Remote::Server {
             return session->Events().Ring().Capacity();
         }
 
-        void ServerOnBufferWriteback(MG_Pipe::MGPipeHandle res, Uint64 offset,
-                                     MG_Pipe::MGPBlobRef bytes) {
+        void ServerOnBufferWriteback(MG_Pipe::MGPipeHandle res, Uint64 offset, MG_Pipe::MGPBlobRef bytes) {
             ServerSession& session = ReverseCallbackOwner("OnBufferWriteback");
             if (bytes.Seg != MG_Pipe::kMGHostSpanSegNone) {
                 // The backend handed over a segment-tagged blobref. The ONLY legal shape at
@@ -438,19 +414,21 @@ namespace MobileGL::MG_Remote::Server {
                 // @Ph-declined (ID-P7-1): the blobref is the BACKEND's (a reverse callback with
                 // a void signature and no caller that could act on a decline), and it rides the
                 // ServerSession& above; not a peer's bytes. Stays Fatal.
-                SessionFail(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"OnBufferWriteback.Seg\"} - the "
-                        "writeback producer was handed Seg %u; at the backend boundary the "
-                        "blobref names the backend's own mapped bytes (Seg = "
-                        "kMGHostSpanSegNone) and the copy into SEG_EVENT is the producer's",
-                        bytes.Seg);
+                SessionFail(MGFatalFamily::ProtocolCorruption,
+                            "MGPipe: Fatal{ProtocolCorruption, \"OnBufferWriteback.Seg\"} - the "
+                            "writeback producer was handed Seg %u; at the backend boundary the "
+                            "blobref names the backend's own mapped bytes (Seg = "
+                            "kMGHostSpanSegNone) and the copy into SEG_EVENT is the producer's",
+                            bytes.Seg);
             }
             const Uint64 payloadBytes = sizeof(Transport::EventBufferWritebackHead) + bytes.Size;
-            void* slot = ReserveEventOrBlock(session, Transport::kEventBufferWriteback,
-                                             "kEventBufferWriteback", payloadBytes);
+            void* slot =
+                ReserveEventOrBlock(session, Transport::kEventBufferWriteback, "kEventBufferWriteback", payloadBytes);
             Transport::EventBufferWritebackHead head{};
             head.Resource = Transport::EventHandle{res.Slot, res.Gen};
             head.Offset = offset;
             head.Size = bytes.Size;
+            head.ProducedAtSeq = session.Consumer().ProducingSeq();
             std::memcpy(slot, &head, sizeof(head));
             if (bytes.Size != 0) {
                 std::memcpy(static_cast<Uint8*>(slot) + sizeof(head),
@@ -460,22 +438,19 @@ namespace MobileGL::MG_Remote::Server {
             session.PublishEvents();
         }
 
-        void ServerOnGpuWritten(MG_Pipe::MGPipeHandle res, Uint rangeCount,
-                                const MG_Pipe::MGPRange* ranges) {
+        void ServerOnGpuWritten(MG_Pipe::MGPipeHandle res, Uint rangeCount, const MG_Pipe::MGPRange* ranges) {
             ServerSession& session = ReverseCallbackOwner("OnGpuWritten");
             const Uint64 tailBytes = static_cast<Uint64>(rangeCount) * sizeof(Transport::EventRange);
             const Uint64 payloadBytes = sizeof(Transport::EventGpuWrittenHead) + tailBytes;
-            void* slot = ReserveEventOrBlock(session, Transport::kEventGpuWritten,
-                                             "kEventGpuWritten", payloadBytes);
+            void* slot = ReserveEventOrBlock(session, Transport::kEventGpuWritten, "kEventGpuWritten", payloadBytes);
             Transport::EventGpuWrittenHead head{};
             head.Resource = Transport::EventHandle{res.Slot, res.Gen};
             head.RangeCount = static_cast<std::uint32_t>(rangeCount);
             std::memcpy(slot, &head, sizeof(head));
             if (tailBytes != 0) {
-                // EventRange and MGPRange are the same two Uint64s (EventRing.h:61-66 asserts
-                // it), so the tail is a plain copy rather than a per-element conversion.
-                std::memcpy(static_cast<Uint8*>(slot) + sizeof(head), ranges,
-                            static_cast<SizeT>(tailBytes));
+                // EventRange and MGPRange are the same two Uint64s (EventRing.h asserts it at
+                // EventRange's declaration), so the tail is a plain copy rather than a per-element conversion.
+                std::memcpy(static_cast<Uint8*>(slot) + sizeof(head), ranges, static_cast<SizeT>(tailBytes));
             }
             session.PublishEvents();
         }
@@ -483,8 +458,8 @@ namespace MobileGL::MG_Remote::Server {
         void ServerOnSurfaceChanged(const MG_Pipe::MGPSurfaceInfo* info) {
             ServerSession& session = ReverseCallbackOwner("OnSurfaceChanged");
             constexpr Uint64 payloadBytes = sizeof(Transport::EventSurfaceChangedHead);
-            void* slot = ReserveEventOrBlock(session, Transport::kEventSurfaceChanged,
-                                             "kEventSurfaceChanged", payloadBytes);
+            void* slot =
+                ReserveEventOrBlock(session, Transport::kEventSurfaceChanged, "kEventSurfaceChanged", payloadBytes);
             Transport::EventSurfaceChangedHead head{};
             if (info != nullptr) {
                 head.Width = info->Width;
@@ -512,10 +487,11 @@ namespace MobileGL::MG_Remote::Server {
         template <typename Fn>
         void InstallReverseCallback(Fn& entry, Fn producer) {
             if (entry != nullptr && entry != producer) {
-                SessionFail(MGFatalFamily::RoleViolation, "MGPipe: Fatal{RoleViolation, \"callback-double-install\"} - a reverse "
-                        "MGPipeCallbacks entry is already claimed by a different function. With "
-                        "an active transport the four reverse entries are the server "
-                        "session's producers; the client installs them under monolith only");
+                SessionFail(MGFatalFamily::RoleViolation,
+                            "MGPipe: Fatal{RoleViolation, \"callback-double-install\"} - a reverse "
+                            "MGPipeCallbacks entry is already claimed by a different function. With "
+                            "an active transport the four reverse entries are the server "
+                            "session's producers; the client installs them under monolith only");
             }
             entry = producer;
         }
@@ -524,11 +500,26 @@ namespace MobileGL::MG_Remote::Server {
         // One callback table and one process segment resolver: an in-progress Accept
         // reserves their owner too. CAS closes the race between distinct session objects
         // without making concurrent sessions a supported mode.
+        //
+        // P14 S2: THE TABLE IS STILL ONE PER PROCESS, and that is now deliberate rather than a
+        // limit. Its entries are the same five functions for every session; what makes them route
+        // to the right session is that they resolve it per calling thread
+        // (ServerSession::Active()), and every one of them is called by a backend that runs on a
+        // session's own apply thread. So the owner word below is a CLAIM on a shared, idempotent
+        // installation, not a claim on "the session".
         std::atomic<ServerSession*> g_sessionOwner{nullptr};
+        // P14 S2: accepted and not yet closed. The claim above is released by a Close only when
+        // this reaches zero - one session ending may not uninstall the table another is using.
+        std::atomic<Uint32> g_liveSessions{0};
 
     } // namespace
 
+    Uint32 ServerSessionCount() {
+        return g_liveSessions.load(std::memory_order_acquire);
+    }
+
     ServerSession& ServerSessionInstance() {
+        if (ServerSession* const own = Detail::CurrentSession()) return *own;
         // Leak at exit, deliberately and per ID-8: frontend destructors reach pipe and backend
         // state from exit handlers, and a session destroyed before them would be a
         // use-after-free rather than a tidy teardown.
@@ -536,14 +527,20 @@ namespace MobileGL::MG_Remote::Server {
         return *instance;
     }
 
-    ServerSession* ServerSession::Active() { return g_active.load(std::memory_order_acquire); }
+    ServerSession* ServerSession::Active() {
+        if (ServerSession* const own = Detail::CurrentSession()) return own;
+        return g_active.load(std::memory_order_acquire);
+    }
 
     ServerSession::ServerSession() {
         m_link = Transport::CreateSharedLink(Transport::TransportRoleTag::ServerConsumer);
-        m_commands = &m_link->CommandsIn(); m_events = &m_link->EventsOut();
+        m_commands = &m_link->CommandsIn();
+        m_events = &m_link->EventsOut();
     }
 
-    ServerSession::~ServerSession() { Close(); }
+    ServerSession::~ServerSession() {
+        Close();
+    }
 
     void ServerSession::SetSegmentSizes(const Transport::SessionSegmentSizes& sizes) {
         if (m_accepted) {
@@ -555,7 +552,9 @@ namespace MobileGL::MG_Remote::Server {
         m_sizesSet = true;
     }
 
-    void ServerSession::SetBackend(MG_Backend::BackendObject* backend) { m_backend = backend; }
+    void ServerSession::SetBackend(MG_Backend::BackendObject* backend) {
+        m_backend = backend;
+    }
 
     void ServerSession::SetCapabilityBits(Uint64 capBits) {
         m_capBits = capBits;
@@ -567,7 +566,9 @@ namespace MobileGL::MG_Remote::Server {
         m_consumedSet = true;
     }
 
-    Bool ServerSession::CallMaskIsSet() const { return m_capBitsSet && m_consumedSet; }
+    Bool ServerSession::CallMaskIsSet() const {
+        return m_capBitsSet && m_consumedSet;
+    }
 
     Uint64 ServerSession::CallMask() const {
         if (!CallMaskIsSet()) {
@@ -576,24 +577,35 @@ namespace MobileGL::MG_Remote::Server {
         return m_capBits | MGCapsConsumerBits(m_consumedSubsystems);
     }
 
-    Bool ServerSession::Accepted() const { return m_accepted; }
+    Bool ServerSession::Accepted() const {
+        return m_accepted;
+    }
 
-    MobileGLResult ServerSession::Accept(Transport::ITransport& transport,
-                                        const std::vector<Uint8>* firstFrame) {
+    MobileGLResult ServerSession::Accept(Transport::ITransport& transport, const std::vector<Uint8>* firstFrame) {
+        // P14 S2: A SERVED SESSION DOES NOT CLAIM THE PROCESS TABLE, because the table is SHARED.
+        // Its entries are the same five functions for every session and they route by the calling
+        // thread (ServerSession::Active()), so a second session installing them is the idempotent
+        // repeat InstallReverseCallback already allows - and a second session REFUSING to install
+        // them is what a one-session process would have. The claim below therefore belongs to the
+        // shapes whose process really is one session (the inproc client+server role, FvSession and
+        // its peers in ServerLoopTest): there a second ServerSession object is still the named
+        // Fatal{callback-double-install} the single-session ruling asks for.
+        const Bool sharedTable = Detail::CurrentSession() == this;
         ServerSession* expectedOwner = nullptr;
-        if (!g_sessionOwner.compare_exchange_strong(expectedOwner, this,
-                std::memory_order_acq_rel, std::memory_order_acquire)) {
+        if (!sharedTable && !g_sessionOwner.compare_exchange_strong(expectedOwner, this, std::memory_order_acq_rel,
+                                                                    std::memory_order_acquire)) {
             if (expectedOwner == this) return MOBILEGL_ERR_INVALID_ARGUMENT;
-            SessionFail(MGFatalFamily::RoleViolation, "MGPipe: Fatal{RoleViolation, \"callback-double-install\"} - another "
-                    "ServerSession already owns or is accepting the process reverse channel");
+            SessionFail(MGFatalFamily::RoleViolation,
+                        "MGPipe: Fatal{RoleViolation, \"callback-double-install\"} - another "
+                        "ServerSession already owns or is accepting the process reverse channel");
         }
         struct ReleaseFailedClaim {
             ServerSession* self;
             ~ReleaseFailedClaim() {
                 if (!self->Accepted()) {
                     ServerSession* expected = self;
-                    g_sessionOwner.compare_exchange_strong(expected, nullptr,
-                        std::memory_order_release, std::memory_order_relaxed);
+                    g_sessionOwner.compare_exchange_strong(expected, nullptr, std::memory_order_release,
+                                                           std::memory_order_relaxed);
                 }
             }
         } releaseOnFailure{this};
@@ -612,11 +624,10 @@ namespace MobileGL::MG_Remote::Server {
         // shared memory exists. Its whole purpose is to refuse to interpret the peer's bytes.
         std::vector<Uint8> frame;
         if (firstFrame != nullptr) frame = *firstFrame;
-        const MobileGLResult received = firstFrame != nullptr ? MOBILEGL_OK
-            : ReceiveEnvelope(transport, frame, kHandshakeTimeoutMs);
+        const MobileGLResult received =
+            firstFrame != nullptr ? MOBILEGL_OK : ReceiveEnvelope(transport, frame, kHandshakeTimeoutMs);
         if (received != MOBILEGL_OK) {
-            MGLOG_E("MG_Remote server: no Hello within %u ms (rc=%d)", kHandshakeTimeoutMs,
-                    static_cast<int>(received));
+            MGLOG_E("MG_Remote server: no Hello within %u ms (rc=%d)", kHandshakeTimeoutMs, static_cast<int>(received));
             return received;
         }
         const ::MobileGL::Wire::CtrlEnvelope* envelope = ParseEnvelope(frame);
@@ -632,8 +643,7 @@ namespace MobileGL::MG_Remote::Server {
                                    "first control frame is not a verifiable Hello");
         }
         const ::MobileGL::Wire::Hello* hello = envelope->msg_as_Hello();
-        const char* theirStamp =
-            hello->buildFingerprint() == nullptr ? nullptr : hello->buildFingerprint()->c_str();
+        const char* theirStamp = hello->buildFingerprint() == nullptr ? nullptr : hello->buildFingerprint()->c_str();
 
         // PH-7 (1). One policy, one constant-time comparison, shared with ServerMain's supervisor
         // and its session child (Handshake.h AuthenticatePeerToken). This site used std::strcmp,
@@ -651,10 +661,14 @@ namespace MobileGL::MG_Remote::Server {
         if (hello->dialMode() != ::MobileGL::Wire::DialMode::No &&
             hello->dialMode() != ::MobileGL::Wire::DialMode::Fork &&
             hello->dialMode() != ::MobileGL::Wire::DialMode::Connect)
-            return RefuseHandshake(transport, ::MobileGL::Wire::RefuseCode::MalformedHello,
-                                   "unknown dial mode");
-        const MobileGLResult compatible = ValidatePeerHandshake(transport, hello->abiMajor(),
-            hello->abiMinor(), hello->wireFingerprint(), theirStamp, hello->dialMode());
+            return RefuseHandshake(transport, ::MobileGL::Wire::RefuseCode::MalformedHello, "unknown dial mode");
+        // P11 B1: remembered for the apply thread's `auto` policy (ApplyThreadPolicy.h).
+        m_peer = hello->dialMode() == ::MobileGL::Wire::DialMode::Connect ? ApplyPeer::Connected
+                 : hello->dialMode() == ::MobileGL::Wire::DialMode::Fork  ? ApplyPeer::Forked
+                                                                          : ApplyPeer::InProcess;
+        m_clientPid = hello->pid();
+        const MobileGLResult compatible = ValidatePeerHandshake(
+            transport, hello->abiMajor(), hello->abiMinor(), hello->wireFingerprint(), theirStamp, hello->dialMode());
         if (compatible != MOBILEGL_OK) return compatible;
         const Uint64 ourFingerprint = WireFingerprint();
         const auto* terms = hello->linkTerms();
@@ -664,14 +678,51 @@ namespace MobileGL::MG_Remote::Server {
             return RefuseHandshake(transport, ::MobileGL::Wire::RefuseCode::LinkTerms,
                                    "unsupported or missing link terms");
         const bool stream = terms->dataPlane() == ::MobileGL::Wire::DataPlane::Stream;
+        m_peerSharedSegments = !stream; // P11 B1: the apply thread's `auto` policy reads the plane too
         if (stream && transport.Role() == Transport::TransportRole::InProcess)
             return RefuseHandshake(transport, ::MobileGL::Wire::RefuseCode::LinkTerms,
                                    "stream requires a data connection");
         if (hello->backendType() >= static_cast<Uint32>(BackendType::BackendTypeCount) ||
             (m_backend != nullptr && hello->backendType() != static_cast<Uint32>(m_backend->GetBackendType())))
-            return RefuseHandshake(transport, ::MobileGL::Wire::RefuseCode::Backend,
-                "backend request differs from server", m_backend == nullptr ? 0 :
-                static_cast<Uint32>(m_backend->GetBackendType()), hello->backendType());
+            return RefuseHandshake(
+                transport, ::MobileGL::Wire::RefuseCode::Backend, "backend request differs from server",
+                m_backend == nullptr ? 0 : static_cast<Uint32>(m_backend->GetBackendType()), hello->backendType());
+
+        // ---- P11 A1: this side's adopt tier, from its own knob and the plane the Hello asked
+        // for, before a byte of Welcome. A stream refuses T0/T1 by name and serves T2; over
+        // shared segments the client settles it (Transport/AdoptTier.h). 0/1 never die here.
+        (void)Transport::SettleAdoptTierAtHandshake(stream, Transport::AdoptTierSide::Server);
+        // ---- P11 B2: the client's ask (LinkTerms.adoptTier). 2 or, over shared segments, 0 (T0
+        // by name) or kAdoptAskT0Default (T0 by default: refusals quiet); anything else is not an
+        // ask this revision knows. Recorded, echoed in the Welcome, and granted or refused at the
+        // first native bind (SettleAdoptT0AtBind).
+        if (terms->adoptTier() != 2 && !(Transport::AdoptAskIsT0(terms->adoptTier()) && !stream))
+            return RefuseHandshake(transport, ::MobileGL::Wire::RefuseCode::LinkTerms,
+                                   "adoptTier is neither 2 nor, over shared segments, a T0 ask (0 or 0x80)", 2,
+                                   terms->adoptTier());
+        m_adoptAsk = terms->adoptTier();
+        m_adoptT0Asked = Transport::AdoptAskIsT0(m_adoptAsk);
+        m_adoptT0Quiet = m_adoptAsk == Transport::kAdoptAskT0Default;
+        m_adoptT0Settled = false;
+        m_adoptT0 = false;
+        m_adoptT0InProcess = false;
+        m_t0Stores = m_t0Bytes = m_t0Declined = m_t0Refusals = 0;
+        m_adoptInbox.Clear();
+        m_adoptInbox.Attach(&transport);
+        m_sharedImages.Clear();
+        // P14 S1: the context registry is the session's, so it is emptied with the rest of the
+        // per-session state this Accept resets. A session that never crossed a bind_context
+        // leaves the current token at 0, which is the single-context shape's answer.
+        //
+        // P14 S5: the APPLIERS of those contexts go with them - one registry entry per context
+        // and one per share group, released here because a session that is re-accepted must not
+        // inherit the previous client's object records. Accept can run on the control thread
+        // while nothing is applying (this is the accept path, before the first Hello is
+        // answered), so the release is safe here in a way it would not be mid-session.
+        MG_Pipe::MGPipeApplierReleaseSession(reinterpret_cast<Uint64>(this));
+        m_contexts.clear();
+        m_currentContextToken.store(0, std::memory_order_release);
+        m_contextsCreated = m_contextsDestroyed = m_contextBinds = 0;
 
         // ---- 3. the four segments, both control pages, the rings.
         MobileGLResult created = MOBILEGL_ERR_UNSUPPORTED;
@@ -720,7 +771,6 @@ namespace MobileGL::MG_Remote::Server {
         m_replies = ReplyPool();
         m_replies.SetLink(m_link.get());
 
-
         m_consumer.SetLink(m_link->Capabilities().PublishIsDelivery ? nullptr : m_link.get());
         m_replies.SetLink(m_link.get());
         m_applier = PipeApplier(&m_segments, &m_replies);
@@ -730,8 +780,7 @@ namespace MobileGL::MG_Remote::Server {
             ::flatbuffers::FlatBufferBuilder builder(1024);
             using Slot = Transport::SessionSegmentSlot;
             const auto segmentRef = [&](Uint32 id, ::MobileGL::Wire::SegmentKind kind, Slot slot) {
-                return ::MobileGL::Wire::CreateSegmentRefDirect(builder, id, kind,
-                                                                m_link->Memory().AnnouncedSize(slot),
+                return ::MobileGL::Wire::CreateSegmentRefDirect(builder, id, kind, m_link->Memory().AnnouncedSize(slot),
                                                                 m_link->Memory().AnnouncedName(slot));
             };
             auto cmd = segmentRef(1, ::MobileGL::Wire::SegmentKind::Cmd, Slot::Cmd);
@@ -739,9 +788,8 @@ namespace MobileGL::MG_Remote::Server {
             auto reply = segmentRef(3, ::MobileGL::Wire::SegmentKind::Reply, Slot::Reply);
             auto event = segmentRef(4, ::MobileGL::Wire::SegmentKind::Event, Slot::Event);
             auto stamp = builder.CreateString(BuildFingerprint());
-            const auto nonce = pendingStream != nullptr
-                ? builder.CreateVector(dataNonce, sizeof(dataNonce))
-                : ::flatbuffers::Offset<::flatbuffers::Vector<Uint8>>();
+            const auto nonce = pendingStream != nullptr ? builder.CreateVector(dataNonce, sizeof(dataNonce))
+                                                        : ::flatbuffers::Offset<::flatbuffers::Vector<Uint8>>();
             const Uint64 maxReply = m_sizes.ReplyBytes / m_sizes.ReplySlotCount - sizeof(Transport::ReplySlotHeader);
             const Uint64 cmdWindow = m_link->Memory().CmdRingCapacity();
             const Uint64 stageWindow = m_link->Memory().StageBytes();
@@ -761,13 +809,12 @@ namespace MobileGL::MG_Remote::Server {
                         static_cast<unsigned long long>(terms->stageWindowBytes()),
                         static_cast<unsigned long long>(terms->eventWindowBytes()),
                         static_cast<unsigned long long>(terms->maxReplyBytes()),
-                        static_cast<unsigned long long>(cmdWindow),
-                        static_cast<unsigned long long>(stageWindow),
-                        static_cast<unsigned long long>(eventWindow),
-                        static_cast<unsigned long long>(maxReply));
+                        static_cast<unsigned long long>(cmdWindow), static_cast<unsigned long long>(stageWindow),
+                        static_cast<unsigned long long>(eventWindow), static_cast<unsigned long long>(maxReply));
             }
-            auto negotiated = ::MobileGL::Wire::CreateLinkTerms(builder, terms->dataPlane(),
-                ::MobileGL::Wire::WireForm::StructImage, maxReply, cmdWindow, stageWindow, eventWindow);
+            auto negotiated = ::MobileGL::Wire::CreateLinkTerms(
+                builder, terms->dataPlane(), ::MobileGL::Wire::WireForm::StructImage, maxReply, cmdWindow, stageWindow,
+                eventWindow, static_cast<Uint8>(m_adoptT0Asked ? m_adoptAsk : 2));
             auto welcome = ::MobileGL::Wire::CreateWelcome(
                 builder, MOBILEGL_PROTOCOL_ABI_MAJOR, MOBILEGL_PROTOCOL_ABI_MINOR,
                 // CONTRACT-P6 4.3: THE SERVER'S OWN PID, not an echo of the client's.
@@ -777,12 +824,11 @@ namespace MobileGL::MG_Remote::Server {
                 // this is its natural carrier: under spawn it is the one value in the handshake
                 // that a same-process session cannot produce, because there the two pids are
                 // equal by construction.
-                static_cast<Uint32>(SelfProcessId()),
-                cmd, stage, reply, event, stamp, ourFingerprint, ourFingerprint, negotiated,
-                m_backend == nullptr ? hello->backendType() : static_cast<Uint32>(m_backend->GetBackendType()),
-                nonce);
-            auto root = ::MobileGL::Wire::CreateCtrlEnvelope(
-                builder, ::MobileGL::Wire::CtrlMsg::Welcome, welcome.Union());
+                static_cast<Uint32>(SelfProcessId()), cmd, stage, reply, event, stamp, ourFingerprint, ourFingerprint,
+                negotiated,
+                m_backend == nullptr ? hello->backendType() : static_cast<Uint32>(m_backend->GetBackendType()), nonce);
+            auto root =
+                ::MobileGL::Wire::CreateCtrlEnvelope(builder, ::MobileGL::Wire::CtrlMsg::Welcome, welcome.Union());
             ::MobileGL::Wire::FinishCtrlEnvelopeBuffer(builder, root);
             const MobileGLResult sent = SendEnvelope(transport, builder);
             if (sent != MOBILEGL_OK) {
@@ -813,6 +859,10 @@ namespace MobileGL::MG_Remote::Server {
         m_segments.InstallProcessResolver();
 
         m_accepted = true;
+        m_closed = false;
+        // P14 S2: this session is live. The reverse-channel table and the segment resolver are
+        // process-wide and shared; they are released by whichever Close finds this back at zero.
+        g_liveSessions.fetch_add(1, std::memory_order_acq_rel);
 
         // ---- P5c ev: the four reverse-channel producers are THIS session's (CONTRACT-P5C
         // §4.1), installed before the apply thread can apply a record that produces one and
@@ -821,11 +871,9 @@ namespace MobileGL::MG_Remote::Server {
         // by definition not monolith, so finding one of them claimed here is the double
         // installation the check exists to name.
         InstallReverseCallback(MG_Pipe::gMGPipeCallbacks.OnGlError, &ServerOnGlError);
-        InstallReverseCallback(MG_Pipe::gMGPipeCallbacks.OnBufferWriteback,
-                               &ServerOnBufferWriteback);
+        InstallReverseCallback(MG_Pipe::gMGPipeCallbacks.OnBufferWriteback, &ServerOnBufferWriteback);
         InstallReverseCallback(MG_Pipe::gMGPipeCallbacks.OnGpuWritten, &ServerOnGpuWritten);
-        InstallReverseCallback(MG_Pipe::gMGPipeCallbacks.OnSurfaceChanged,
-                               &ServerOnSurfaceChanged);
+        InstallReverseCallback(MG_Pipe::gMGPipeCallbacks.OnSurfaceChanged, &ServerOnSurfaceChanged);
         // ... and, beside them, the one NUMBER a writeback producer has to know: how much of
         // SEG_EVENT one record may be. Same ownership rule as the four entries above - installed
         // here, released at Close only if it is still ours - because a producer left holding a
@@ -887,22 +935,31 @@ namespace MobileGL::MG_Remote::Server {
         // R-8/C-4: bits 32..47 of CallMask are the CONSUMER MASK, and this is the only place
         // they are produced.
         Uint64 callMask = CallMask();
+        // P11 B2: this session's T0 grant, never part of the process-wide m_capBits - it is a
+        // statement about THIS client's ask and this server's self-test.
+        if (m_adoptT0) callMask |= static_cast<Uint64>(MG_Pipe::kCapAdoptT0);
+        if (m_adoptT0InProcess) callMask |= static_cast<Uint64>(MG_Pipe::kCapAdoptInProcess);
         const auto timerSupported = m_backend->GetBackendFunctions().GL.IsTimerQuerySupported;
         if ((callMask & MG_Pipe::kCapTimerQuery) && (!timerSupported || !timerSupported()))
             callMask &= ~static_cast<Uint64>(MG_Pipe::kCapTimerQuery);
 
         ::flatbuffers::FlatBufferBuilder builder(4096);
-        auto dynamicVector =
-            builder.CreateVector(dynamicBytes, static_cast<::flatbuffers::uoffset_t>(sizeof(dynamic)));
+        auto dynamicVector = builder.CreateVector(dynamicBytes, static_cast<::flatbuffers::uoffset_t>(sizeof(dynamic)));
         auto rendererVector = builder.CreateVector(renderer.data(), renderer.size());
         auto formatsVector = builder.CreateVector(formats.data(), formats.size());
-        const RendererInfo& info = m_backend->GetRendererInfo();
-        auto apiVersion = builder.CreateString(info.RendererGLInfo.TargetGLVersion.toString());
-        auto snapshot = ::MobileGL::Wire::CreateCapsSnapshot(
-            builder, dynamicVector, rendererVector, formatsVector, /*extensions=*/0, apiVersion,
-            callMask, static_cast<Uint32>(m_backend->GetBackendType()));
-        auto root = ::MobileGL::Wire::CreateCtrlEnvelope(
-            builder, ::MobileGL::Wire::CtrlMsg::CapsSnapshot, snapshot.Union());
+        // The client reads this back through BackendObject_Remote::GetBackendAPIVersionString()
+        // and prints it in the parentheses of GL_RENDERER, so it has to be the BACKEND's own API
+        // version string - the same one a monolith build puts in those parentheses - and not the
+        // target GL version this build aims for. Filling it with TargetGLVersion.toString() is
+        // what made a split client answer "Espryt (MobileGL Core) (4.6.0)" where monolith
+        // answered "Espryt (MobileGL Core) (<real GLES renderer>, OpenGL ES <major>.<minor>)",
+        // i.e. it dropped the only place the real device was named.
+        auto apiVersion = builder.CreateString(m_backend->GetBackendAPIVersionString());
+        auto snapshot = ::MobileGL::Wire::CreateCapsSnapshot(builder, dynamicVector, rendererVector, formatsVector,
+                                                             /*extensions=*/0, apiVersion, callMask,
+                                                             static_cast<Uint32>(m_backend->GetBackendType()));
+        auto root =
+            ::MobileGL::Wire::CreateCtrlEnvelope(builder, ::MobileGL::Wire::CtrlMsg::CapsSnapshot, snapshot.Union());
         ::MobileGL::Wire::FinishCtrlEnvelopeBuffer(builder, root);
         return SendEnvelope(*m_transport, builder);
     }
@@ -916,16 +973,18 @@ namespace MobileGL::MG_Remote::Server {
     // cannot end the session it failed to join. What ends the wait is the deadline or the
     // control peer going away; the deadline is refused on the control connection, where the
     // client is listening.
-    MobileGLResult ServerSession::BindDataConnection(Transport::ITransport& control,
-                                                     Transport::ILink& link, const Uint8* nonce) {
+    MobileGLResult ServerSession::BindDataConnection(Transport::ITransport& control, Transport::ILink& link,
+                                                     const Uint8* nonce) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kHandshakeTimeoutMs);
         Uint32 refused = 0;
         for (;;) {
-            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-                deadline - std::chrono::steady_clock::now()).count();
+            const auto left =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now())
+                    .count();
             if (left <= 0) {
                 MGLOG_E("MG_Remote server: no data connection presented this session's nonce within "
-                        "%u ms (%u refused)", kHandshakeTimeoutMs, refused);
+                        "%u ms (%u refused)",
+                        kHandshakeTimeoutMs, refused);
                 return RefuseHandshake(control, ::MobileGL::Wire::RefuseCode::Authentication,
                                        "no data connection presented the session nonce");
             }
@@ -955,7 +1014,8 @@ namespace MobileGL::MG_Remote::Server {
 
     void ServerSession::AttachDataLink(std::unique_ptr<Transport::ILink> link) {
         m_link = std::move(link);
-        m_commands = &m_link->CommandsIn(); m_events = &m_link->EventsOut();
+        m_commands = &m_link->CommandsIn();
+        m_events = &m_link->EventsOut();
         m_consumer.SetLink(m_link->Capabilities().PublishIsDelivery ? nullptr : m_link.get());
         m_replies.SetLink(m_link.get());
         if (m_link) SetExternalDoorbells(&m_link->ConsumerBell(), &m_link->ProducerBell());
@@ -966,67 +1026,343 @@ namespace MobileGL::MG_Remote::Server {
     }
 
     void ServerSession::Close() {
+        // P14 S2: idempotent (ServerSession.h). A served session is a stack object whose owner
+        // closes it explicitly and whose destructor closes it again.
+        if (m_closed) return;
+        m_closed = true;
         ServerSession* expectedActive = this;
-        g_active.compare_exchange_strong(expectedActive, nullptr,
-            std::memory_order_acq_rel, std::memory_order_acquire);
+        g_active.compare_exchange_strong(expectedActive, nullptr, std::memory_order_acq_rel, std::memory_order_acquire);
         if (m_accepted) {
-            // Uninstall AFTER the apply thread has joined, never before: a record still in
-            // flight can still resolve a segment offset (table 3's fourth column).
-            Wire::SegmentTable::UninstallProcessResolver();
-            // The reverse-channel producers go with the session that owns them - release
-            // only the entries that are still OURS, never one a later owner installed.
-            if (MG_Pipe::gMGPipeCallbacks.OnGlError == &ServerOnGlError) {
-                MG_Pipe::gMGPipeCallbacks.OnGlError = nullptr;
-            }
-            if (MG_Pipe::gMGPipeCallbacks.OnBufferWriteback == &ServerOnBufferWriteback) {
-                MG_Pipe::gMGPipeCallbacks.OnBufferWriteback = nullptr;
-            }
-            if (MG_Pipe::gMGPipeCallbacks.OnGpuWritten == &ServerOnGpuWritten) {
-                MG_Pipe::gMGPipeCallbacks.OnGpuWritten = nullptr;
-            }
-            if (MG_Pipe::gMGPipeCallbacks.OnSurfaceChanged == &ServerOnSurfaceChanged) {
-                MG_Pipe::gMGPipeCallbacks.OnSurfaceChanged = nullptr;
-            }
-            if (MG_Pipe::gMGPipeEventRingCapacityBytes == &ServerEventRingCapacityBytes) {
-                MG_Pipe::gMGPipeEventRingCapacityBytes = nullptr;
+            // P14 S2: DROP THIS SESSION FIRST, THEN ASK WHETHER ANY IS LEFT. The two process-wide
+            // hooks below (the segment resolver and the reverse-channel table) are shared by every
+            // session in the process, so a session that ends while another is live must leave both
+            // installed - its own threads are done with them (the apply thread is joined above and
+            // this control thread unbinds its own binding on the way out of RunSession).
+            const Uint32 remaining = g_liveSessions.fetch_sub(1, std::memory_order_acq_rel) - 1;
+            if (remaining == 0) {
+                // Uninstall AFTER the apply thread has joined, never before: a record still in
+                // flight can still resolve a segment offset (table 3's fourth column).
+                Wire::SegmentTable::UninstallProcessResolver();
+                // The reverse-channel producers go with the session that owns them - release
+                // only the entries that are still OURS, never one a later owner installed.
+                if (MG_Pipe::gMGPipeCallbacks.OnGlError == &ServerOnGlError) {
+                    MG_Pipe::gMGPipeCallbacks.OnGlError = nullptr;
+                }
+                if (MG_Pipe::gMGPipeCallbacks.OnBufferWriteback == &ServerOnBufferWriteback) {
+                    MG_Pipe::gMGPipeCallbacks.OnBufferWriteback = nullptr;
+                }
+                if (MG_Pipe::gMGPipeCallbacks.OnGpuWritten == &ServerOnGpuWritten) {
+                    MG_Pipe::gMGPipeCallbacks.OnGpuWritten = nullptr;
+                }
+                if (MG_Pipe::gMGPipeCallbacks.OnSurfaceChanged == &ServerOnSurfaceChanged) {
+                    MG_Pipe::gMGPipeCallbacks.OnSurfaceChanged = nullptr;
+                }
+                if (MG_Pipe::gMGPipeEventRingCapacityBytes == &ServerEventRingCapacityBytes) {
+                    MG_Pipe::gMGPipeEventRingCapacityBytes = nullptr;
+                }
             }
         }
+        // P11 B2: the T0 arm's proof for this session, then the inbox's leftovers (an Offer whose
+        // record never came; its client has released the store on the session's end).
+        if (m_accepted && m_adoptT0Asked) {
+            // A default ask that ended on T2 says its totals at MGLOG_D, like its refusal.
+            const bool quiet = m_adoptT0Quiet && !m_adoptT0;
+            const char* ran = m_adoptT0 ? "ran T0" : m_adoptT0Settled ? "not granted (T2)" : "no native bind (T2)";
+#define MGL_T0_SERVER_TOTALS(LOG)                                                                                      \
+    LOG("MG_Remote server: T0 session totals - %s%s; stores imported %llu, bytes %llu, declined %llu, "                \
+        "refused %llu, stale offers %llu, malformed %llu, unclaimed %zu",                                              \
+        ran, m_adoptT0Quiet ? " (default ask)" : "", static_cast<unsigned long long>(m_t0Stores),                      \
+        static_cast<unsigned long long>(m_t0Bytes), static_cast<unsigned long long>(m_t0Declined),                     \
+        static_cast<unsigned long long>(m_t0Refusals), static_cast<unsigned long long>(m_adoptInbox.StaleOffers()),    \
+        static_cast<unsigned long long>(m_adoptInbox.MalformedOffers()), m_adoptInbox.Kept())
+            if (quiet) {
+                MGL_T0_SERVER_TOTALS(MGLOG_D);
+            } else {
+                MGL_T0_SERVER_TOTALS(MGLOG_I);
+            }
+#undef MGL_T0_SERVER_TOTALS
+            (void)ran;
+        }
+        m_adoptInbox.Clear();
+        m_adoptInbox.Attach(nullptr);
+        m_sharedImages.Clear();
+        m_adoptT0Asked = m_adoptT0Settled = m_adoptT0 = m_adoptT0Quiet = m_adoptT0InProcess = false;
+        m_adoptAsk = 2;
         m_consumer.Detach();
         *m_commands = Transport::RingConsumer();
         *m_events = Transport::EventRingProducer();
         m_replies = ReplyPool();
         m_link = Transport::CreateSharedLink(Transport::TransportRoleTag::ServerConsumer);
-        m_commands = &m_link->CommandsIn(); m_events = &m_link->EventsOut();
-        m_externalConsumerBell = nullptr; m_externalProducerBell = nullptr;
+        m_commands = &m_link->CommandsIn();
+        m_events = &m_link->EventsOut();
+        m_externalConsumerBell = nullptr;
+        m_externalProducerBell = nullptr;
         m_link->Memory().Close();
         m_transport = nullptr;
         m_accepted = false;
         ServerSession* expectedOwner = this;
-        g_sessionOwner.compare_exchange_strong(expectedOwner, nullptr,
-            std::memory_order_release, std::memory_order_relaxed);
+        g_sessionOwner.compare_exchange_strong(expectedOwner, nullptr, std::memory_order_release,
+                                               std::memory_order_relaxed);
     }
 
-    Transport::RingConsumer& ServerSession::CommandRing() { return *m_commands; }
+    // ---- P11 B2: T0 (B2) ------------------------------------------
+
+    namespace {
+        // THE POST VERDICT IS THE PROCESS'S, like DriverPost's: the driver and the device do not
+        // change between two sessions of one server process, and the test allocates, imports and
+        // waits for the GPU - not a per-session cost. Apply thread only.
+        struct T0PostVerdict {
+            Bool ran = false;
+            Bool passed = false;
+            std::string detail;
+        };
+        T0PostVerdict& T0Post() {
+            static T0PostVerdict verdict;
+            return verdict;
+        }
+    } // namespace
+
+    void ServerSession::SettleAdoptT0AtBind() {
+        if (!m_accepted || !m_adoptT0Asked || m_adoptT0Settled) return;
+        m_adoptT0Settled = true;
+        const char* backendName = m_backend == nullptr                                       ? "server"
+                                  : m_backend->GetBackendType() == BackendType::DirectVulkan ? "Magma"
+                                                                                             : "Espryt";
+        std::string why;
+        // A CLIENT IN THIS PROCESS SHARES THE SERVER'S MEMORY ALREADY: its persistent maps are the
+        // stores' own mappings, donated as monolith donates them, and no AHardwareBuffer, import
+        // or POST is involved. A backend that cannot donate leaves the session on T2 - an
+        // in-process session never takes the AHardwareBuffer arm below.
+        const Bool inProcess = Transport::PeerIsThisProcess(m_transport);
+        if (inProcess) {
+            const MG_Pipe::MGPipeResourceOps* ops = MG_Pipe::MGPipeGetResourceOps();
+            if (MG_Config::Ipc.AllowAdoptT0 == 0) {
+                why = "this server's MOBILEGL_IPC_ALLOW_ADOPT_T0=0 disallows it";
+            } else if (ops == nullptr || ops->DonateInProcess == nullptr) {
+                why = std::string("the ") + backendName + " backend cannot hand its stores to a client in this process";
+            } else {
+                m_adoptT0 = true;
+                m_adoptT0InProcess = true;
+                MGLOG_I("MG_Remote server: T0 granted in process - the client is this process, so each "
+                        "map_persistent hands it the %s store's own mapping (no AHardwareBuffer)",
+                        backendName);
+                return;
+            }
+        } else if (MG_Config::Ipc.AllowAdoptT0 == 0) {
+            why = "this server's MOBILEGL_IPC_ALLOW_ADOPT_T0=0 disallows it";
+        } else if (!Transport::AdoptT0::PlatformHasAhb()) {
+            why = "no AHardwareBuffer on this platform";
+        } else {
+            const MG_Pipe::MGPipeResourceOps* ops = MG_Pipe::MGPipeGetResourceOps();
+            if (ops == nullptr || ops->ImportExternal == nullptr || ops->SelfTestExternal == nullptr) {
+                why = std::string("the ") + backendName + " backend registers no T0 import";
+            } else {
+                T0PostVerdict& post = T0Post();
+                if (!post.ran) {
+                    char detail[512] = {};
+                    post.passed = ops->SelfTestExternal(detail, sizeof(detail));
+                    post.detail = detail;
+                    post.ran = true;
+                    if (m_adoptT0Quiet) {
+                        MGLOG_D("MG_Remote server: T0 POST (%s, sustained-lock pattern) %s - %s", backendName,
+                                post.passed ? "PASSED" : "FAILED", post.detail.c_str());
+                    } else {
+                        MGLOG_I("MG_Remote server: T0 POST (%s, sustained-lock pattern) %s - %s", backendName,
+                                post.passed ? "PASSED" : "FAILED", post.detail.c_str());
+                    }
+                }
+                if (!post.passed) why = std::string("the ") + backendName + " POST self-test failed: " + post.detail;
+            }
+        }
+        if (!why.empty()) {
+            ++m_t0Refusals;
+            const char* word = MG_Config::Ipc.AllowAdoptT0 == 0        ? "disallowed"
+                               : inProcess                             ? "in process"
+                               : !Transport::AdoptT0::PlatformHasAhb() ? "no AHardwareBuffer"
+                                                                       : "POST";
+            if (m_adoptT0Quiet) {
+                // THE DEFAULT ASK (MOBILEGL_IPC_ADOPT_TIER unset) FALLS BACK QUIETLY: every host
+                // session would otherwise carry this line. Counted (T0Refusals, the totals line).
+                MGLOG_D("MG_Remote server: T0 by default not granted (%s) - %s; the session runs T2", word,
+                        why.c_str());
+                return;
+            }
+            MGLOG_W("MG_Remote server: Refuse{AdoptT0Unavailable, \"%s\"} - the client asked T0 "
+                    "(MOBILEGL_IPC_ADOPT_TIER=0) and %s; kCapAdoptT0 is not published and the session "
+                    "runs T2 (emulate)",
+                    word, why.c_str());
+            return;
+        }
+        m_adoptT0 = true;
+        MGLOG_I("MG_Remote server: T0 granted - the client asked T0 and the %s POST self-test passed; "
+                "kCapAdoptT0 is published and each map_persistent imports the client's AHardwareBuffer",
+                backendName);
+    }
+
+    Bool ServerSession::AdoptStoreT0(const MG_Pipe::MGPHandleOnly& handle, Uint64 seq, Int32& status,
+                                     Uint64& inProcessBase) {
+        if (!m_adoptT0) return false;
+        status = Wire::ReplySink::kStatusDeclined;
+        inProcessBase = 0;
+        if (m_adoptT0InProcess) {
+            void* base = MG_Pipe::MGPipeApplyDonateInProcess(handle);
+            if (base == nullptr) {
+                ++m_t0Declined;
+                MGLOG_W("MG_Remote server: T0 map_persistent {slot=%u, gen=%u} (record %llu) DECLINED - the "
+                        "backend did not donate the store (its log names why); the store runs T2",
+                        handle.Handle.Slot, handle.Handle.Gen, static_cast<unsigned long long>(seq));
+                return true;
+            }
+            inProcessBase = static_cast<Uint64>(reinterpret_cast<std::uintptr_t>(base));
+            ++m_t0Stores;
+            status = Wire::ReplySink::kStatusOk;
+            MGLOG_D("MG_Remote server: T0 donated store {slot=%u, gen=%u} in process (record %llu); session "
+                    "total %llu stores",
+                    handle.Handle.Slot, handle.Handle.Gen, static_cast<unsigned long long>(seq),
+                    static_cast<unsigned long long>(m_t0Stores));
+            return true;
+        }
+        int hop = -1;
+        Transport::AdoptT0::Offer offer{};
+        std::string why;
+        const AdoptInbox::Outcome outcome = m_adoptInbox.Take(seq, Transport::AdoptT0::kOfferWaitMs, &hop, &offer, why);
+        const auto closeHop = [&] {
+#if !defined(_WIN32)
+            if (hop >= 0) ::close(hop);
+#endif
+            hop = -1;
+        };
+        if (outcome != AdoptInbox::Outcome::Taken) {
+            ++m_t0Declined;
+            MGLOG_E("MG_Remote server: Refuse{AdoptT0NoStore, \"record %llu\"} - the T0 map_persistent for "
+                    "{slot=%u, gen=%u} is DECLINED: %s; the store runs T2",
+                    static_cast<unsigned long long>(seq), handle.Handle.Slot, handle.Handle.Gen, why.c_str());
+            return true;
+        }
+        if ((offer.flags & Transport::AdoptT0::kOfferHasBuffer) == 0) {
+            closeHop();
+            ++m_t0Declined;
+            MGLOG_W("MG_Remote server: T0 map_persistent {slot=%u, gen=%u} (record %llu) DECLINED - the "
+                    "client could not allocate its AHardwareBuffer (its log names why); the store runs T2",
+                    handle.Handle.Slot, handle.Handle.Gen, static_cast<unsigned long long>(seq));
+            return true;
+        }
+        void* ahb = nullptr;
+        const Bool received = Transport::AdoptT0::ReceiveFromHop(hop, offer.size, &ahb, why);
+        closeHop();
+        if (!received) {
+            ++m_t0Declined;
+            MGLOG_E("MG_Remote server: T0 map_persistent {slot=%u, gen=%u} (record %llu) DECLINED - the "
+                    "AHardwareBuffer could not be read off its hop: %s",
+                    handle.Handle.Slot, handle.Handle.Gen, static_cast<unsigned long long>(seq), why.c_str());
+            return true;
+        }
+        // The backend takes its own reference on success; this one is the hop's, released here.
+        const Bool imported = MG_Pipe::MGPipeApplyAdoptExternal(handle, ahb, offer.size);
+        Transport::AdoptT0::ReleaseImported(ahb);
+        if (!imported) {
+            ++m_t0Declined;
+            MGLOG_W("MG_Remote server: T0 map_persistent {slot=%u, gen=%u} (record %llu, %llu bytes) DECLINED - "
+                    "the backend did not import the AHardwareBuffer (its log names why); the store runs T2",
+                    handle.Handle.Slot, handle.Handle.Gen, static_cast<unsigned long long>(seq),
+                    static_cast<unsigned long long>(offer.size));
+            return true;
+        }
+        ++m_t0Stores;
+        m_t0Bytes += offer.size;
+        status = Wire::ReplySink::kStatusOk;
+        MGLOG_I("MG_Remote server: T0 imported store {slot=%u, gen=%u} - %llu bytes (record %llu); session "
+                "total %llu stores / %llu bytes",
+                handle.Handle.Slot, handle.Handle.Gen, static_cast<unsigned long long>(offer.size),
+                static_cast<unsigned long long>(seq), static_cast<unsigned long long>(m_t0Stores),
+                static_cast<unsigned long long>(m_t0Bytes));
+        return true;
+    }
+
+    // ---- P14 S1: the context registry ------------------------------------------------------
+    //
+    // ALL THREE RUN ON THE APPLY THREAD. CreateContext/DestroyContext are the control plane's
+    // frames, dispatched through RunSurfaceControlFrame; BindContext is a ring record, dispatched
+    // through the decoder's verb sink. Neither ever runs anywhere else, which is what makes the
+    // map lock-free here.
+    Bool ServerSession::CreateContext(Uint64 token, Uint64 shareGroupToken, Uint32 flags) {
+        if (token == 0) return false;
+        if (m_contexts.find(token) != m_contexts.end()) return false;
+        ContextRuntime runtime;
+        runtime.Token = token;
+        runtime.ShareGroupToken = shareGroupToken;
+        runtime.Flags = flags;
+        m_contexts.emplace(token, runtime);
+        ++m_contextsCreated;
+        // P14 S5: and the applier this context's records are applied through - its own working
+        // state, in the share group `shareGroupToken` names (0 = one it starts itself). The key
+        // is THIS object's address, which is what the session's key resolver
+        // (SessionRuntime.cpp) hands back, so registration and lookup agree by construction.
+        // Registering here rather than inferring at lookup time is what keeps the resolver a
+        // two-word read: this runs on the apply thread, where the frame channel delivers, and
+        // is the only writer of the contexts map.
+        MG_Pipe::MGPipeApplierRegisterContext(reinterpret_cast<Uint64>(this), token, shareGroupToken);
+        return true;
+    }
+
+    Bool ServerSession::DestroyContext(Uint64 token) {
+        if (token == 0) return false;
+        const auto it = m_contexts.find(token);
+        if (it == m_contexts.end()) return false;
+        m_contexts.erase(it);
+        ++m_contextsDestroyed;
+        // P14 S5: the working state goes with it, and this group's object records go when its
+        // last context does.
+        MG_Pipe::MGPipeApplierUnregisterContext(reinterpret_cast<Uint64>(this), token);
+        // A destroyed context cannot stay current: leaving the token bound would attribute every
+        // record after the destroy to a context the session no longer has. The client's own
+        // eglDestroyContext is refused while the context is current (EGL_BAD_ACCESS), so this
+        // arm is reached with the token already released in the well-behaved sequence - and with
+        // the release MISSING it is still the safe direction.
+        Uint64 expected = token;
+        m_currentContextToken.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
+        return true;
+    }
+
+    Bool ServerSession::BindContext(Uint64 token) {
+        // 0 is the release edge and is always legal: the client has context A current, releases
+        // it, and a verb on the app thread follows - the session binds "nothing" rather than
+        // answering to a stale token.
+        if (token != 0 && m_contexts.find(token) == m_contexts.end()) return false;
+        m_currentContextToken.store(token, std::memory_order_release);
+        ++m_contextBinds;
+        return true;
+    }
+
+    Transport::RingConsumer& ServerSession::CommandRing() {
+        return *m_commands;
+    }
 
     Transport::RingControl& ServerSession::Control() {
         Transport::RingControl* control = m_link->Memory().CmdControl();
         if (control == nullptr) {
             // @Ph-declined (ID-P7-1): returns RingControl& - no honest reference exists before
             // Accept() mapped SEG_CMD, and this is a call-order invariant, not a peer's bytes.
-            SessionFail(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"ServerSession::Control\"} - the control "
-                    "page does not exist until Accept() has mapped SEG_CMD");
+            SessionFail(MGFatalFamily::ProtocolCorruption,
+                        "MGPipe: Fatal{ProtocolCorruption, \"ServerSession::Control\"} - the control "
+                        "page does not exist until Accept() has mapped SEG_CMD");
         }
         return *control;
     }
 
-    Wire::SegmentTable& ServerSession::Segments() { return m_segments; }
-    PipeApplier& ServerSession::Applier() { return m_applier; }
-    ReplyPool& ServerSession::Replies() { return m_replies; }
+    Wire::SegmentTable& ServerSession::Segments() {
+        return m_segments;
+    }
+    PipeApplier& ServerSession::Applier() {
+        return m_applier;
+    }
+    ReplyPool& ServerSession::Replies() {
+        return m_replies;
+    }
 
     // The bell the apply thread parks on. On the server endpoint of an InProcessTransport that
     // is SelfDoorbell(); the client reaches the same bell through its own PeerDoorbell().
-    void ServerSession::SetExternalDoorbells(Transport::Doorbell* consumer,
-                                             Transport::Doorbell* producer) {
+    void ServerSession::SetExternalDoorbells(Transport::Doorbell* consumer, Transport::Doorbell* producer) {
         m_externalConsumerBell = consumer;
         m_externalProducerBell = producer;
     }
@@ -1040,8 +1376,9 @@ namespace MobileGL::MG_Remote::Server {
         if (m_transport == nullptr) {
             // @Ph-declined (ID-P7-1): returns Doorbell& - no bell exists to hand back before
             // Accept(); a call-order invariant, not a peer's bytes.
-            SessionFail(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"ServerSession::ConsumerDoorbell\"} - no "
-                    "transport; Accept() has not run");
+            SessionFail(MGFatalFamily::ProtocolCorruption,
+                        "MGPipe: Fatal{ProtocolCorruption, \"ServerSession::ConsumerDoorbell\"} - no "
+                        "transport; Accept() has not run");
         }
         if (m_transport->Role() == Transport::TransportRole::InProcess) {
             return static_cast<Transport::InProcessTransport*>(m_transport)->SelfDoorbell();
@@ -1051,9 +1388,10 @@ namespace MobileGL::MG_Remote::Server {
         // every transport has to invent a home for.
         // @Ph-declined (ID-P7-1): returns Doorbell& for a transport role this build wires no
         // pair for - a build-shape fact, not a peer's bytes, and no reference to decline with.
-        SessionFail(MGFatalFamily::UnmigratedVerb, "MGPipe: Fatal{UnmigratedVerb, \"ServerSession::ConsumerDoorbell\"} - transport "
-                "role %u has no doorbell pair yet; that is P6's SocketTransport",
-                static_cast<unsigned>(m_transport->Role()));
+        SessionFail(MGFatalFamily::UnmigratedVerb,
+                    "MGPipe: Fatal{UnmigratedVerb, \"ServerSession::ConsumerDoorbell\"} - transport "
+                    "role %u has no doorbell pair yet; that is P6's SocketTransport",
+                    static_cast<unsigned>(m_transport->Role()));
     }
 
     Transport::Doorbell& ServerSession::ProducerDoorbell() {
@@ -1062,22 +1400,32 @@ namespace MobileGL::MG_Remote::Server {
         }
         if (m_transport == nullptr) {
             // @Ph-declined (ID-P7-1): returns Doorbell& - as ConsumerDoorbell above.
-            SessionFail(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"ServerSession::ProducerDoorbell\"} - no "
-                    "transport; Accept() has not run");
+            SessionFail(MGFatalFamily::ProtocolCorruption,
+                        "MGPipe: Fatal{ProtocolCorruption, \"ServerSession::ProducerDoorbell\"} - no "
+                        "transport; Accept() has not run");
         }
         if (m_transport->Role() == Transport::TransportRole::InProcess) {
             return static_cast<Transport::InProcessTransport*>(m_transport)->PeerDoorbell();
         }
         // @Ph-declined (ID-P7-1): returns Doorbell& - as ConsumerDoorbell above.
-        SessionFail(MGFatalFamily::UnmigratedVerb, "MGPipe: Fatal{UnmigratedVerb, \"ServerSession::ProducerDoorbell\"} - transport "
-                "role %u has no doorbell pair yet; that is P6's SocketTransport",
-                static_cast<unsigned>(m_transport->Role()));
+        SessionFail(MGFatalFamily::UnmigratedVerb,
+                    "MGPipe: Fatal{UnmigratedVerb, \"ServerSession::ProducerDoorbell\"} - transport "
+                    "role %u has no doorbell pair yet; that is P6's SocketTransport",
+                    static_cast<unsigned>(m_transport->Role()));
     }
 
-    Transport::SessionSegments& ServerSession::Shm() { return m_link->Memory(); }
-    Transport::SessionConsumer& ServerSession::Consumer() { return m_consumer; }
-    Transport::EventRingProducer& ServerSession::Events() { return *m_events; }
-    Transport::ITransport* ServerSession::Control_Plane() { return m_transport; }
+    Transport::SessionSegments& ServerSession::Shm() {
+        return m_link->Memory();
+    }
+    Transport::SessionConsumer& ServerSession::Consumer() {
+        return m_consumer;
+    }
+    Transport::EventRingProducer& ServerSession::Events() {
+        return *m_events;
+    }
+    Transport::ITransport* ServerSession::Control_Plane() {
+        return m_transport;
+    }
 
     void ServerSession::PublishEvents() {
         if (!m_accepted) {
@@ -1108,8 +1456,7 @@ namespace MobileGL::MG_Remote::Server {
         }
         const Uint32 messageBytes = static_cast<Uint32>(length) + 1;
         const Uint64 payloadBytes = sizeof(Transport::EventGlErrorHead) + messageBytes;
-        void* slot = ReserveEventOrBlock(*this, Transport::kEventGlError, "kEventGlError",
-                                         payloadBytes);
+        void* slot = ReserveEventOrBlock(*this, Transport::kEventGlError, "kEventGlError", payloadBytes);
         Transport::EventGlErrorHead head{};
         head.Code = code;
         head.MessageBytes = messageBytes;
@@ -1120,6 +1467,27 @@ namespace MobileGL::MG_Remote::Server {
         }
         tail[length] = '\0';
         PublishEvents();
+    }
+
+    void ServerSession::PostFenceSignaled(MG_Pipe::MGPipeHandle fence) {
+        if (!m_accepted) {
+            MGLOG_E_ONCE("MG_Remote server: PostFenceSignaled {%u, %u} before Accept - dropped, "
+                         "there is no SEG_EVENT to carry it on",
+                         fence.Slot, fence.Gen);
+            return;
+        }
+        void* slot = ReserveEventOrBlock(*this, Transport::kEventFenceSignaled, "kEventFenceSignaled",
+                                         sizeof(Transport::EventFenceSignaledHead));
+        Transport::EventFenceSignaledHead head{};
+        head.Fence.Slot = fence.Slot;
+        head.Fence.Gen = fence.Gen;
+        std::memcpy(slot, &head, sizeof(head));
+        PublishEvents();
+    }
+
+    Bool ServerSession::EventRingHasRoom() const {
+        if (!m_accepted || m_link == nullptr) return false;
+        return m_link->Signals().EventRingFull->load(std::memory_order_acquire) == 0;
     }
 
     // PH-6 (ID-P7-2). THE FIRST DROP, AND THE LATCH IT RAISES.

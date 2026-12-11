@@ -50,13 +50,22 @@ namespace MGITest {
     // has to be made before the compiler sees it rather than by __has_include.
     bool PersistentMapTrackerAvailable();
 
-    // MG_Remote::Client::PersistentMapTracker::IsLivePersistentMap() for this buffer - b1-v1.md
+    // MG_Record::PersistentMapTracker::IsLivePersistentMap() for this buffer - b1-v1.md
     // 4.1 item 2. The membership set is meant to be exactly the early-out chain of
     // SyncPersistentMappedRange; asking it here is what makes a drift between the two fail in a
     // named test rather than silently stop the push.
     //
     // Same contract as above: false means "could not look".
     bool PeekBufferIsLivePersistentMap(unsigned int bufferName, bool* outLive);
+
+    // The two production calls that take a buffer out of the tracker's set and put it back:
+    // PersistentMapTracker::Forget, which an unmap or a destroy reaches, and
+    // BufferObject::NotePersistentMapStateChanged, which every map-state change makes. They let
+    // a scenario show the push is the only route a coherent write takes to the server.
+    //
+    // Same contract: false means "could not reach the tracker", and nothing was changed.
+    bool ForgetLivePersistentMap(unsigned int bufferName);
+    bool ReannounceLivePersistentMap(unsigned int bufferName);
 
     // Separate-process clients own these counters; the remote Present window
     // belongs to the server and cannot report client map acquisitions or bytes.

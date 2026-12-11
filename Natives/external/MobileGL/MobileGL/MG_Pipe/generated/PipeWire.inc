@@ -151,7 +151,11 @@ enum class MGPWireOp : Uint16 {
     SetContextValues = 79,
     SetProgramBindings = 80,
     DeleteStreamOutput = 81,
-    kOpCount = 82,
+    ReadPixelsToBuffer = 82,
+    GetTextureImageToBuffer = 83,
+    BindContext = 84,
+    SharedImage = 85,
+    kOpCount = 86,
 };
 
 // THE FLAGS, EXPORTED ONCE, INDEXED BY OPCODE (P5 R-13.4). MGPWireRecHeader::Flags is
@@ -162,8 +166,8 @@ enum class MGPWireOp : Uint16 {
 // GetCaps and CreateSamplerState came to carry an MGPBlobRef member with no kHasBlob on
 // their line at all - nothing compared the two, because nothing had both in one place.
 //
-// Index 0 is MGPWireOp::kInvalid and is kNone: the catalogue is 1-based, and an encoder
-// that reads flags for an opcode it never got from the catalogue must see the empty set
+// Index 0 is MGPWireOp::kInvalid and is kNone: the catalog is 1-based, and an encoder
+// that reads flags for an opcode it never got from the catalog must see the empty set
 // rather than another call's flags.
 //
 // kHasBlob here means EXACTLY "the payload owns an MGPBlobRef member". Three calls carry
@@ -254,13 +258,17 @@ inline constexpr Uint32 kMGPipeCallFlags[static_cast<SizeT>(MGPWireOp::kOpCount)
     /* 79 SetContextValues        */ static_cast<Uint32>(kNone),
     /* 80 SetProgramBindings      */ static_cast<Uint32>(kVarTail | kHostSpan),
     /* 81 DeleteStreamOutput      */ static_cast<Uint32>(kNone),
+    /* 82 ReadPixelsToBuffer      */ static_cast<Uint32>(kNone),
+    /* 83 GetTextureImageToBuffer */ static_cast<Uint32>(kNone),
+    /* 84 BindContext             */ static_cast<Uint32>(kNone),
+    /* 85 SharedImage             */ static_cast<Uint32>(kReplySlot),
 };
 static_assert(sizeof(kMGPipeCallFlags) / sizeof(kMGPipeCallFlags[0]) ==
                   static_cast<SizeT>(MGPWireOp::kOpCount),
               "the flags table and the opcode space disagree");
 
 // The only supported read of the table. Out-of-range is kNone rather than undefined
-// behaviour, because the one caller that can pass a bad opcode is a decoder holding bytes
+// behavior, because the one caller that can pass a bad opcode is a decoder holding bytes
 // off a stream, and it must reach its own Fatal{ProtocolCorruption} rather than read past
 // the array on the way there.
 inline constexpr Uint32 MGPipeCallFlagsFor(MGPWireOp op) {
@@ -269,7 +277,7 @@ inline constexpr Uint32 MGPipeCallFlagsFor(MGPWireOp op) {
                                                            : static_cast<Uint32>(kNone);
 }
 
-// The catalogue class of every opcode, indexed the same way; index 0 is kCallClassCount,
+// The catalog class of every opcode, indexed the same way; index 0 is kCallClassCount,
 // never a real class, for the flags table's reason.
 inline constexpr Uint8 kMGPipeCallClasses[static_cast<SizeT>(MGPWireOp::kOpCount)] = {
     /*  0                         */ static_cast<Uint8>(kCallClassCount),
@@ -355,6 +363,10 @@ inline constexpr Uint8 kMGPipeCallClasses[static_cast<SizeT>(MGPWireOp::kOpCount
     /* 79 SetContextValues        */ static_cast<Uint8>(kCtxState),
     /* 80 SetProgramBindings      */ static_cast<Uint8>(kCtxState),
     /* 81 DeleteStreamOutput      */ static_cast<Uint8>(kCtxVerb),
+    /* 82 ReadPixelsToBuffer      */ static_cast<Uint8>(kCtxVerb),
+    /* 83 GetTextureImageToBuffer */ static_cast<Uint8>(kCtxObject),
+    /* 84 BindContext             */ static_cast<Uint8>(kScreen),
+    /* 85 SharedImage             */ static_cast<Uint8>(kScreen),
 };
 static_assert(sizeof(kMGPipeCallClasses) / sizeof(kMGPipeCallClasses[0]) ==
                   static_cast<SizeT>(MGPWireOp::kOpCount),
@@ -367,9 +379,9 @@ inline constexpr MGPipeCallClass MGPipeCallClassFor(MGPWireOp op) {
                    : kCallClassCount;
 }
 
-// P5e (MG_Remote/CONTRACT-P5E.md 2.2): THE WAIT CLASS OF EVERY OPCODE, indexed the same way.
+// P5e (2.2): THE WAIT CLASS OF EVERY OPCODE, indexed the same way.
 // Index 0 is kWaitClassCount - never a real class - for the flags table's reason: the one
-// caller that can pass an opcode this catalogue never produced is a decoder holding bytes off
+// caller that can pass an opcode this catalog never produced is a decoder holding bytes off
 // a stream, and it must reach its own Fatal{ProtocolCorruption} rather than a wait decision.
 //
 // This is the STATIC HALF of MGPipeBarriered(op, payload, applierState), the predicate the emit
@@ -431,8 +443,8 @@ inline constexpr Uint8 kMGPipeWaitClasses[static_cast<SizeT>(MGPWireOp::kOpCount
     /* 50 ResourceSubDataComplete */ static_cast<Uint8>(kWaitNone),
     /* 51 ResourceFlushRange      */ static_cast<Uint8>(kWaitNone),
     /* 52 ResourceReadback        */ static_cast<Uint8>(kWaitReply),
-    /* 53 ResourceCopyRegion      */ static_cast<Uint8>(kWaitApplied),
-    /* 54 GenerateMipmap          */ static_cast<Uint8>(kWaitApplied),
+    /* 53 ResourceCopyRegion      */ static_cast<Uint8>(kWaitNone),
+    /* 54 GenerateMipmap          */ static_cast<Uint8>(kWaitNone),
     /* 55 GetTextureImage         */ static_cast<Uint8>(kWaitReply),
     /* 56 Blit                    */ static_cast<Uint8>(kWaitNone),
     /* 57 Clear                   */ static_cast<Uint8>(kWaitNone),
@@ -440,10 +452,10 @@ inline constexpr Uint8 kMGPipeWaitClasses[static_cast<SizeT>(MGPWireOp::kOpCount
     /* 59 DrawVbo                 */ static_cast<Uint8>(kWaitNone),
     /* 60 LaunchGrid              */ static_cast<Uint8>(kWaitNone),
     /* 61 MemoryBarrier           */ static_cast<Uint8>(kWaitNone),
-    /* 62 BeginStreamOutput       */ static_cast<Uint8>(kWaitApplied),
-    /* 63 EndStreamOutput         */ static_cast<Uint8>(kWaitApplied),
-    /* 64 PauseStreamOutput       */ static_cast<Uint8>(kWaitApplied),
-    /* 65 ResumeStreamOutput      */ static_cast<Uint8>(kWaitApplied),
+    /* 62 BeginStreamOutput       */ static_cast<Uint8>(kWaitNone),
+    /* 63 EndStreamOutput         */ static_cast<Uint8>(kWaitNone),
+    /* 64 PauseStreamOutput       */ static_cast<Uint8>(kWaitNone),
+    /* 65 ResumeStreamOutput      */ static_cast<Uint8>(kWaitNone),
     /* 66 Flush                   */ static_cast<Uint8>(kWaitNone),
     /* 67 Present                 */ static_cast<Uint8>(kWaitPresent),
     /* 68 SetSwapInterval         */ static_cast<Uint8>(kWaitNone),
@@ -452,14 +464,18 @@ inline constexpr Uint8 kMGPipeWaitClasses[static_cast<SizeT>(MGPWireOp::kOpCount
     /* 71 FenceWaitServer         */ static_cast<Uint8>(kWaitNone),
     /* 72 BindShaderImage         */ static_cast<Uint8>(kWaitNone),
     /* 73 PatchParameter          */ static_cast<Uint8>(kWaitNone),
-    /* 74 BindStreamOutput        */ static_cast<Uint8>(kWaitApplied),
-    /* 75 SetStorageBlockBinding  */ static_cast<Uint8>(kWaitApplied),
-    /* 76 CopyFramebufferToTexture*/ static_cast<Uint8>(kWaitApplied),
+    /* 74 BindStreamOutput        */ static_cast<Uint8>(kWaitNone),
+    /* 75 SetStorageBlockBinding  */ static_cast<Uint8>(kWaitNone),
+    /* 76 CopyFramebufferToTexture*/ static_cast<Uint8>(kWaitNone),
     /* 77 ApplierReset            */ static_cast<Uint8>(kWaitApplied),
     /* 78 ObjectDeath             */ static_cast<Uint8>(kWaitNone),
     /* 79 SetContextValues        */ static_cast<Uint8>(kWaitNone),
     /* 80 SetProgramBindings      */ static_cast<Uint8>(kWaitNone),
     /* 81 DeleteStreamOutput      */ static_cast<Uint8>(kWaitNone),
+    /* 82 ReadPixelsToBuffer      */ static_cast<Uint8>(kWaitNone),
+    /* 83 GetTextureImageToBuffer */ static_cast<Uint8>(kWaitNone),
+    /* 84 BindContext             */ static_cast<Uint8>(kWaitNone),
+    /* 85 SharedImage             */ static_cast<Uint8>(kWaitReply),
 };
 static_assert(sizeof(kMGPipeWaitClasses) / sizeof(kMGPipeWaitClasses[0]) ==
                   static_cast<SizeT>(MGPWireOp::kOpCount),
@@ -473,7 +489,7 @@ inline constexpr MGPipeWaitClass MGPipeWaitClassFor(MGPWireOp op) {
 }
 
 // THE COLUMN'S OWN INVARIANT, stated in C++ as well as in the generator: a reply-slot row
-// waits for its reply and a waiting row owns a slot. gen_pipe.py refuses a catalogue where the
+// waits for its reply and a waiting row owns a slot. gen_pipe.py refuses a catalog where the
 // two disagree, and this is the same statement where a reader of the generated table will look
 // for it - a kReplySlot row that did not wait would run on and read a slot nobody had posted
 // into, and a kWaitReply row with no slot would block on an answer nobody posts.
@@ -488,7 +504,7 @@ static_assert(MGPipeWaitClassFor(MGPWireOp::ApplierReset) == kWaitApplied,
 static_assert(MGPipeWaitClassFor(MGPWireOp::ReadPixels) == kWaitReply,
               "a readback's answer is not derivable (R-5)");
 
-// Spot checks the generator states about its own output, so that a catalogue edit that
+// Spot checks the generator states about its own output, so that a catalog edit that
 // silently drops a flag is a build break here and not a wrong decode six packages away.
 static_assert(MGPipeCallFlagsFor(MGPWireOp::kInvalid) == static_cast<Uint32>(kNone),
               "opcode 0 is not a call and carries no flags");
@@ -1174,6 +1190,38 @@ static_assert(sizeof(MGPWireRec_DeleteStreamOutput) ==
                   ((sizeof(MGPWireRecHeader) + sizeof(MGPStreamOutputBind) + 7u) & ~SizeT(7u)),
               "MGPWireRec_DeleteStreamOutput gained padding; the wire format moved");
 
+struct alignas(8) MGPWireRec_ReadPixelsToBuffer {
+    MGPWireRecHeader Header;
+    MGPReadbackToBuffer Payload;
+};
+static_assert(sizeof(MGPWireRec_ReadPixelsToBuffer) ==
+                  ((sizeof(MGPWireRecHeader) + sizeof(MGPReadbackToBuffer) + 7u) & ~SizeT(7u)),
+              "MGPWireRec_ReadPixelsToBuffer gained padding; the wire format moved");
+
+struct alignas(8) MGPWireRec_GetTextureImageToBuffer {
+    MGPWireRecHeader Header;
+    MGPReadbackToBuffer Payload;
+};
+static_assert(sizeof(MGPWireRec_GetTextureImageToBuffer) ==
+                  ((sizeof(MGPWireRecHeader) + sizeof(MGPReadbackToBuffer) + 7u) & ~SizeT(7u)),
+              "MGPWireRec_GetTextureImageToBuffer gained padding; the wire format moved");
+
+struct alignas(8) MGPWireRec_BindContext {
+    MGPWireRecHeader Header;
+    MGPBindContext Payload;
+};
+static_assert(sizeof(MGPWireRec_BindContext) ==
+                  ((sizeof(MGPWireRecHeader) + sizeof(MGPBindContext) + 7u) & ~SizeT(7u)),
+              "MGPWireRec_BindContext gained padding; the wire format moved");
+
+struct alignas(8) MGPWireRec_SharedImage {
+    MGPWireRecHeader Header;
+    MGPSharedImageOp Payload;
+};
+static_assert(sizeof(MGPWireRec_SharedImage) ==
+                  ((sizeof(MGPWireRecHeader) + sizeof(MGPSharedImageOp) + 7u) & ~SizeT(7u)),
+              "MGPWireRec_SharedImage gained padding; the wire format moved");
+
 [[noreturn]] inline void MGPipeWireProtocolFatal(const char* call, Uint64 size, Uint64 remaining) {
     MGLOG_F("MGPipe: protocol corruption applying %s: size=%llu remaining=%llu", call,
             static_cast<unsigned long long>(size), static_cast<unsigned long long>(remaining));
@@ -1211,9 +1259,9 @@ inline MGPipeWireRecordApplyFn gMGPipeWireRecordApply = nullptr;
 // record's own count fields and require it to EQUAL MGPWireRecHeader::Size - belongs to the
 // decoder, which has the payload (MG_Remote/Wire's MGPipeWireRecordLayout, P5 w1).
 //
-// The switch and the opcode enum come from the same list, so a call added to the catalogue
+// The switch and the opcode enum come from the same list, so a call added to the catalog
 // cannot be forgotten here; the default arm is for the opcode that never came from this
-// catalogue at all - a byte off a corrupt stream - and it is fatal for the same reason the
+// catalog at all - a byte off a corrupt stream - and it is fatal for the same reason the
 // bounds check is.
 //
 // With no decoder installed - every monolith build, and a split build before
@@ -1466,6 +1514,18 @@ inline Bool MGPipeApplyWireRecord(MGPWireOp op, const void* record, Uint64 size,
     case MGPWireOp::DeleteStreamOutput:
         MGP_WIRE_CHECK_BOUNDS(MGPWireRec_DeleteStreamOutput, "DeleteStreamOutput");
         break;
+    case MGPWireOp::ReadPixelsToBuffer:
+        MGP_WIRE_CHECK_BOUNDS(MGPWireRec_ReadPixelsToBuffer, "ReadPixelsToBuffer");
+        break;
+    case MGPWireOp::GetTextureImageToBuffer:
+        MGP_WIRE_CHECK_BOUNDS(MGPWireRec_GetTextureImageToBuffer, "GetTextureImageToBuffer");
+        break;
+    case MGPWireOp::BindContext:
+        MGP_WIRE_CHECK_BOUNDS(MGPWireRec_BindContext, "BindContext");
+        break;
+    case MGPWireOp::SharedImage:
+        MGP_WIRE_CHECK_BOUNDS(MGPWireRec_SharedImage, "SharedImage");
+        break;
     case MGPWireOp::kInvalid:
     case MGPWireOp::kOpCount:
     default:
@@ -1480,11 +1540,3 @@ inline Bool MGPipeApplyWireRecord(MGPWireOp op, const void* record, Uint64 size,
 }
 
 #undef MGP_WIRE_CHECK_BOUNDS
-
-// The ResidualValueBlock layout, from PipeFields.def's
-// MGP_FIELDS_ResidualValueBlock. Retiring a field without lowering
-// MGL_RESIDUAL_BLOCK_SIZE is a build break, which is the point.
-static_assert(offsetof(ResidualValueBlock, CapabilityBits) == 0,
-              "the residual block's first member must sit at offset 0");
-static_assert(sizeof(ResidualValueBlock) == MGL_RESIDUAL_BLOCK_SIZE,
-              "the residual ratchet only ever goes down");

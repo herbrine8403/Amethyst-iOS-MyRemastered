@@ -134,19 +134,15 @@ namespace {
         PS::Init();
 
         for (Uint32 i = 0; i < 5; ++i) {
-#if MOBILEGL_PIPE_PUSH
             PS::PublishGauge(PS::Gauge::ServerWaits, static_cast<Uint64>(100 * (i + 1)));
-#endif
             PS::OnPresent();
         }
         EXPECT_EQ(PS::FrameCount(), 5u);
-#if MOBILEGL_PIPE_PUSH
         // The gauge is a RUN TOTAL: publishing five increasing values leaves the last one,
         // never their sum. This is the mistake the report's first aggregation script made.
         // Gauges are push-only (gate G1, see PipeStats.h); the pull flavour keeps the case
         // registered for name parity and asserts only the window arithmetic above.
         EXPECT_EQ(PS::GaugeValue(PS::Gauge::ServerWaits), 500u);
-#endif
 
         MobileGL::MG_Config::Features.PipeStatsPeriod = saved;
         PS::Init();
@@ -228,11 +224,11 @@ namespace {
     // when a generator first calls it.
     TEST_F(PipeStatsTest, PayloadHistogramBucketsByPowerOfTwo) {
         PS::RecordDrawPayloadBytes(0);
-        PS::RecordDrawPayloadBytes(1);   // [1, 2)   -> bucket 1
-        PS::RecordDrawPayloadBytes(2);   // [2, 4)   -> bucket 2
-        PS::RecordDrawPayloadBytes(3);   // [2, 4)   -> bucket 2
-        PS::RecordDrawPayloadBytes(48);  // [32, 64) -> bucket 6
-        PS::RecordDrawPayloadBytes(64);  // [64, 128)-> bucket 7
+        PS::RecordDrawPayloadBytes(1);  // [1, 2)   -> bucket 1
+        PS::RecordDrawPayloadBytes(2);  // [2, 4)   -> bucket 2
+        PS::RecordDrawPayloadBytes(3);  // [2, 4)   -> bucket 2
+        PS::RecordDrawPayloadBytes(48); // [32, 64) -> bucket 6
+        PS::RecordDrawPayloadBytes(64); // [64, 128)-> bucket 7
 
         EXPECT_EQ(PS::TotalPayloadBucket(0), 1u);
         EXPECT_EQ(PS::TotalPayloadBucket(1), 1u);
@@ -268,7 +264,6 @@ namespace {
         }
         EXPECT_NE(line.find("gates["), String::npos) << line;
         EXPECT_NE(line.find("tex[emit="), String::npos) << line;
-#if MOBILEGL_PIPE_PUSH
         // P2's two render-state CSO counters ride the same line, short-named. Push-only:
         // the pull build has no CSO to mint and must stay symbol-identical.
         EXPECT_NE(line.find("cso[csom="), String::npos) << line;
@@ -311,7 +306,9 @@ namespace {
         EXPECT_NE(line.find(" wlivepk="), String::npos) << line;
         EXPECT_NE(line.find(" wdefpk="), String::npos) << line;
         EXPECT_NE(line.find(" wdefsync="), String::npos) << line;
-#endif
+        // The server's control-record counts, which CtWireScenario reads by these names.
+        EXPECT_NE(line.find(" ar="), String::npos) << line;
+        EXPECT_NE(line.find(" od="), String::npos) << line;
     }
 
     // Per-frame fields carry two decimals for the same reason acc/draw does: they are small
@@ -329,7 +326,6 @@ namespace {
         EXPECT_NE(line.find("buf=97.14"), String::npos) << line;
     }
 
-#if MOBILEGL_PIPE_PUSH
     // P6 GATE 8's TWO NUMBERS (CONTRACT-P6.md §9 item 8), and each half is pinned because each
     // half is a way the deliverable can be wrong without looking wrong.
     //
@@ -347,12 +343,11 @@ namespace {
         EXPECT_EQ(PS::TotalBytes(PS::ByteClass::StageSegmentBytes), 6144u);
         EXPECT_EQ(PS::FrameBytes(PS::ByteClass::StageSegmentBytes), 0u) << "a Present clears the frame";
         // 6144 over one frame, two decimals, in the ordinary bytes[] bracket.
-        EXPECT_NE(PS::FormatWindowLine().find("seg=6144.00"), String::npos)
-            << PS::FormatWindowLine();
+        EXPECT_NE(PS::FormatWindowLine().find("seg=6144.00"), String::npos) << PS::FormatWindowLine();
 
         PS::AdvanceSummaryWindow();
         // And it obeys the file's LABEL rule, not a rule of its own: the new window has no
-        // Present in it, so the bracket is relabelled "bytes[" and `seg` carries the window
+        // Present in it, so the bracket is relabeled "bytes[" and `seg` carries the window
         // TOTAL verbatim rather than a figure divided by a faked frame count. That is the same
         // rule the bytes[] bracket follows and the same one the two window-total tests below
         // pin; asserting "seg=0.00" here is what the first cut of this case did, and it was
@@ -392,16 +387,17 @@ namespace {
         EXPECT_EQ(line.find("wrec/f=47.00"), String::npos) << line;
     }
 
-    // THE STAGED-BLOB DISTRIBUTION, which is the optional deliverable MEASUREMENTS.md:342 says
-    // has never existed. It shares the draw-payload histogram's edges - bucket 0 is "0 bytes",
+    // THE STAGED-BLOB DISTRIBUTION, the optional deliverable: before this histogram the per-blob
+    // byte distribution after chunking had never been measured. It shares the draw-payload
+    // histogram's edges - bucket 0 is "0 bytes",
     // bucket n>0 is [2^(n-1), 2^n) - so the two are read the same way, and it is a COUNT per
     // bucket rather than a byte sum: the shape is the deliverable and the bytes have their own
     // counter in `seg`.
     TEST_F(PipeStatsTest, StagedBlobHistogramSharesThePayloadBucketEdges) {
-        PS::RecordStagedBlobBytes(1);        // [1, 2)     -> bucket 1
-        PS::RecordStagedBlobBytes(4096);     // [4096,8192)-> bucket 13
-        PS::RecordStagedBlobBytes(4096);     // same bucket
-        PS::RecordStagedBlobBytes(8192);     // [8192,...) -> bucket 14: the edge is exclusive
+        PS::RecordStagedBlobBytes(1);    // [1, 2)     -> bucket 1
+        PS::RecordStagedBlobBytes(4096); // [4096,8192)-> bucket 13
+        PS::RecordStagedBlobBytes(4096); // same bucket
+        PS::RecordStagedBlobBytes(8192); // [8192,...) -> bucket 14: the edge is exclusive
 
         EXPECT_EQ(PS::TotalStagedBlobBucket(1), 1u);
         EXPECT_EQ(PS::TotalStagedBlobBucket(13), 2u);
@@ -431,11 +427,8 @@ namespace {
         // The ordering is the JSON document's shape, not decoration: the new array is a SIBLING
         // of the draw-payload one, so a reader that walks the object finds both where the two
         // comments say they are.
-        EXPECT_LT(json.find("\"cmd-bytes-per-draw-histogram\""),
-                  json.find("\"staged-blob-bytes-histogram\""))
-            << json;
+        EXPECT_LT(json.find("\"cmd-bytes-per-draw-histogram\""), json.find("\"staged-blob-bytes-histogram\"")) << json;
     }
-#endif
 
     // Successive summaries report WINDOWS, not run totals: a run total over a workload that
     // changes shape (load, then steady state) averages away the very number section 2.3.1
@@ -495,7 +488,7 @@ namespace {
         EXPECT_EQ(PS::FrameCount(), 0u);
         EXPECT_NE(line.find("window=0"), String::npos) << line;
         EXPECT_NE(line.find("draws/f=n/a"), String::npos) << line;
-        // The bracket is relabelled rather than divided: totals, and marked as totals.
+        // The bracket is relabeled rather than divided: totals, and marked as totals.
         EXPECT_EQ(line.find("bytes/f["), String::npos) << line;
         EXPECT_NE(line.find("bytes[buf=1404550"), String::npos) << line;
     }
@@ -536,7 +529,6 @@ namespace {
         EXPECT_STREQ(PS::NameOf(PS::ByteClass::StageIndirectCmd), "stage-indirect-cmd");
         EXPECT_STREQ(PS::NameOf(PS::ByteClass::PersistentMapPush), "persistent-map-push");
         EXPECT_STREQ(PS::NameOf(PS::ByteClass::ResidualValueBlock), "residual-value-block");
-#if MOBILEGL_PIPE_PUSH
         EXPECT_STREQ(PS::NameOf(PS::CallClass::RenderStateCsoMints), "render-state-cso-mints");
         EXPECT_STREQ(PS::NameOf(PS::CallClass::RenderStateCsoBinds), "render-state-cso-binds");
         EXPECT_STREQ(PS::NameOf(PS::CallClass::MapPersistentRoundtrips), "map-persistent-roundtrips");
@@ -549,14 +541,14 @@ namespace {
         EXPECT_STREQ(PS::NameOf(PS::CallClass::SamplerViewEmissions), "sampler-view-emissions");
         EXPECT_STREQ(PS::NameOf(PS::CallClass::SamplerStateEmissions), "sampler-state-emissions");
         EXPECT_STREQ(PS::NameOf(PS::CallClass::ShaderImageEmissions), "shader-image-emissions");
-        EXPECT_STREQ(PS::NameOf(PS::CallClass::ClientTextureUploadEmissions),
-                     "client-tex-upload-emissions");
+        EXPECT_STREQ(PS::NameOf(PS::CallClass::ClientTextureUploadEmissions), "client-tex-upload-emissions");
         EXPECT_STREQ(PS::NameOf(PS::ByteClass::CsoBlobBytes), "cso-blob-bytes");
         // P6 gate 8's two, under their long names - the JSON dump keys and the names the
         // MEASUREMENTS.md entry will quote.
         EXPECT_STREQ(PS::NameOf(PS::ByteClass::StageSegmentBytes), "stage-segment-bytes");
         EXPECT_STREQ(PS::NameOf(PS::CallClass::WireRecords), "wire-records");
-#endif
+        EXPECT_STREQ(PS::NameOf(PS::CallClass::ApplierResets), "applier-resets");
+        EXPECT_STREQ(PS::NameOf(PS::CallClass::ObjectDeaths), "object-deaths");
         EXPECT_STREQ(PS::NameOf(PS::Gate::EsprytRenderState), "espryt-render-state");
         EXPECT_STREQ(PS::NameOf(PS::Gate::EsprytTextureSyncList), "espryt-texture-sync-list");
         EXPECT_STREQ(PS::NameOf(PS::Gate::EsprytUnitBindingsEpoch), "espryt-unit-bindings-epoch");
@@ -573,5 +565,24 @@ namespace {
             PS::OnPresent();
         }
         EXPECT_EQ(PS::FrameCount(), PS::SummaryFramePeriod());
+    }
+
+    // P8-D: the Magma wire arm's indirect-draw bracket. Its short names are what the create
+    // fixtures' measurement reads off the server's line, and its long names are
+    // what Harness/WireIndirectPeek.cpp's readers expect in the JSON dump.
+    TEST_F(PipeStatsTest, WireIndirectCountersPrintInTheirOwnBracket) {
+        PS::AddCalls(PS::CallClass::WireIndirectNativeDraws, 3);
+        PS::AddCalls(PS::CallClass::WireIndirectCpuExpansions, 2);
+        PS::AddCalls(PS::CallClass::WireHostWaitMicros, 1500);
+        PS::AddCalls(PS::CallClass::WireIndirectNativeDispatches, 4);
+        const String line = PS::FormatWindowLine();
+        EXPECT_NE(line.find("windr[wind=3 wixp=2 wibar=0 whw=0 whwi=0 whwus=1500 wdsp=4]"), String::npos) << line;
+        EXPECT_STREQ(PS::NameOf(PS::CallClass::WireIndirectNativeDispatches), "wire-indirect-native-dispatches");
+        EXPECT_STREQ(PS::NameOf(PS::CallClass::WireIndirectNativeDraws), "wire-indirect-native-draws");
+        EXPECT_STREQ(PS::NameOf(PS::CallClass::WireIndirectCpuExpansions), "wire-indirect-cpu-expansions");
+        EXPECT_STREQ(PS::NameOf(PS::CallClass::WireIndirectBarriers), "wire-indirect-barriers");
+        EXPECT_STREQ(PS::NameOf(PS::CallClass::WireHostWaits), "wire-host-waits");
+        EXPECT_STREQ(PS::NameOf(PS::CallClass::WireHostWaitsIndirect), "wire-host-waits-indirect");
+        EXPECT_STREQ(PS::NameOf(PS::CallClass::WireHostWaitMicros), "wire-host-wait-us");
     }
 } // namespace

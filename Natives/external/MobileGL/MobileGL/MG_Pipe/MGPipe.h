@@ -17,7 +17,7 @@
 // The MGPipe boundary (plan B section 4).
 //
 // The two interface tables are FUNCTION-POINTER STRUCTS, not virtual bases. Three reasons
-// out of this repository rather than out of gallium: the boundary already is a
+// out of this repository rather than out of other driver interfaces: the boundary already is a
 // function-pointer struct sitting on one hook point in MG_Backend/Init.cpp; a nullptr entry
 // already means "not implemented, frontend falls back", which is exactly what a
 // not-yet-migrated subsystem needs to say while it keeps pulling; and MG_Test already
@@ -54,22 +54,13 @@ namespace MobileGL::MG_Pipe {
         kOptional = 1u << 5,
     };
 
-    // P5e (MG_Remote/CONTRACT-P5E.md §2.2). THE FIFTH COLUMN OF PipeCalls.def: what the client
-    // does after publishing a record of this call, on a server that publishes
-    // kCapRunAheadApply. Unscoped for MGPipeCallClass's reason - PipeCalls.def spells these as
-    // bare tokens so the same file can be read by the C++ preprocessor and by
-    // scripts/gen_pipe.py, which generates MGPipeWaitClassFor(op) from it.
-    //
-    // IT IS A VALUE, NOT AN OPCODE AND NOT A FLAG. The wire carries the opcode and both roles
-    // recover the class from it, exactly as they recover the flags - which is the whole reason
-    // MGPipeBarriered(op, payload, applierState) can be one function computed identically by
-    // the emit table and by the sink instead of two copies that agree until they do not.
-    //
-    // kWaitNone is 0 so that an uninitialised read is the SAFE direction in exactly one sense
-    // and the dangerous one in the other, which is why nothing reads this table without an
-    // opcode that came out of the catalogue: MGPipeWaitClassFor answers kWaitClassCount for an
-    // opcode it does not know, and a caller holding bytes off a stream must reach its own
-    // Fatal{ProtocolCorruption} rather than a wait decision.
+    // The fifth column of PipeCalls.def: what the client does after publishing a record of this
+    // call to a server that publishes kCapRunAheadApply (ARCHITECTURE.md §11.6). Unscoped so the
+    // .def can use bare tokens for both the preprocessor and scripts/gen_pipe.py, which generates
+    // MGPipeWaitClassFor(op). Both roles recover the class from the opcode, so
+    // MGPipeBarriered(op, payload, applierState) is one function for the emit table and the sink.
+    // MGPipeWaitClassFor answers kWaitClassCount for an unknown opcode; a caller holding stream
+    // bytes must raise its own Fatal{ProtocolCorruption} rather than make a wait decision.
     enum MGPipeWaitClass : Uint8 {
         kWaitNone = 0,
         kWaitApplied,
@@ -87,7 +78,7 @@ namespace MobileGL::MG_Pipe {
     // ---- MOBILEGL_PIPE_PUSH's runtime bitmask (Config.h Features.PipePush) ----
     //
     // One bit per SUBSYSTEM, so an A/B is per subsystem rather than all-or-nothing, and
-    // bit 63 for the one BEHAVIOUR the design has to be measured against. Bits are
+    // bit 63 for the one BEHAVIOR the design has to be measured against. Bits are
     // allocated in ROADMAP order and never reused: an operator's recorded 0x7f has to keep
     // meaning what it meant.
     //
@@ -107,43 +98,17 @@ namespace MobileGL::MG_Pipe {
     // the other.
     inline constexpr Uint64 kMGPipeSubsystemResources = 1ull << 7;
     inline constexpr Uint64 kMGPipeSubsystemVertexInput = 1ull << 8;
-    // P4a's four. FOUR AND NOT ONE, for P3a's reason one level out: a framebuffer path that
-    // regressed, a texture path that regressed, a sampler path that regressed and a program
-    // path that regressed are four different findings, and clearing one must not disarm the
-    // other three.
-    //
-    // FOUR OF THE SIX FAMILIES CARRY A DEPENDENCY and it is diagnosed at the first use, never
-    // half-run - one Resolve<Family>SubsystemArm per family beside the backend's existing
-    // ResolveResourceSubsystemArm, and lazy rather than at bring-up because a pre-flight child
-    // dying on a signal makes a whole lane SKIP green.
-    //
-    // THE ROWS ARE IN SubsystemDeps.def, ONCE (P3b/P4b R-5), and this comment no longer
-    // restates them. It used to, and it was WRONG in two ways that nothing could fail: it said
-    // "THREE OF THEM" when there are six rows, and it said "the mirror pairs (10 without 11,
-    // 10 without 9, 7 without 10) are all fine" when 10-without-11 is precisely D-K2's FOURTH
-    // row (ID-14/ID-15) - refused by the server and withheld by the client, with PipeFill.cpp
-    // saying so out loud: "The brief's original 'bit 10 without 11 is fine' is WITHDRAWN for
-    // P4a as built." The audit found the same pair of defects repeated in
-    // MG_Backend/DirectGLES/Managers.h's header, i.e. in the header of the file that
-    // implements the refusal.
-    //
-    // THE MIRROR PAIRS THAT REALLY ARE FINE, said out loud rather than left as an absence,
-    // because a table is only trustworthy if what it does NOT contain was decided:
-    //   - bit 10 set, bit 9 clear: FINE. The legacy FBO sync reaches the texture twin through
-    //     SyncTextureObjectToBackend, which dispatches to the handle arm by itself.
-    //   - bit 11 set, bit 9 clear: FINE, for the same reason - a sampler view names a texture,
-    //     never a framebuffer.
-    //   - bit 7 set, bit 10 clear: FINE, and it is P3a's shipped configuration.
-    //   - bit 12 set with any or none of 9/10/11: FINE, per its own row.
-    //   - bit 10 set, bit 11 clear and its mirror are NOT fine; that is the fourth row.
+    // One bit each for the framebuffer, texture-resource, sampler and program families. Bits
+    // 0-13 are fixed on (ConfigLoader.cpp refuses a cleared one at startup); the dependencies
+    // between bits are in SubsystemDeps.def.
     inline constexpr Uint64 kMGPipeSubsystemFramebuffer = 1ull << 9;       // set_framebuffer_state
     inline constexpr Uint64 kMGPipeSubsystemTextureResources = 1ull << 10; // texture + renderbuffer
-                                                                          // resource_*, set_texture_params
+                                                                           // resource_*, set_texture_params
     inline constexpr Uint64 kMGPipeSubsystemSamplers = 1ull << 11;         // sampler CSO, sampler view,
-                                                                          // the three unit sets
+                                                                           // the three unit sets
     inline constexpr Uint64 kMGPipeSubsystemPrograms = 1ull << 12;         // shader CSO, draw/dispatch
-                                                                          // program, global constants
-    // P5e's one (MG_Remote/CONTRACT-P5E.md §1). The INDEXED BUFFER BINDING POINTS: the three
+                                                                           // program, global constants
+    // P5e's one (§1). The INDEXED BUFFER BINDING POINTS: the three
     // dirty bits NewConstBuffers / NewShaderBuffers / NewSoTargets, the set_shader_buffers
     // emitter, and the backend's four binding-point walks. It is its own bit and not part of
     // bit 7's resource family for the reason every other split here has: a UBO/SSBO binding
@@ -155,10 +120,10 @@ namespace MobileGL::MG_Pipe {
     // which is how "THREE OF THEM" above stayed wrong through two phases.
     inline constexpr Uint64 kMGPipeSubsystemBufferBindings = 1ull << 13;
     // bits 14..62 reserved for the later phases, allocated in ROADMAP order.
-    // NOT a subsystem, a BEHAVIOUR: turn OFF client-side content addressing of CSOs, so
+    // NOT a subsystem, a BEHAVIOR: turn OFF client-side content addressing of CSOs, so
     // every pipeline-version change mints a fresh CSO and the map is never probed. This is
     // the negative control the whole CSO design is measured against (ROADMAP.md P2).
-    inline constexpr Uint64 kMGPipeBehaviourNoCsoContentAddressing = 1ull << 63;
+    inline constexpr Uint64 kMGPipeBehaviorNoCsoContentAddressing = 1ull << 63;
     // The default of a push build with the knob unset (ConfigLoader.cpp). Each phase's
     // constant STAYS, because it is the A/B control for the phase after it: P3a's
     // "everything P2 had and nothing of mine" arm is spelled MOBILEGL_PIPE_PUSH=0x7f.
@@ -168,16 +133,14 @@ namespace MobileGL::MG_Pipe {
     // had and nothing of mine" control, exactly as 0x7f was P3a's.
     inline constexpr Uint64 kMGPipeSubsystemsMigratedAtP4a = 0x1fffull; // bits 0..12
     static_assert(kMGPipeSubsystemsMigratedAtP4a ==
-                      (kMGPipeSubsystemsMigratedAtP3a | kMGPipeSubsystemFramebuffer |
-                       kMGPipeSubsystemTextureResources | kMGPipeSubsystemSamplers |
-                       kMGPipeSubsystemPrograms),
+                      (kMGPipeSubsystemsMigratedAtP3a | kMGPipeSubsystemFramebuffer | kMGPipeSubsystemTextureResources |
+                       kMGPipeSubsystemSamplers | kMGPipeSubsystemPrograms),
                   "the P4a phase constant and P4a's four subsystem bits have drifted");
     // P5e's, and P4a's is NOT edited: 0x1fff stays P5e's "everything P4a had and nothing of
     // mine" control, exactly as 0x1ff was P4a's and 0x7f was P3a's. The push default becomes
     // 0x3fff, so the A/B that reproduces today's picture is one bit cleared.
     inline constexpr Uint64 kMGPipeSubsystemsMigratedAtP5e = 0x3fffull; // bits 0..13
-    static_assert(kMGPipeSubsystemsMigratedAtP5e ==
-                      (kMGPipeSubsystemsMigratedAtP4a | kMGPipeSubsystemBufferBindings),
+    static_assert(kMGPipeSubsystemsMigratedAtP5e == (kMGPipeSubsystemsMigratedAtP4a | kMGPipeSubsystemBufferBindings),
                   "the P5e phase constant and P5e's subsystem bit have drifted");
 
     // ---- D-K2's dependency rule, in ONE place (P3b/P4b R-5) --------------------------------
@@ -234,7 +197,7 @@ namespace MobileGL::MG_Pipe {
         return "";
     }
 
-    // Rows 1 and 6 became live behaviour when D3 made every reader read the table (before that
+    // Rows 1 and 6 became live behavior when D3 made every reader read the table (before that
     // the bit-7 tests were hard-coded in Managers.cpp and DirectGLES.cpp and these rows were
     // dead data). An edit that drops either row now makes BOTH readers agree, so nothing
     // downstream can catch it; these two lines can.
@@ -252,7 +215,7 @@ namespace MobileGL::MG_Pipe {
     static_assert(MGPipeSubsystemDependenciesAreSet(kMGPipeSubsystemTextureResources, 0x1fffull),
                   "0x1fff is P4a's own arm and every row of it must be satisfied");
 
-    // The catalogue itself. Only macros, so it is safe to expand inside the namespace, and
+    // The catalog itself. Only macros, so it is safe to expand inside the namespace, and
     // consumers (the unit test, later the transport) get MGP_CALL_LIST from this header.
 #include "PipeCalls.def"
 

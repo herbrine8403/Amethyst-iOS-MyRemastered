@@ -6,41 +6,25 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
-// The client half of a session: the rings, the handshake, the verb barrier. Owner: package s1
-// (construction and handshake) with c1 (the barrier and the reply read). Signatures by c0.
-//
-// INPROC USES ShmSegment AND THE RING, NOT new[] AND NOT InProcessTransport's deques. That is
-// half of what "inproc runs the same G3 codec as spawn" means: InProcessTransport
-// (InProcessTransport.cpp:38-97) is two deque<vector<uint8_t>> plus two condvar doorbells, it
-// touches neither a ring nor a codec, and building the session on top of it instead of on top
-// of the ring would make the whole phase unfalsifiable. The transport supplies the two
-// DOORBELLS and the control plane; the records go through SEG_CMD.
-//
-// THE VERB BARRIER (R-1). After emitting a verb the client blocks until
-// RingControl::appliedSeq >= the seq it just got back from the encoder. It is not caution: 31
-// of the 63 PipeInputs fields are still filled by the client's residual pass out of a live
-// GLContext, so an unbarriered queue lets the server read a FUTURE value of them. Two
-// consequences that must be stated because both are load-bearing:
-//   - while the barrier holds, at most one of {GL thread, apply thread} is runnable, which is
-//     what makes a single process-wide gPipeInputs legal (table 3);
-//   - the barrier is a RETIRING object, not a design. It opens family by family as table 2's
-//     BARRIER-PULLED column empties, and each later package reports how many rows it left.
-//
-// THE BARRIER'S WAIT IS ALSO THE REPLY'S WAIT (R-3/R-5). The reply slot id IS the record seq,
-// so "wait for appliedSeq >= mySeq" and "wait for my answer" are one wait and the four Bool
-// acceptance returns, ReadPixels' pixels and MapPersistent's decline cost ZERO extra round
-// trips. The client MUST NOT re-derive any of those four answers locally - that is the c0f/c0g
-// defect P4a paid two contract corrections for, and "always accept" is ID-39's 66 lost uploads.
+// The client half of a session: the rings, the handshake and the record wait rule
+// (ARCHITECTURE.md §11.6). Inproc uses the same shared segments, ring and codec as spawn;
+// InProcessTransport supplies only the two doorbells and the control plane, so the inproc lane
+// exercises the real data path. The reply slot id is the record seq, so waiting for
+// appliedSeq >= seq is also the wait for the answer and a reply costs no extra round trip.
+// An answer the server may decline is read from its reply, never assumed: a client that assumed
+// "accepted" would clear its dirty flags for records the server dropped. Rows that skip the
+// answer (willReadReply=false) do so only where the client already knows it or nobody uses it.
 
 #pragma once
 #include "../Transport/ILink.h"
 #include "../Transport/ControlInbox.h"
 #include <Includes.h>
 
-#include <atomic>  // the device-lost latch is read off the GL thread
+#include <atomic> // the device-lost latch is read off the GL thread
 
 #include <Config.h>
 #include <MG_Pipe/MGPipe.h>
+#include <MG_Util/Damage/Damage.h>
 
 #include "../Server/ServerSpawn.h"
 #include "../Server/SurfaceControlFrame.h"
@@ -52,14 +36,18 @@
 #include "../Transport/RoleMemory.h"
 #include "../Transport/SessionRings.h"
 #include "../Transport/SocketTransport.h"
+#include "../Transport/AdoptT0.h"
 #include "../Wire/PipeWireCodec.h"
 #include "CapsMirror.h"
+
+#include <functional>
+#include <unordered_map>
 
 #include <memory>
 
 namespace MobileGL::MG_Remote::Transport {
     class InProcessTransport;
-}
+} // namespace MobileGL::MG_Remote::Transport
 
 namespace MobileGL::MG_Remote::Client {
 
@@ -68,23 +56,61 @@ namespace MobileGL::MG_Remote::Client {
         // Null until Start() succeeds; MG_Backend::Init() is the only caller of Start().
         static ClientSession* Active();
 
-        // P6 `dl` (CONTRACT-P6 5.3). THE DEVICE-LOST LATCH, and the two words that matter are
-        // SESSION-SCOPED and LATCH: it is set at most once per session and never cleared, because
-        // a session whose server died has nothing left to recover into. MOBILEGL_IPC_RESPAWN is
-        // where the recovery would go and it is a named refusal until some stage writes it.
-        //
-        // SET FROM Doorbell::PeerHungUp(), NEVER FROM A TIMEOUT. 5.4's whole point is that slow
-        // and dead are different states and must be told apart without a threshold: under P5e
-        // run-ahead a server one frame behind is the INTENDED steady state, so a latch armed by a
-        // deadline would fire on a healthy session under load. The descriptor answers instead.
-        //
-        // The static form answers false whenever no session is active, so monolith and the pull
-        // build get the honest answer with no branch of their own.
+        // Whether the device is lost for the calling thread. The latch is per session: set at
+        // most once, never cleared while that session lives. Recovery replaces the session
+        // (RecoverAfterDeviceLoss) and every context built before stays lost (ARCHITECTURE.md
+        // §15.3). It is set only when the peer hangs up or the server sends a SessionFault, never
+        // from a timeout: under run-ahead a server a frame behind is healthy. Also true inside
+        // ScopedWireMute and on a thread whose context belongs to a replaced session;
+        // ScopedCurrentSessionWork lifts the thread's staleness, not the latch. Otherwise false
+        // when no session is active (monolith).
         static Bool DeviceLost();
+        // The latch alone: is the ACTIVE session lost. What the EGL layer asks before recovering.
+        static Bool SessionLatchedLost();
 
         // Arms the latch and says why, once. Safe to call repeatedly and from any thread; only
         // the first call logs.
         void LatchDeviceLost(const char* why);
+        // Why the most recent session of this process was lost, in the latch's words (empty
+        // before any loss). Kept past the recovery, because the contexts of the lost session
+        // outlive it: glGetGraphicsResetStatus names it when it first reports a context's reset.
+        static String LastLossReason();
+
+        // A reply-owning record came back DECLINED where only a latched server declines (a
+        // readback). The server publishes its SessionFault on the control plane BEFORE it declines,
+        // so the frame - or the hangup that follows it - is what tells "lost" from a refusal. Pumps
+        // the control plane and asks the bell for up to `waitMs`; true when the session is lost.
+        Bool ConfirmLossAfterDecline(Uint32 waitMs);
+
+        // THE RECOVERY. Ends this lost session (Stop) and dials the configured server for a fresh
+        // one (StartSpawned); the new session forgets every client-side cache of the old one and
+        // advances MG_State's wire epoch, which is what makes every older GLContext lost. The
+        // caller (EGLImpl) holds the EGL operation lock, which every GL entry point also takes, so
+        // nothing else is emitting. Refused by name - and the session stays latched - under
+        // MOBILEGL_IPC_RECOVER=0, for a transport whose server cannot be dialed again (inproc,
+        // fd:), and when the server does not answer a probe. OK when a fresh session is up.
+        MobileGLResult RecoverAfterDeviceLoss();
+        // Sessions brought up in this process so far (the recovery's arm proof for a test).
+        static Uint64 SessionsStarted();
+
+        // While one is open on a thread, that thread's emissions are DECLINED as on a lost
+        // device: the lost contexts' objects die under it, and their deaths must not reach the
+        // fresh session.
+        struct ScopedWireMute {
+            ScopedWireMute();
+            ~ScopedWireMute();
+            ScopedWireMute(const ScopedWireMute&) = delete;
+            ScopedWireMute& operator=(const ScopedWireMute&) = delete;
+        };
+        // While one is open on a thread, the thread's own GL state does not make it "lost": EGL
+        // work that targets the current session on behalf of a thread whose current context is
+        // a lost one (it creates the replacement context, re-creates a surface).
+        struct ScopedCurrentSessionWork {
+            ScopedCurrentSessionWork();
+            ~ScopedCurrentSessionWork();
+            ScopedCurrentSessionWork(const ScopedCurrentSessionWork&) = delete;
+            ScopedCurrentSessionWork& operator=(const ScopedCurrentSessionWork&) = delete;
+        };
 
         // The bell this session parks on, for the `dl` red-once ONLY. A test cannot otherwise
         // ask the question the latch turns on - "did the peer hang up" is a fact about a
@@ -99,6 +125,15 @@ namespace MobileGL::MG_Remote::Client {
         // m_remoteControlMutex and drains first; a caller of this does neither, which is the
         // point. Null unless spawned.
         Transport::SocketTransport* ControlSocketForTest() { return m_socketTransport.get(); }
+        // P9 W3's fault injection F2 ONLY (EventForfeitPeerTest): the control READER, so a TCP peer
+        // can stop taking anything off its control connection - the server's forwarded log lines
+        // included - and later resume (ControlInbox::PauseReadingForTest). False when there is no
+        // reader to pause (not a stream session).
+        bool PauseControlReaderForTest(bool paused) {
+            if (!m_controlInbox) return false;
+            m_controlInbox->PauseReadingForTest(paused);
+            return true;
+        }
 
         // CONTRACT-P6 4.3: THE PID THE SERVER STATED IN ITS Welcome, which is not the same fact
         // as the pid this session's launcher recorded - that one is local knowledge, this one
@@ -120,37 +155,17 @@ namespace MobileGL::MG_Remote::Client {
         // ran monolith and went green" failure, and it must be loud.
         MobileGLResult Start(MG_Config::TransportMode mode, const String& endpoint);
 
-        // Start()'s second half: the handshake and everything after it, over a transport pair
-        // the CALLER made with InProcessTransport::CreatePair. Start() refuses every mode but
-        // `inproc`, makes the pair, and calls this; it is public for exactly one reason. The
-        // Welcome guard below (envelope->msg_as_Welcome() == nullptr, ID-46 finding 7) can only
-        // be reached by a frame that arrives on the server->client direction BEFORE the
-        // server's own Welcome, and Start() builds that pair itself, so no control could put
-        // one there. SessionHandshakeTest does it through here, and the null-union Welcome must
-        // come back as MOBILEGL_ERR_PROTOCOL_MISMATCH with the guard's own line. Not a second
-        // way to start a session: MG_Backend::Init() calls Start(), and nothing else may call
-        // this with a pair it did not just create.
-        // P6 `sm`: the spawn client's half. `transport` is this process's end of
-        // the control socket to an already-running server process; the two bell
-        // fds are this side's ends of the two bell pairs (ServerSpawn.h).
-        //
-        // It is the SAME handshake StartOverTransportPair runs, with three
-        // differences and no others: the server half happens in another process
-        // so there is no local Accept to call, the four segments arrive as
-        // descriptors over SCM_RIGHTS instead of being dup'ed from a local
-        // owner, and the bells are sockets rather than condvars. Everything
-        // below the attach - producer, reply pool, event ring, segment table,
-        // encoder - is byte for byte the inproc path, which is the property
-        // that makes "P6 is a transport swap" true of THIS function even though
-        // it is not true of the phase.
-        // `cp`: the remote control sink ServerLoop calls when the server is
-        // another process. Encode, send, wait for the SurfaceReply that carries
-        // OUR seq back.
+        // The sink ServerLoop calls when the server is another process: it encodes the frame,
+        // sends it and waits for the SurfaceReply carrying its seq.
+        // StartOverTransportPair (below) is Start()'s second half, over a pair the caller just
+        // made with InProcessTransport::CreatePair. It is public only so SessionHandshakeTest can
+        // put a frame ahead of the server's Welcome; production reaches it only through Start().
+        // StartSpawned and StartOverSocket run the same handshake against a server in another
+        // process.
         static MobileGLResult RemoteControlSinkThunk(void* user, Server::SurfaceControlFrame& frame);
         MobileGLResult RunRemoteSurfaceControlFrame(Server::SurfaceControlFrame& frame);
 
-        MobileGLResult FinishStartup(Transport::Doorbell* peerBell,
-                                     Transport::Doorbell* selfBell,
+        MobileGLResult FinishStartup(Transport::Doorbell* peerBell, Transport::Doorbell* selfBell,
                                      bool startApplyThreadHere);
 
         // `transport` is this process's end of a connection to an ALREADY
@@ -178,7 +193,7 @@ namespace MobileGL::MG_Remote::Client {
         Wire::PipeWireEncoder& Encoder();
         CapsMirror& Caps();
 
-        // Emit one record and, if the barrier is armed, wait for it. `replyOut`/`replyBytes`
+        // Emit one record and wait for it unless the wait rule lets it go. `replyOut`/`replyBytes`
         // name where a kReplySlot answer lands; pass {nullptr, 0} for a call that has none.
         // Returns the record's seq, which is also its reply-slot id.
         //
@@ -190,41 +205,88 @@ namespace MobileGL::MG_Remote::Client {
         //
         // Waiting is spin(MOBILEGL_IPC_SPIN_US) then park, through Doorbell::Wait, with
         // producerParked set before blocking - the shape Doorbell::Wait already implements.
-        Uint64 EmitAndWait(MG_Pipe::MGPWireOp op, const void* payload, Uint64 payloadBytes,
-                           const void* varTail, Uint64 varTailBytes, void* replyOut,
-                           Uint64 replyBytes, Int32* statusOut, Uint64* replySizeOut = nullptr);
+        Uint64 EmitAndWait(MG_Pipe::MGPWireOp op, const void* payload, Uint64 payloadBytes, const void* varTail,
+                           Uint64 varTailBytes, void* replyOut, Uint64 replyBytes, Int32* statusOut,
+                           Uint64* replySizeOut = nullptr);
 
         // The same call for a record that carries TWO tails (P5b d1: draw_vbo's user-index span
         // or its MGPDrawIndirect block behind the range array). The one-tail form above is this
         // one with a single WireTail; the barrier policy lives in exactly one body. A distinct
         // name rather than an overload, because `nullptr, 0` would match both.
         // P5e (ra, CONTRACT-P5E §2.5): `wantReply` is the ONE caller-side relaxation of the
-        // catalogue's reply rule, and it exists for exactly one row - resource_subdata's
+        // catalog's reply rule, and it exists for exactly one row - resource_subdata's
         // BUFFER half, whose Bool the only caller discards (PipeFill.cpp's
         // MGPipeEmitResourceSubData). The row keeps kReplySlot on the wire (the server still
-        // posts; an unread slot is harmless, ReplySlot.h:16, 105), so nothing about the
+        // posts; an unread slot is harmless, ReplySlotPool's seq-stamped slots), so nothing about the
         // protocol moves - what moves is that under run-ahead this client neither waits for
         // the answer nor reads it, which is what makes the 64 KB persistent-map push
-        // fire-and-forget instead of a hidden round trip per block. It is NOT a licence to
+        // fire-and-forget instead of a hidden round trip per block. It is NOT a license to
         // skip an answer a caller uses: R-5 still forbids re-deriving one locally, and every
         // other kReplySlot row passes true (the default) and waits.
         Uint64 EmitAndWaitTails(MG_Pipe::MGPWireOp op, const void* payload, Uint64 payloadBytes,
-                                const Wire::WireTail* tails, Uint32 tailCount, void* replyOut,
-                                Uint64 replyBytes, Int32* statusOut,
-                                Uint64* replySizeOut = nullptr, Bool wantReply = true);
+                                const Wire::WireTail* tails, Uint32 tailCount, void* replyOut, Uint64 replyBytes,
+                                Int32* statusOut, Uint64* replySizeOut = nullptr, Bool wantReply = true,
+                                Bool willReadReply = true);
 
-        // MOBILEGL_IPC_VERB_BARRIER. False is the R-1 negative control and is EXPECTED to be
-        // red; it must be run once and the way it goes red recorded.
-        Bool BarrierArmed() const;
+        // ---- P11 B2: T0 (B2) ------------------------------------
+        //
+        // Does this session adopt persistent stores through T0? Decided ONCE, lazily, at the first
+        // map_persistent - the first moment it matters, and one at which the server's first native
+        // bind has certainly republished its caps (a buffer store cannot exist before a
+        // make-current, and the make-current adopts what the bind published): the Hello asked T0
+        // (MOBILEGL_IPC_ADOPT_TIER=0 over shared segments) AND the server published kCapAdoptT0.
+        // A T0 the session asked for and cannot use is T2 plus ONE named line here
+        // (`Refuse{AdoptT0Unavailable, ...}`), never a Fatal.
+        Bool AdoptT0();
+        // T0's map_persistent: allocate the AHB, hold its lock, seed it from `seed` (the shadow),
+        // queue its Offer for the record's seq BEFORE the record is published (the order the
+        // server's inbox relies on), and wait for the answer. The held pointer on OK - the caller
+        // adopts it as the store's mapping - or null on DECLINED (the store stays T2).
+        void* AdoptPersistentT0(const MG_Pipe::MGPHandleOnly& handle, Uint64 size, const void* seed);
+        void* AdoptPersistentInProcess(const MG_Pipe::MGPHandleOnly& handle, Uint64 size, const void* seed);
+        // shared_image: emits `op` and waits
+        // for its answer. `sendFd` >= 0 (an Import) is queued on the aux socket for the record's
+        // seq BEFORE the record is published; `receivedFd` non-null (an Allocate) takes the
+        // descriptor the server queued before its answer. False = DECLINED (the server's log says
+        // why) or the descriptor did not travel.
+        Bool EmitSharedImage(const MG_Pipe::MGPSharedImageOp& op, int sendFd, MG_Pipe::MGPSharedImageReply* reply,
+                             int* receivedFd);
+        // The client's reference to buffer `handle`'s T0 store ends because the buffer was
+        // respecified or destroyed: unlock and release it. The server's import holds its own
+        // reference until its own fence for the store's last use has completed. No-op for a
+        // handle with no T0 store.
+        void ReleaseT0Store(MG_Pipe::MGPipeHandle handle);
+        // Per-session T0 arm proof (B2): stores the server imported, their bytes, and the
+        // map_persistent answers that came back DECLINED in a T0 session.
+        Uint64 T0StoresImported() const { return m_t0Imported; }
+        Uint64 T0BytesImported() const { return m_t0Bytes; }
+        Uint64 T0Declined() const { return m_t0Declined; }
+        // 1 when this session's knob asked for T0 (0, or unset) and it runs T2 instead: a stream
+        // data plane, or no kCapAdoptT0 at the first map_persistent. Counted whether the fallback
+        // was named (knob 0) or quiet (unset, the default).
+        Uint64 T0Fallbacks() const { return m_t0Fallbacks; }
+        // Test seam: 0 = queue each Offer before its record (the product order); > 0 = queue it
+        // that many ms AFTER the record is published, from another thread; < 0 = never queue it.
+        // What the host tests use to prove a late Offer still lands and a lost one is a named
+        // DECLINED rather than a hang.
+        static void SetT0OfferFaultForTest(Int32 delayMs);
+
+        // EmitAndWaitTails' `wantReply` and `willReadReply` are separate questions:
+        //   wantReply      this call blocks and reads the answer before it returns;
+        //   willReadReply  someone reads the answer at all, now or later (the create window emits
+        //                  with wantReply=false and its drain reads the answers afterwards).
+        // Only willReadReply=false lets the server skip the answer (Transport::kRecNoReply); the
+        // rows in WireTables.cpp that pass it each answer their caller locally. wantReply with
+        // !willReadReply, and !willReadReply on a row with no reply slot, are Fatal by name: the
+        // first would wait for an answer never sent, the second discards one never posted.
 
         // ---- P5e (ra): the wait rule (CONTRACT-P5E §1, §2.3, §2.4, §2.5) -------------------
 
-        // A CONJUNCTION OF THREE, LATCHED ONCE: `m_barrierArmed && Ipc.RunAhead &&
-        // Caps().HasCap(kCapRunAheadApply)`. The third conjunct is the server's own statement
-        // that it applies an unbarriered record without reading client memory, so run-ahead is
-        // never something the client can turn on by itself - on Magma, and on Espryt until the
-        // integration commit publishes bit 10, this answers false and EmitAndWaitTails runs
-        // today's lockstep path byte for byte.
+        // A CONJUNCTION OF TWO, LATCHED ONCE: `Ipc.RunAhead && Caps().HasCap(kCapRunAheadApply)`.
+        // The second conjunct is the server's own statement that it applies an unbarriered record
+        // without reading client memory, so run-ahead is never something the client can turn on
+        // by itself - on Magma, and on Espryt until the integration commit publishes bit 10,
+        // this answers false and EmitAndWaitTails runs today's lockstep path byte for byte.
         //
         // LATCHED AT THE FIRST CAPS ADOPTION AFTER Start, AND A LATER SNAPSHOT MAY ONLY TURN IT
         // OFF. A caps re-run cannot promote a lockstep server to a run-ahead one mid-frame:
@@ -233,7 +295,7 @@ namespace MobileGL::MG_Remote::Client {
         // direction - it only adds waits - so it is allowed.
         Bool RunAheadArmed() const;
 
-        // §2.3: the four O-class SharedPtr rows of gPipeInputs (PipeInputs.h:801-809 - the
+        // §2.3: the four O-class SharedPtr rows of gPipeInputs (PipeInputs' SharedPtr members - the
         // bound VAO and the three programs), dropped on the GL thread once a barriered apply
         // has returned. Under lockstep the next fill overwrites them within a verb; under
         // run-ahead the next fill may be a frame away, and a pinned VAO whose last owner ends
@@ -247,12 +309,21 @@ namespace MobileGL::MG_Remote::Client {
         // in the timeout Fatal, because "which forced wait wedged" is the whole diagnostic.
         // A no-op when run-ahead is not armed (the client is already in step by construction).
         void WaitForApplyToCatchUp(const char* why);
+        // P15 wait census (MOBILEGL_IPC_WAIT_STATS): the validate point names the verb whose
+        // barriered fill is about to quiesce the applier.
+        static void NoteBarrieredVerbForStats(const char* verb);
 
         // glFinish. Flush and Finish stay no-ops ON THE WIRE (ARCHITECTURE §11, :415) - there
         // is no record to emit - but "the GL commands issued so far have completed" cannot be
         // true while a run-ahead queue still holds them, so under run-ahead glFinish becomes
         // exactly WaitForApplyToCatchUp + the drain that comes with it.
         void Finish();
+        // P10 (CONTRACT-P10.md §1): a polling entry point (glClientWaitSync, glGetSynciv(
+        // GL_SYNC_STATUS)) is a doorbell point. Everything published so far - the polled fence's
+        // own create record above all - is flushed to the server, and the reverse channel is
+        // drained, so a fence the server has since reported is known before the poll answers.
+        // Publishes nothing and waits for nothing.
+        void PollEntry();
         // Submit published commands without waiting for application. This is
         // glFlush's contract and the frame-submit boundary for Present.
         void Flush();
@@ -266,6 +337,8 @@ namespace MobileGL::MG_Remote::Client {
         // is never the frame's critical path; a number close to the frame count means the
         // credit is what paces this workload, which is what the device exit measures.
         Uint64 PresentCreditWaits() const;
+        // P15: how many records this session waited on (applied or reply) after publishing.
+        Uint64 RecordWaits() const { return m_recordWaits; }
 
         // §2.4, called by EmitPresent immediately before it encodes: pay the credit (parking
         // if this client already has `MOBILEGL_IPC_PRESENT_CREDIT` presents in flight), then
@@ -274,6 +347,19 @@ namespace MobileGL::MG_Remote::Client {
         // reservation across the park.
         Uint64 AcquirePresentCredit();
 
+        // eglSwapBuffersWithDamage's damage for the present about to be emitted (BackendObject_Remote
+        // sets it around the swap; EmitPresent takes it into the record). Taking clears it, so a
+        // plain swap after it carries none (the whole surface).
+        void SetPendingPresentDamage(const MG_Util::Damage::Region& damage) {
+            m_pendingDamageCount = MG_Util::Damage::PackRects(damage, m_pendingDamage, MG_Pipe::kMGPMaxDamageRects);
+        }
+        Uint32 TakePendingPresentDamage(Int32* out) {
+            const Uint32 count = m_pendingDamageCount;
+            std::memcpy(out, m_pendingDamage, sizeof(Int32) * 4 * count);
+            m_pendingDamageCount = 0;
+            return count;
+        }
+
         // R-1's invariant made checkable rather than only written down: true while this
         // thread is inside a barrier wait. The apply thread sets its own flag on entry to the
         // applier; a debug/verify build asserts the two are never both true, and that the
@@ -281,36 +367,14 @@ namespace MobileGL::MG_Remote::Client {
         static Bool InBarrierWait();
         static Bool ApplyThreadIsInsideApplier();
 
-        // P5c (gt, CONTRACT-P5C §6 layer 2 / audit A1): the sentence above's second half,
-        // wired. A GL-thread touch of gPipeInputs while the apply thread is inside the
-        // applier and THIS thread is not in a barrier wait is Fatal{RoleViolation,
-        // "gPipeInputs"} - the barrier is the only thing that makes one process-wide
-        // gPipeInputs legal (CONTRACT-P5 table 3), and a touch in that window races the
-        // applier's own reads of it. The residual fill and the verify harness are legal by
-        // timing, not by exemption: they run before the record is published, which under an
-        // armed barrier is a moment the flag is provably down (the applier drops it before
-        // appliedSeq advances past the record the client last waited on). No-op when no armed
-        // split session is live, when the caller IS the apply thread, and when the barrier is
-        // disarmed - MOBILEGL_IPC_VERB_BARRIER=0 is R-1's negative control and its red belongs
-        // to Fatal{BarrierViolation}, not to this check.
-        //
-        // P5e (ra, CONTRACT-P5E §3.5) RE-DERIVES IT UNDER RUN-AHEAD, and `isBarrieredFill` is
-        // what the caller says about ITSELF: "this touch is the residual fill of a record this
-        // thread is about to park behind". With run-ahead armed the block is server-role
-        // memory for every other touch. The MOBILEGL_IPC_BATCH_WAITS early return goes with
-        // it: batching is about how many round trips a lockstep client pays, and it says
-        // nothing about a client that pays none.
-        //
-        // P5e (ra2) KEEPS THE ARGUMENT AND STOPS TAKING IT ON TRUST. "About to park behind it"
-        // is a claim about the future; the write is now. Between the fill and the park the
-        // apply thread is still draining the unbarriered records the client ran ahead of, so an
-        // unconditional exemption made this guard unfireable on exactly the class it was
-        // written for - measured as the apply thread aborting on a field whose stamp the GL
-        // thread had just withdrawn. So the rule is "not while the applier is inside" again,
-        // for barriered fills too; what changed is that the fill sites MAKE it true first, with
-        // §2.5's forced wait (PipeFill.cpp's QuiesceApplierBeforeFill), instead of asserting it.
-        static void RefusePipeInputsTouchWhileApplierOwnsIt(const char* surface,
-                                                            Bool isBarrieredFill = false);
+        // Fatal{RoleViolation, "gPipeInputs"} when a GL-thread touch of gPipeInputs could race the
+        // applier's reads (ARCHITECTURE.md §9.2.2). Under run-ahead only a barriered fill
+        // (`isBarrieredFill`) made while the applier is not inside a record is legal, so fill
+        // sites wait first (QuiesceApplierBeforeFill); with distinct client and server blocks a
+        // barriered fill is always legal. Under lockstep it checks only with
+        // MOBILEGL_IPC_BATCH_WAITS=0 and an armed barrier, and fires when the applier is inside
+        // and this thread is not in a barrier wait. Never fires on the apply thread.
+        static void RefusePipeInputsTouchWhileApplierOwnsIt(const char* surface, Bool isBarrieredFill = false);
 
         // ---- c1's additions ---------------------------------------------------------------
 
@@ -361,11 +425,29 @@ namespace MobileGL::MG_Remote::Client {
         // only way a client blocked in the barrier survives a server that went away.
         Transport::SessionWait WaitForApplied(Uint64 seq, Uint32 timeoutMs);
 
+        // P12: HOW MANY REPLY-OWNING RECORDS THIS CLIENT HAS EMITTED, the clock a deferred
+        // answer's RESIDENCY is measured against. An answer is readable only until the bounded
+        // reply buffer reuses its slot, so a caller that defers an answer (the create window)
+        // has to know how many other answers have gone by since it was posted.
+        //
+        // EVERY reply-slot row is counted, not only the rows this client waits for, and that is
+        // the conservative direction on purpose: a server that ignores the no-reply bit answers
+        // records the client does not read, and those answers displace a deferred one just the
+        // same. A budget that counted only "answers I will read" would be wrong in exactly the
+        // deployment where it matters most.
+        Uint64 ReplyPostings() const;
+
+        // P12: DOES THIS LINK KEEP AN ANSWER UNTIL ITS READER TAKES IT? The create window defers
+        // answers across an unbounded amount of other traffic, which only works where the answer
+        // is still there when the drain comes back - measured: a bounded buffer of the last N
+        // answers never is. On a link that answers false the window must not defer at all, so
+        // this is what CreateWindowEffective() is gated on.
+        Bool LinkRetainsReplies() const;
+
         // The reply slot for `seq`, addressed seq % slots with the seq stamped back into the
         // header for self-check (R-3). `outStatus` is 0 OK / 1 DECLINED / 2 ERROR, and
         // DECLINED IS A REAL ANSWER - MapPersistent's nullptr and the four Bool acceptances.
-        Bool ReadReply(Uint64 seq, void* outBytes, Uint64 outCapacity, Int32* outStatus,
-                       Uint64* outSize);
+        Bool ReadReply(Uint64 seq, void* outBytes, Uint64 outCapacity, Int32* outStatus, Uint64* outSize);
         // What one answer may carry. No single answer is ever bigger than this: a ReadPixels
         // whose whole read is bigger is split by the emitter into row bands (or, for a row
         // wider than a reply, single-row pieces) that each fit (g5-readback, EmitTables.h
@@ -380,10 +462,9 @@ namespace MobileGL::MG_Remote::Client {
         // this immediately before each EmitAndWait(MGPWireOp::ReadPixels, ...), with that
         // band's box, its Format/Type enums and the DstSize it computed - and, when not even one
         // pixel fits a reply, once for that one pixel instead of emitting; the server's Post
-        // keeps its own refusal as the last line of defence, but that one fires on the apply
+        // keeps its own refusal as the last line of defense, but that one fires on the apply
         // thread with the record already on the wire, where all the client sees is a hang.
-        void RequireReadPixelsReplyFits(Uint32 width, Uint32 height, Uint32 format, Uint32 type,
-                                        Uint64 bytes) const;
+        void RequireReadPixelsReplyFits(Uint32 width, Uint32 height, Uint32 format, Uint32 type, Uint64 bytes) const;
 
         // The reverse channel's reading end: OnBufferWriteback / OnGpuWritten /
         // OnSurfaceChanged. Drained by the GL thread between verbs.
@@ -417,13 +498,13 @@ namespace MobileGL::MG_Remote::Client {
 
         // SEG_EVENT's ring capacity, exposed so the readback path can slice a writeback
         // request into records that always fit (RingProducer::MaxRecordBytes ==
-        // capacity/2, Ring.h:288).
+        // capacity/2, Ring.h).
         Uint64 EventRingCapacityBytes() const;
 
         // SEG_STAGE's capacity, exposed so a content emitter can cut a range into records that
         // always stage whole: the staging area is a linear arena of exactly these bytes (w1),
         // and one blob larger than it is Fatal{RingOverrun, "SEG_STAGE"} at the encoder rather
-        // than a split (PipeWireCodec.cpp:856-864).
+        // than a split (PipeWireEncoder::StageAllocate in PipeWireCodec.cpp).
         Uint64 StageCapacityBytes() const;
 
         // The CLIENT's own segment table (P5c ev, CONTRACT-P5C §4.3): the writeback
@@ -454,14 +535,16 @@ namespace MobileGL::MG_Remote::Client {
 
         Wire::PipeWireEncoder m_encoder;
         Wire::SegmentTable m_segments;
-        Bool m_barrierArmed = true;
         // P5e (ra): the latch of RunAheadArmed() and the fact that it has been taken once.
         Bool m_runAheadArmed = false;
         Bool m_runAheadLatched = false;
         // §2.4: presents published (the 1-based FrameSerial space) and how often the credit
         // wait really blocked.
         Uint64 m_presentsSent = 0;
+        Uint32 m_pendingDamageCount = 0;
+        Int32 m_pendingDamage[MG_Pipe::kMGPMaxDamageRects * 4] = {};
         Uint64 m_presentCreditWaits = 0;
+        Uint64 m_recordWaits = 0;
 
         // sm: the spawn client owns ONE end and two bells. Held here rather
         // than in the transport because which bell is "mine" is the session's
@@ -494,12 +577,32 @@ namespace MobileGL::MG_Remote::Client {
         Transport::EventRingConsumer* m_events = nullptr;
         Transport::ITransport* m_transport = nullptr;
         Bool m_started = false;
+        Uint64 m_replyPostings = 0; // P12: the residency budget's clock (ReplyPostings())
         // Written by whichever thread first notices the hangup - the GL thread in the barrier,
         // or the event pump - and read by glGetGraphicsResetStatus on the GL thread.
         std::atomic<bool> m_deviceLost{false};
         // Welcome::serverPid, kept because §9.5's arm proof wants it and because a value that is
         // only ever logged cannot be asserted on.
         std::uint32_t m_peerServerPid = 0;
+
+        // P11 B2 (T0). The Hello's ask, settled at the handshake; the lazy decision (-1 = not
+        // yet, 0 = T2, 1 = T0); the stores this client holds by handle key (Gen << 32 | Slot);
+        // the counters; and the one-shot hook EmitAndWaitTails runs between EncodeRecord (the
+        // seq exists) and PublishAndNotify (the record is visible) - where the Offer is queued.
+        Bool m_adoptT0Asked = false;
+        Bool m_adoptT0Quiet = false; // the knob is unset: fallbacks at MGLOG_D
+        Int32 m_adoptT0Decision = -1;
+        std::unordered_map<Uint64, Transport::AdoptT0::HeldStore> m_t0Stores;
+        Uint64 m_t0Imported = 0;
+        Uint64 m_t0Bytes = 0;
+        Uint64 m_t0Declined = 0;
+        Uint64 m_t0Released = 0;
+        Uint64 m_t0Fallbacks = 0;
+        std::function<void(Uint64)> m_prePublish;
+        void ResetT0(Bool releaseStores);
+        // Every client-side cache keyed to the session that just ended, dropped before the next
+        // one serves a record (FinishStartup, on every start after the first).
+        void ForgetEndedSession();
     };
 
     // One per process in P5, because P5 serves one context, and LEAKED AT EXIT like every other

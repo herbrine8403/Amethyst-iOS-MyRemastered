@@ -1,4 +1,12 @@
 # MobileGL - MobileGL/MG_Test/SelfTest/CMakeLists.txt
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Licensed under the GNU Lesser General Public License v3.0:
+#   https://www.gnu.org/licenses/gpl-3.0.txt
+#   https://www.gnu.org/licenses/lgpl-3.0.txt
+# SPDX-License-Identifier: LGPL-3.0-only
+# End of Source File Header
+
+# MobileGL - MobileGL/MG_Test/SelfTest/CMakeLists.txt
 
 add_executable(
         DriverPostIterationRPWitnessTest
@@ -11,7 +19,7 @@ target_include_directories(DriverPostIterationRPWitnessTest PRIVATE
 )
 
 target_link_libraries(DriverPostIterationRPWitnessTest PRIVATE
-        GTest::gtest_main
+        MobileGLTestMain
         ${LINK_LIBRARIES}
 )
 
@@ -27,7 +35,7 @@ target_include_directories(DriverBugProbesTest PRIVATE
 )
 
 target_link_libraries(DriverBugProbesTest PRIVATE
-        GTest::gtest_main
+        MobileGLTestMain
         ${LINK_LIBRARIES}
 )
 
@@ -42,7 +50,7 @@ target_include_directories(PrimitivesGeneratedNoXfbProbeTest PRIVATE
 )
 
 target_link_libraries(PrimitivesGeneratedNoXfbProbeTest PRIVATE
-        GTest::gtest_main
+        MobileGLTestMain
         ${LINK_LIBRARIES}
 )
 
@@ -70,7 +78,7 @@ target_compile_definitions(BakedInternalShadersTest PRIVATE
 )
 
 target_link_libraries(BakedInternalShadersTest PRIVATE
-        GTest::gtest_main
+        MobileGLTestMain
         glslang
         glslang-default-resource-limits
         ${LINK_LIBRARIES}

@@ -1,4 +1,11 @@
+// MobileGL - MobileGL/MG_Test/Wire/InitialCapsStartupTest.cpp
+// Copyright (c) 2025-2026 MobileGL-Dev
+// Licensed under the GNU Lesser General Public License v3.0:
+//   https://www.gnu.org/licenses/gpl-3.0.txt
+//   https://www.gnu.org/licenses/lgpl-3.0.txt
 // SPDX-License-Identifier: LGPL-3.0-only
+// End of Source File Header
+
 // Starts at the post-Welcome boundary with real TCP endpoints and ControlInbox.
 // The peer publishes real CapsSnapshot bytes; no private run-ahead flag is set.
 #include <MG_Remote/Client/ClientSession.h>
@@ -47,7 +54,6 @@ namespace {
             ::alarm(10);
             MG_Config::Transport = MG_Config::TransportMode::Spawn;
             MG_Config::Ipc.RunAhead = 1;
-            MG_Config::Ipc.VerbBarrier = 1;
             int reserve = ::socket(AF_INET, SOCK_STREAM, 0);
             ASSERT_GE(reserve, 0);
             sockaddr_in address{};
@@ -75,8 +81,8 @@ namespace {
             int peerControlFd = -1;
             const auto accepted = Transport::SocketTransport::AcceptOne(listener, 2000, &peerControlFd);
             if (accepted == MOBILEGL_OK)
-                controlPeer = std::make_unique<Transport::SocketTransport>(peerControlFd, -1,
-                                                                           Transport::TransportRole::Server);
+                controlPeer =
+                    std::make_unique<Transport::SocketTransport>(peerControlFd, -1, Transport::TransportRole::Server);
             ASSERT_EQ(connected, MOBILEGL_OK);
             ASSERT_EQ(accepted, MOBILEGL_OK);
             ASSERT_TRUE(controlClient->IsTcp());
@@ -104,9 +110,9 @@ namespace {
             sizes.EventRingBytes = 4096;
             sizes.ReplyBytes = 4096;
             ASSERT_EQ(client.AttachStreamLink(clientDataFd, sizes), MOBILEGL_OK);
-            ASSERT_EQ(Transport::CreateStreamLink(peerDataFd, sizes, Transport::TransportRoleTag::ServerConsumer,
-                                                  dataPeer),
-                      MOBILEGL_OK);
+            ASSERT_EQ(
+                Transport::CreateStreamLink(peerDataFd, sizes, Transport::TransportRoleTag::ServerConsumer, dataPeer),
+                MOBILEGL_OK);
             dataPeer->InitializeEndpoints();
             client.*StartupPeerMember(StartupControlTag{}) = controlClient.get();
             client.*StartupPeerMember(StartupInboxTag{}) = std::make_unique<Transport::ControlInbox>(*controlClient);

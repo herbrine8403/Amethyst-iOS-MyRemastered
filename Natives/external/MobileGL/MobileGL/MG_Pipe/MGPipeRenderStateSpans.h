@@ -12,30 +12,14 @@
 #include "MGPipeTypes.h"
 #include "MGPipeValueTypes.h"
 
-// G7: the pipeline/dynamic split of RenderStateParameters, written in EXACTLY ONE PLACE
-// (ARCHITECTURE.md 5.3, D-B1).
-//
-// The rule that decides the split, and it is the only rule:
-//
-//     A byte of RenderStateParameters is in the PIPELINE half if and only if some public
-//     RenderState setter that calls BumpVersions() writes it. Every other byte is in the
-//     DYNAMIC half. There is no third set.
-//
-// That makes the G7 invariant - the pipeline-subset hash moves IF AND ONLY IF
-// m_pipelineStateVersion moves - true by CONSTRUCTION rather than by inspection, and it is
-// what MG_Test/Pipe/RenderStateSpansTest.cpp walks every setter to confirm.
-//
-// The chunks alternate: chunk 0 is dynamic, chunk 1 is pipeline, and so on, so the whole
-// table is 16 BOUNDARIES rather than 15 hand-written ranges. Every boundary is an offsetof
-// or a sizeof - never a literal - because a python guess at a layout it cannot see is
-// exactly the drift the setter-consistency test exists to catch. 8 dynamic chunks + 7
-// pipeline chunks = 15, and both counts fit the Uint32 ChunkMask of MGPRenderStateDesc and
-// MGPDynamicState with room to spare.
-//
-// Note the two splits are ORTHOGONAL and coexist (ARCHITECTURE.md 5.3): DirectGLES'
-// head [0, 312) / blend [312, 536) / tail [536, 1168) spans cut ACROSS this table, and
-// nothing about them changes. StencilFaceState is deliberately NOT reordered - reordering
-// would move Espryt's shadow bytes for no gain.
+// The pipeline/dynamic split of RenderStateParameters, written only here (ARCHITECTURE.md §5.3).
+// Rule: a byte is in the pipeline half if and only if some public RenderState setter that calls
+// BumpVersions() writes it; every other byte is dynamic. So the pipeline-subset hash moves
+// exactly when m_pipelineStateVersion moves; MG_Test/Pipe/RenderStateSpansTest.cpp checks every
+// setter. Chunks alternate dynamic/pipeline from chunk 0, so 16 boundaries describe 15 chunks
+// (8 dynamic, 7 pipeline; each count fits the Uint32 ChunkMask), every one an offsetof or
+// sizeof, never a literal. DirectGLES' head/blend/tail spans cut across this table
+// independently; StencilFaceState is not reordered, as that would move Espryt's shadow bytes.
 namespace MobileGL::MG_Pipe {
 
     namespace MGPipeRenderStateChunkDetail {
@@ -68,8 +52,9 @@ namespace MobileGL::MG_Pipe {
         offsetof(RenderStateParameters, BlendStates),
         // D2 dynamic: ClearColor, ClearDepth, ClearStencil, BlendColor, DepthRanges[16]
         offsetof(RenderStateParameters, ClearColor),
-        // P2 pipeline: SampleCoverageValue, SampleCoverageInvert, SampleMaskValue,
-        //              MinSampleShadingValue, StencilStates[0].Func
+        // P2 pipeline: SampleCoverageValue, SampleCoverageInvert, ShadingRate,
+        //              ShadingRateCombinerOp0/1, SampleMaskValue, MinSampleShadingValue,
+        //              StencilStates[0].Func
         offsetof(RenderStateParameters, SampleCoverageValue),
         // D3 dynamic: StencilStates[0].{Ref, ValueMask, WriteMask}
         MGPipeRenderStateChunkDetail::kStencilFace0 + MGPipeRenderStateChunkDetail::kFaceDynamicBegin,
@@ -101,7 +86,9 @@ namespace MobileGL::MG_Pipe {
     // is a transition between a run of BumpVersions()-written members and a run of
     // ++m_version-only members, so two adjacent chunks of the same half would mean a boundary
     // that separates nothing.
-    constexpr Bool MGPipeRenderStateChunkIsPipeline(SizeT index) { return (index % 2) == 1; }
+    constexpr Bool MGPipeRenderStateChunkIsPipeline(SizeT index) {
+        return (index % 2) == 1;
+    }
 
     constexpr MGPStateChunk MGPipeRenderStateChunkAt(SizeT index) {
         return MGPStateChunk{static_cast<Uint16>(kMGPipeRenderStateChunkBoundaries[index]),
@@ -160,8 +147,7 @@ namespace MobileGL::MG_Pipe {
     // ---- the trip wires. A mistake in the table is a build break, here. ----
     static_assert(kMGPipeRenderStateChunkBoundaries[0] == 0,
                   "the chunk table must start at byte 0 of RenderStateParameters");
-    static_assert(kMGPipeRenderStateChunkBoundaries[kMGPipeRenderStateChunkCount] ==
-                      sizeof(RenderStateParameters),
+    static_assert(kMGPipeRenderStateChunkBoundaries[kMGPipeRenderStateChunkCount] == sizeof(RenderStateParameters),
                   "the chunk table must cover RenderStateParameters to its last byte");
     static_assert(kMGPipePipelineChunkCount == 7);
     static_assert(kMGPipeDynamicChunkCount == 8);
@@ -233,16 +219,14 @@ namespace MobileGL::MG_Pipe {
     namespace MGPipeRenderStateChunkDetail {
         inline constexpr Uint32 kAllPipelineHalfBits =
             static_cast<Uint32>((Uint64{1} << kMGPipePipelineChunkCount) - 1);
-        inline constexpr Uint32 kAllDynamicHalfBits =
-            static_cast<Uint32>((Uint64{1} << kMGPipeDynamicChunkCount) - 1);
+        inline constexpr Uint32 kAllDynamicHalfBits = static_cast<Uint32>((Uint64{1} << kMGPipeDynamicChunkCount) - 1);
         inline constexpr Uint32 kWidenedPipeline = MGPipeGlobalChunkBitsOfPipelineMask(kAllPipelineHalfBits);
         inline constexpr Uint32 kWidenedDynamic = MGPipeGlobalChunkBitsOfDynamicMask(kAllDynamicHalfBits);
     } // namespace MGPipeRenderStateChunkDetail
-    static_assert((MGPipeRenderStateChunkDetail::kWidenedPipeline &
-                   MGPipeRenderStateChunkDetail::kWidenedDynamic) == 0,
+    static_assert((MGPipeRenderStateChunkDetail::kWidenedPipeline & MGPipeRenderStateChunkDetail::kWidenedDynamic) == 0,
                   "the two half-local -> global widenings must not overlap");
-    static_assert((MGPipeRenderStateChunkDetail::kWidenedPipeline |
-                   MGPipeRenderStateChunkDetail::kWidenedDynamic) == kMGPipeAllGlobalChunks,
+    static_assert((MGPipeRenderStateChunkDetail::kWidenedPipeline | MGPipeRenderStateChunkDetail::kWidenedDynamic) ==
+                      kMGPipeAllGlobalChunks,
                   "the two half-local -> global widenings must cover the whole chunk table");
     static_assert(MGPipeRenderStateChunkBitsCovering(0, sizeof(RenderStateParameters)) == kMGPipeAllGlobalChunks,
                   "every chunk must be covered by the whole block");

@@ -6,20 +6,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
-// The backend-side half of the PipeInputs block: the poison Fatal with its verb name, the
-// name lookups the runtime knobs need, and - in a verify build - the per-field equality,
-// the entry comparator and the corruption injector. Compiled only under MOBILEGL_PIPE_PUSH
-// (CMakeLists.txt appends it to SOURCE_FILES there), so the pull build never sees it. Spells
-// no MG_State global: everything that reads the live context lives in MG_Impl/Pipe/PipeFill.cpp.
+// The backend-side half of the PipeInputs block: the poison Fatal with its verb name and -
+// in a verify build - the per-field equality, the entry comparator, the corruption injector,
+// the name lookups its knob and the poison omission need, and the omission's server half.
+// Spells no MG_State global: everything that reads the live context lives in
+// MG_Impl/Pipe/PipeFill.cpp.
 #include <MG_Backend/MGPipe/PipeInputs.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 
-#if MOBILEGL_BUILD_DISAGGREGATED
 #include <Config.h>
 #include <MG_Util/Metrics/PipeStats.h>
-#endif
 
 namespace MobileGL::MG_Pipe {
     const char* MGPipeVerbName(MGPipeVerb verb) {
@@ -31,23 +30,9 @@ namespace MobileGL::MG_Pipe {
         MGPipeInputPoisonFatal(field, MGPipeVerbName(verb));
     }
 
-    Optional<MGPipeInputField> MGPipeFindInputField(const char* name) {
-        if (name == nullptr) return std::nullopt;
-        for (SizeT i = 0; i < kMGPipeInputFieldCount; ++i) {
-            if (std::strcmp(kMGPipeInputFieldNames[i], name) == 0) return static_cast<MGPipeInputField>(i);
-        }
-        return std::nullopt;
-    }
-
-    Optional<MGPipeVerb> MGPipeFindVerb(const char* name) {
-        if (name == nullptr) return std::nullopt;
-        for (SizeT i = 0; i < kMGPipeVerbCount; ++i) {
-            if (std::strcmp(kMGPipeVerbNames[i], name) == 0) return static_cast<MGPipeVerb>(i);
-        }
-        return std::nullopt;
-    }
-
-#if MOBILEGL_BUILD_DISAGGREGATED
+// The stamp is the poison's (m_filled, the generations): a build without MOBILEGL_PIPE_POISON
+// compiles no read check that could ask any of this. Every transport build has the poison.
+#if MOBILEGL_PIPE_POISON
     // ================================================================================
     // P5: the server's verb stamp, the residual-pull counter, and the four-way read verdict
     // ================================================================================
@@ -55,56 +40,24 @@ namespace MobileGL::MG_Pipe {
         Uint64 g_residualPulls = 0;
 
 #if MOBILEGL_PIPE_VERIFY
-        // ---- P7 wave 3 (V1): negative control B's SERVER half ----------------------------
+        // ---- negative control B, server half (MGPipeServerSetPoisonOmission) ----
         //
-        // MOBILEGL_PIPE_POISON_OMIT withholds the STAMP of one (verb, field) pair, and until a
-        // verify build first ran on the split arm it was only ever read by the client's filler
-        // (MG_Impl/Pipe/PipeFill.cpp's ParsePoisonOmissionKnob). On the split arm that is not
-        // where the stamp the backend reads comes from: the stamp below re-stamps every field
-        // the verb's class can answer out of applied records, so it restamped the very field
-        // the client had withheld and the control went GREEN - measured, both backends, the
-        // child's glGenerateMipmap returned and the process exited 0 with
-        // GenerateMipmap:GetActiveTextureUnit omitted. The knob means "this verb's stamp of this
-        // field was never written", and under a transport the stamp that answers the backend is
-        // this one, so this one honours it too.
-        //
-        // PARSED HERE, NOT SHARED WITH THE CLIENT'S PARSER, because this file is in the server
-        // library and MG_Impl is not. A malformed value is the client's Fatal{PipeVerifyBadKnob}
-        // (it parses first, at the first fill of the process); this side simply does not arm.
-        // VERIFY BUILDS ONLY: the knob belongs to the verify harness, and a push build's stamp
-        // stays the branch-free fill the P5d profile asked for.
-        struct ServerPoisonOmission {
-            Bool Parsed = false;
-            String Value;
-            Bool Armed = false;
-            MGPipeVerb Verb = MGPipeVerb::kVerbCount;
-            MGPipeInputField Field = MGPipeInputField::kFieldCount;
-        };
-        ServerPoisonOmission g_serverOmission;
+        // The omission withholds the stamp of one (verb, field) pair, a negative control for the
+        // poison check. Under a transport the backend reads the server's stamp, which re-stamps
+        // every field the verb's class can answer, so the server must withhold the pair too or
+        // the control cannot go red. The harness arms it while the apply thread is already
+        // running, so the pair is ONE atomic word: the verb in the high half, the field in the
+        // low one, and no verb at all (0xffff) until something is armed. Verify builds only, so
+        // the shipped stamp stays branch-free.
+        constexpr Uint32 kNoServerOmission = ~Uint32{0};
+        std::atomic<Uint32> g_serverOmission{kNoServerOmission};
 
-        const ServerPoisonOmission& ServerOmission() {
-            const String& knob = MG_Config::Features.PipePoisonOmit;
-            if (g_serverOmission.Parsed && knob.size() == g_serverOmission.Value.size() &&
-                (knob.empty() || knob == g_serverOmission.Value)) {
-                return g_serverOmission;
-            }
-            g_serverOmission = ServerPoisonOmission{};
-            g_serverOmission.Parsed = true;
-            g_serverOmission.Value = knob;
-            const auto colon = knob.find(':');
-            if (colon == String::npos || colon == 0 || colon + 1 >= knob.size()) return g_serverOmission;
-            const auto verb = MGPipeFindVerb(knob.substr(0, colon).c_str());
-            const auto field = MGPipeFindInputField(knob.substr(colon + 1).c_str());
-            if (!verb || !field) return g_serverOmission;
-            g_serverOmission.Armed = true;
-            g_serverOmission.Verb = *verb;
-            g_serverOmission.Field = *field;
-            return g_serverOmission;
+        constexpr Uint32 PackServerOmission(MGPipeVerb verb, MGPipeInputField field) {
+            return (static_cast<Uint32>(verb) << 16) | static_cast<Uint32>(field);
         }
 
         Bool ServerOmitsStamp(MGPipeVerb verb, MGPipeInputField field) {
-            const ServerPoisonOmission& omission = ServerOmission();
-            return omission.Armed && omission.Verb == verb && omission.Field == field;
+            return g_serverOmission.load(std::memory_order_acquire) == PackServerOmission(verb, field);
         }
 #endif // MOBILEGL_PIPE_VERIFY
 
@@ -118,35 +71,21 @@ namespace MobileGL::MG_Pipe {
         // "UNBARRIERED" is the value not existing (§3.3). The `<field>@<verb>` prefix and the
         // Fatal{UnmigratedPipeInput tag are unchanged, so every filter written since P5c still
         // matches.
-        [[noreturn]] void StrictBarrierPullFatal(MGPipeInputField field, MGPipeVerb verb,
-                                                 const char* why) {
+        [[noreturn]] void StrictBarrierPullFatal(MGPipeInputField field, MGPipeVerb verb, const char* why) {
             const SizeT index = static_cast<SizeT>(field);
             MGLOG_F("MGPipe: Fatal{UnmigratedPipeInput, \"%s@%s\"} [BARRIER-PULLED, %s, "
                     "retires in %s]",
-                    kMGPipeInputFieldNames[index], MGPipeVerbName(verb), why,
-                    kMGPipeFieldRetiringPhase[index]);
+                    kMGPipeInputFieldNames[index], MGPipeVerbName(verb), why, kMGPipeFieldRetiringPhase[index]);
             std::abort();
         }
 
-        // P5e (gl), ID-117: THE ADMITTED MARKER, AND WHY IT IS ONLY THE TAG THAT CHANGED.
-        //
-        // `<field>@<verb>` and the `[BARRIER-PULLED, …, retires in <phase>]` tail are IDENTICAL
-        // to the Fatal above; the leading tag is `Admitted{` instead of `Fatal{`. Every filter
-        // written since P5c matches `Fatal{UnmigratedPipeInput`, so all of them keep meaning
-        // exactly "red" and none of them has to learn a new grammar to keep meaning it. A reader
-        // grepping for the pair still finds it, and the lane can ratchet on both sets with one
-        // regex per tag (ID-119's two-sided ratchet).
-        //
-        // THE DEDUPE IS NOT TIDINESS. An 852-draw Minecraft frame reaches an admitted readback
-        // row once per draw; without this, one frame writes 852 identical lines, the log file is
-        // the size of the run and the marker census cannot be read at all. So it is once per
-        // (field, verb) per process, which is the granularity the allowlist is written in.
-        //
-        // A PLAIN ARRAY, NOT AN ATOMIC, and that is the file's existing rule rather than a
-        // shortcut: CountBarrierPull is reachable only after the server stamped a verb boundary,
-        // which happens on the apply thread inside PipeApplier::ApplyOne, and g_residualPulls
-        // beside it is a plain Uint64 for the same reason. A racing writer here would at worst
-        // log a duplicate line, never lose one.
+        // The admitted marker: the same `<field>@<verb>` and `[BARRIER-PULLED, ...]` tail as the
+        // strict Fatal above, with `Admitted{` in place of `Fatal{`, so filters on
+        // `Fatal{UnmigratedPipeInput` still mean only "red" and the lane can match each set with
+        // one regex. Logged once per (field, verb) per process, the granularity of the allowlist;
+        // otherwise an ~850-draw frame writes one line per draw. A plain array, not an atomic:
+        // CountBarrierPull runs only on the apply thread after a server verb stamp, like
+        // g_residualPulls, and a race would at worst log a duplicate line.
         void AdmittedBarrierPullOnce(MGPipeInputField field, MGPipeVerb verb, Bool escalated) {
             const SizeT fieldIndex = static_cast<SizeT>(field);
             const SizeT verbIndex = static_cast<SizeT>(verb);
@@ -166,53 +105,16 @@ namespace MobileGL::MG_Pipe {
             MGLOG_W("MGPipe: Admitted{UnmigratedPipeInput, \"%s@%s\"} [BARRIER-PULLED, %s, "
                     "retires in %s]",
                     kMGPipeInputFieldNames[fieldIndex], MGPipeVerbName(verb),
-                    escalated ? "ADMITTED-ESCALATED" : "ADMITTED",
-                    kMGPipeFieldRetiringPhase[fieldIndex]);
+                    escalated ? "ADMITTED-ESCALATED" : "ADMITTED", kMGPipeFieldRetiringPhase[fieldIndex]);
         }
 
-        // One place decides what a BARRIER-PULLED read does, so the field accessors and the
-        // seven sticky forwards cannot drift apart on it.
-        //
-        // ---- P5e (ra), CONTRACT-P5E §3.3: THE DETECTOR IS UNCONDITIONAL UNDER AN UNBARRIERED
-        // RECORD, AND THAT IS WHAT MAKES THE STRICT LANE A GATE -------------------------------
-        //
-        // The knob exists because under LOCKSTEP a pulled row is a real, ordered, fresh value:
-        // the client filled it and then parked, so "count it and carry on" is an honest
-        // measurement of remaining debt and MOBILEGL_IPC_STRICT_ERRORS is the operator asking
-        // for the debt to be loud instead. None of that survives run-ahead. With the client
-        // running ahead of this apply, the row was either never filled for this verb (§3.1
-        // skips the fill) or is being overwritten by a verb two frames later - so the value is
-        // torn or stale BY CONSTRUCTION and there is nothing for a counter to count. A
-        // "count it" arm here would be a wrong picture with a number beside it.
-        //
-        // P5e (gl), ID-119: THE OLD PIN HERE - "rsp is 0 on unbarriered records" - WAS VACUOUS
-        // AND HAS BEEN WITHDRAWN. The unbarriered arm below is [[noreturn]] and runs BEFORE
-        // ++g_residualPulls, so an unbarriered pull can never reach the counter whatever this
-        // function is written to do; the sentence was true of every possible implementation and
-        // therefore checked nothing. What rsp actually counts is BARRIERED pulls, and under the
-        // strict knob it counts exactly the ADMITTED ones, because every other barriered pull
-        // aborts two lines down. That is the form CONTRACT-P5E §7 now states and the lane checks.
-        //
-        // ---- P5e (gl), ID-117: AN ADMITTED PULL IS LOUD, NOT FATAL ---------------------------
-        //
-        // Before this, strict aborted on EVERY barrier-pulled read, admitted or not - which made
-        // the CI's allowlist comparison unreachable code (the run's rc != 0 exits first) and made
-        // "hard green" impossible with the knob as written. So there is a third state, and the
-        // two existing ones are untouched:
-        //
-        //   unbarriered            -> Fatal, no knob. The value is torn by construction.
-        //   barriered, unadmitted  -> Fatal under strict. A debt no phase has taken.
-        //   barriered, admitted    -> ONE MGLOG_W per (field, verb), and the entry completes.
-        //
-        // "Admitted" has three disjuncts and the third is a runtime one (ID-128): the generated
-        // table answers the first two, and the record's own escalation flag answers the third.
-        //
-        // An admitted pull is a debt this phase deliberately leaves standing: the field's row is
-        // BARRIER_PULLED, the verb's op is statically barriered so the client really is parked
-        // behind the record, and the field is inside the verb's own may-read mask - so the value
-        // is real, ordered and fresh, exactly ruling 4's "barriered records keep P5C semantics".
-        // MGPipeBarrierPullAdmitted is generated from those three tables (ID-116); there is no
-        // list here to drift.
+        // Decides what a BARRIER-PULLED read does, for the field accessors and the sticky forwards:
+        //   unbarriered -> Fatal, whatever the knob: the client is not parked behind the record,
+        //                  so the row is torn or stale and there is nothing to count.
+        //   barriered   -> counted (g_residualPulls); under MOBILEGL_IPC_STRICT_ERRORS it is Fatal
+        //                  unless admitted, and an admitted one logs one MGLOG_W per (field, verb).
+        // Admitted: the generated MGPipeBarrierPullAdmitted table says so, or the record was
+        // barriered by an escalation, which only its payload shows.
         void CountBarrierPull(MGPipeInputField field, MGPipeVerb verb) {
             // P5f (f1), P5F-WIRE-COMPLETENESS.md §4: UNDER THE DUAL-BLOCK REHEARSAL EVERY
             // BARRIER-PULLED READ IS A NAMED FATAL, unconditionally - ahead of the barriered
@@ -228,9 +130,11 @@ namespace MobileGL::MG_Pipe {
             // D10: rides MGPipeBlocksAreDistinct() - under spawn the two blocks are distinct
             // whatever the rehearsal knob says, and a barrier pull across a real process
             // boundary is exactly the thing this Fatal exists to name.
+#if MOBILEGL_BUILD_DISAGGREGATED
             if (MGPipeBlocksAreDistinct()) {
                 StrictBarrierPullFatal(field, verb, "MOBILEGL_IPC_ROLE_SPLIT_STATE=1");
             }
+#endif
             if (!MGPipeApplierCurrentRecordIsBarriered()) {
                 StrictBarrierPullFatal(field, verb, "UNBARRIERED, the client did not fill it");
             }
@@ -238,6 +142,9 @@ namespace MobileGL::MG_Pipe {
             if (MG_Util::PipeStats::Enabled()) {
                 MG_Util::PipeStats::AddCalls(MG_Util::PipeStats::CallClass::ResidualPulls, 1);
             }
+#if MOBILEGL_BUILD_DISAGGREGATED
+            // The strict knob is the transport's (MOBILEGL_IPC_STRICT_ERRORS); without one an
+            // admitted pull is counted and the unbarriered one above is still Fatal.
             if (MG_Config::Ipc.StrictErrors) {
                 // THE THIRD DISJUNCT (P5e gl, ID-128), and it has to be asked at RUNTIME because
                 // it is a fact about this record's payload rather than about its opcode. The
@@ -255,6 +162,7 @@ namespace MobileGL::MG_Pipe {
                 }
                 AdmittedBarrierPullOnce(field, verb, !statically);
             }
+#endif
         }
 
         // The verb's OWN may-read table (FillPoints.def, kMGPipeClassFieldMask). The stamp
@@ -289,8 +197,7 @@ namespace MobileGL::MG_Pipe {
                 const MGPipeFieldOwnership ownership = kMGPipeFieldOwnership[i];
                 const Bool answerable = (ownership == MGPipeFieldOwnership::kRecordSupplied ||
                                          ownership == MGPipeFieldOwnership::kApplierDerived) &&
-                                        MGPipeFieldMaskHas(
-                                            kMGPipeClassFieldMask[static_cast<SizeT>(verbClass)], field);
+                                        MGPipeFieldMaskHas(kMGPipeClassFieldMask[static_cast<SizeT>(verbClass)], field);
                 if (answerable) mask.Words[i / 64] |= (Uint64{1} << (i % 64));
             }
             return mask;
@@ -328,9 +235,7 @@ namespace MobileGL::MG_Pipe {
     struct MGPipeStampAccess {
         static MGPipeFilledState& Filled(PipeInputs& inputs) { return inputs.m_filled; }
         static void SetVerb(PipeInputs& inputs, MGPipeVerb verb) { inputs.m_currentVerb = verb; }
-        static void SetServerStamped(PipeInputs& inputs, Bool stamped) {
-            inputs.m_serverStampedVerb = stamped;
-        }
+        static void SetServerStamped(PipeInputs& inputs, Bool stamped) { inputs.m_serverStampedVerb = stamped; }
         // P5f (f1): the server block's identity half of the stamp door (CONTRACT-P5E §3.2).
         // The client's SetIdentity lives in MG_Impl's MGPipeFillAccess and writes the CLIENT
         // block now; this one is how the server block learns which served context it describes
@@ -339,6 +244,8 @@ namespace MobileGL::MG_Pipe {
             inputs.m_live = live;
             inputs.m_contextIdentity = identity;
         }
+        static void SetServerContextLive(PipeInputs& inputs, Bool live) { inputs.m_serverContextLive = live; }
+        static Bool ServerContextLive(const PipeInputs& inputs) { return inputs.m_serverContextLive; }
     };
 
     // ---- P5f (f1): the dual-block rehearsal's selection functions (PipeInputs.h) -----------
@@ -346,12 +253,14 @@ namespace MobileGL::MG_Pipe {
     // MGPipeRoleSplitRehearsalActive is deliberately NOT latched: it is two global loads, asked once per
     // verb on the fill side and once per verb boundary on the stamp side, and a latch is a
     // second thing a test that flips the knob mid-process would have to know about.
+#if MOBILEGL_BUILD_DISAGGREGATED
+    // P13 W5: the role split, the two blocks and the context-live flag are the transport's; the
+    // stamp and the read verdicts around them are the record arm's (PipeInputs.h's dual block
+    // gives a build without a transport the one-block answers inline).
     Bool MGPipeRoleSplitRehearsalActive() {
-        return MG_Config::Ipc.RoleSplitState &&
-               MG_Config::Transport != MG_Config::TransportMode::Monolith;
+        return MG_Config::Ipc.RoleSplitState && MG_Config::Transport != MG_Config::TransportMode::Monolith;
     }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
     // ---- D1c's predicates (CONTRACT-P6 3.2) -------------------------------------------------
     namespace {
         // Set once by ServerMain, before any GL work. A spawn server is the server for the whole
@@ -363,9 +272,15 @@ namespace MobileGL::MG_Pipe {
         Bool g_sessionLive = false;
     } // namespace
 
-    void MGPipeSetServerProcessRole(Bool isServerProcess) { g_serverProcessRole = isServerProcess; }
-    void MGPipeSetApplyThreadProbe(Bool (*probe)()) { g_applyThreadProbe = probe; }
-    void MGPipeSetSessionLive(Bool live) { g_sessionLive = live; }
+    void MGPipeSetServerProcessRole(Bool isServerProcess) {
+        g_serverProcessRole = isServerProcess;
+    }
+    void MGPipeSetApplyThreadProbe(Bool (*probe)()) {
+        g_applyThreadProbe = probe;
+    }
+    void MGPipeSetSessionLive(Bool live) {
+        g_sessionLive = live;
+    }
 
     Bool MGPipeServerArm() {
         // THE PROCESS FACT FIRST, and it short-circuits: in a spawn server every thread is a
@@ -375,7 +290,9 @@ namespace MobileGL::MG_Pipe {
         return g_applyThreadProbe != nullptr && g_applyThreadProbe();
     }
 
-    Bool MGPipeSessionLive() { return g_sessionLive; }
+    Bool MGPipeSessionLive() {
+        return g_sessionLive;
+    }
 
     Bool MGPipeBlocksAreDistinct() {
         // TWO DIFFERENT REASONS, ONE ANSWER. The rehearsal makes two blocks in one process;
@@ -384,10 +301,8 @@ namespace MobileGL::MG_Pipe {
         // question were therefore disarmed in the one shape where the answer matters most - a
         // spawn server's block is never the client's, whatever MOBILEGL_IPC_ROLE_SPLIT_STATE
         // says.
-        return MGPipeRoleSplitRehearsalActive() ||
-               MG_Config::Transport == MG_Config::TransportMode::Spawn;
+        return MGPipeRoleSplitRehearsalActive() || MG_Config::Transport == MG_Config::TransportMode::Spawn;
     }
-#endif // MOBILEGL_BUILD_DISAGGREGATED
 
     PipeInputs& MGPipeClientInputs() {
         return MGPipeRoleSplitRehearsalActive() ? gPipeInputsClientBlock : gPipeInputs;
@@ -397,30 +312,52 @@ namespace MobileGL::MG_Pipe {
         MGPipeStampAccess::SetServerStamped(MGPipeClientInputs(), false);
     }
 
-    namespace { Bool g_serverContextLive = false; }
-
+    // The calling thread's block, so the calling session's (PipeInputs.h's m_serverContextLive).
     void MGPipeServerSetContextLive(Bool live) {
-        g_serverContextLive = live;
+        MGPipeStampAccess::SetServerContextLive(gPipeInputs, live);
         MGPipeServerBlockNoteIdentity();
     }
 
-    Bool MGPipeServerContextIsLive() { return g_serverContextLive; }
+    Bool MGPipeServerContextIsLive() {
+        return MGPipeStampAccess::ServerContextLive(gPipeInputs);
+    }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
-    namespace { const void* g_serverOwnedWindow = nullptr; }
+    namespace {
+        const void* g_serverOwnedWindow = nullptr;
+    } // namespace
 
-    void MGPipeServerSetOwnedWindow(const void* window) { g_serverOwnedWindow = window; }
+    void MGPipeServerSetOwnedWindow(const void* window) {
+        g_serverOwnedWindow = window;
+    }
 
-    const void* MGPipeServerOwnedWindow() { return g_serverOwnedWindow; }
-#endif
+    const void* MGPipeServerOwnedWindow() {
+        return g_serverOwnedWindow;
+    }
+
+    namespace {
+        Uint32 g_serverOwnedWindowWidth = 0;
+        Uint32 g_serverOwnedWindowHeight = 0;
+    } // namespace
+
+    void MGPipeServerSetOwnedWindowExtent(Uint32 width, Uint32 height) {
+        g_serverOwnedWindowWidth = width;
+        g_serverOwnedWindowHeight = height;
+    }
+
+    Bool MGPipeServerOwnedWindowExtent(Uint32* width, Uint32* height) {
+        if (g_serverOwnedWindowWidth == 0 || g_serverOwnedWindowHeight == 0) return false;
+        if (width != nullptr) *width = g_serverOwnedWindowWidth;
+        if (height != nullptr) *height = g_serverOwnedWindowHeight;
+        return true;
+    }
 
     void MGPipeServerBlockNoteIdentity() {
         // D10: THE WIDER PREDICATE, and the narrow one was a latent crash rather than a missing
-        // optimisation. Gated on the REHEARSAL, this early-returned for the whole life of a
+        // optimization. Gated on the REHEARSAL, this early-returned for the whole life of a
         // spawn server - because that knob is off by default and nothing in the spawn shape
-        // turns it on - so the server's gPipeInputs.ContextIdentity() stayed nullptr forever.
+        // turns it on - so the server's gPipeInputs->ContextIdentity() stayed nullptr forever.
         // DirectGLES' fb-slot memo compares that identity FIRST and with no generation, so a
-        // nullptr against its own nullptr initialiser reads as a CACHE HIT and hands out a slot
+        // nullptr against its own nullptr initializer reads as a CACHE HIT and hands out a slot
         // that was never filled. `st` lands the named Fatal at that site; this is the gate that
         // stops it being reachable in the first place.
         if (!MGPipeBlocksAreDistinct()) return;
@@ -429,14 +366,15 @@ namespace MobileGL::MG_Pipe {
         // served-context clock: MGPipeApplierContextSerial moves exactly when the served
         // context does (MGPipeApplierReset), which is all the backends' per-context memo keys
         // ask of an identity. The odd-encoding keeps the token non-null at serial 0: a null
-        // identity reads as a hit against DirectGLES' zero-initialised fb-slot memo cache and
+        // identity reads as a hit against DirectGLES' zero-initialized fb-slot memo cache and
         // hands out a null slot - an unnamed crash where the rehearsal exists to produce a
         // named one.
         const Uint64 serial = MGPipeApplierContextSerial();
-        MGPipeStampAccess::SetIdentity(gPipeInputs, g_serverContextLive,
-                                       reinterpret_cast<const void*>(static_cast<std::uintptr_t>(
-                                           (serial << 1) | Uint64{1})));
+        MGPipeStampAccess::SetIdentity(
+            gPipeInputs, MGPipeServerContextIsLive(),
+            reinterpret_cast<const void*>(static_cast<std::uintptr_t>((serial << 1) | Uint64{1})));
     }
+#endif // MOBILEGL_BUILD_DISAGGREGATED
 
     void MGPipeServerStampVerbBoundary(MGPipeVerb verb) {
         PipeInputs& inputs = gPipeInputs;
@@ -478,12 +416,10 @@ namespace MobileGL::MG_Pipe {
             filled.FilledGen[i] = serial & (Uint64{0} - bit);
         }
 #if MOBILEGL_PIPE_VERIFY
-        // Negative control B's server half (ServerPoisonOmission above): the one withheld pair.
+        // Negative control B's server half (g_serverOmission above): the one withheld pair.
         {
-            const ServerPoisonOmission& omission = ServerOmission();
-            if (omission.Armed && omission.Verb == verb) {
-                filled.FilledGen[static_cast<SizeT>(omission.Field)] = 0;
-            }
+            const Uint32 omission = g_serverOmission.load(std::memory_order_acquire);
+            if ((omission >> 16) == static_cast<Uint32>(verb)) filled.FilledGen[omission & 0xffffu] = 0;
         }
 #endif
         MGPipeStampAccess::SetServerStamped(inputs, true);
@@ -491,13 +427,27 @@ namespace MobileGL::MG_Pipe {
         // "SetIdentity moves to ApplyOne" - the stamp is the per-verb half of ApplyOne, and
         // refreshing here rather than once at Attach keeps the token in step with
         // MGPipeApplierContextSerial across a context switch). A no-op with the rehearsal off.
+#if MOBILEGL_BUILD_DISAGGREGATED
         MGPipeServerBlockNoteIdentity();
+#endif
     }
 
-    void MGPipeServerClearVerbBoundary() { MGPipeStampAccess::SetServerStamped(gPipeInputs, false); }
+    void MGPipeServerClearVerbBoundary() {
+        MGPipeStampAccess::SetServerStamped(gPipeInputs, false);
+    }
 
-    Uint64 MGPipeResidualPullCount() { return g_residualPulls; }
-    void MGPipeResetResidualPullCountForTesting() { g_residualPulls = 0; }
+#if MOBILEGL_PIPE_VERIFY
+    void MGPipeServerSetPoisonOmission(MGPipeVerb verb, MGPipeInputField field) {
+        g_serverOmission.store(PackServerOmission(verb, field), std::memory_order_release);
+    }
+#endif
+
+    Uint64 MGPipeResidualPullCount() {
+        return g_residualPulls;
+    }
+    void MGPipeResetResidualPullCountForTesting() {
+        g_residualPulls = 0;
+    }
 
     void MGPipeInputUnfreshRead(MGPipeInputField field, MGPipeVerb verb, Bool serverStamped) {
         // OUTSIDE A SERVER-STAMPED VERB THIS IS THE MONOLITH ANSWER, UNCHANGED. A split BUILD
@@ -554,8 +504,7 @@ namespace MobileGL::MG_Pipe {
             MGLOG_F("MGPipe: Fatal{UnmigratedPipeInput, \"%s@%s\"} [argument 0 = %u is %s while the "
                     "field is %s]",
                     kMGPipeInputFieldNames[static_cast<SizeT>(field)], MGPipeVerbName(verb), arg0,
-                    MGPipeFieldOwnershipName(narrowed),
-                    MGPipeFieldOwnershipName(MGPipeFieldOwnershipOf(field)));
+                    MGPipeFieldOwnershipName(narrowed), MGPipeFieldOwnershipName(MGPipeFieldOwnershipOf(field)));
             std::abort();
         }
         if (narrowed == MGPipeFieldOwnership::kBarrierPulled) {
@@ -569,14 +518,12 @@ namespace MobileGL::MG_Pipe {
         // The seven carry no MGP_INPUT_CHECK at all (the declared exception argued at
         // PipeInputs.h's F-class block), so freshness can never reach them and neither can the
         // stamp's withdrawal. This is the only thing that puts them in `rsp`.
-        if (!gPipeInputs.ServerStampedVerb()) return;
+        if (!gPipeInputs->ServerStampedVerb()) return;
         const auto ownership = MGPipeFieldOwnershipOf(field);
-        if (ownership == MGPipeFieldOwnership::kFatal)
-            MGPipeInputPoisonFatalForVerb(field, gPipeInputs.CurrentVerb());
-        if (ownership == MGPipeFieldOwnership::kBarrierPulled)
-            CountBarrierPull(field, gPipeInputs.CurrentVerb());
+        if (ownership == MGPipeFieldOwnership::kFatal) MGPipeInputPoisonFatalForVerb(field, gPipeInputs->CurrentVerb());
+        if (ownership == MGPipeFieldOwnership::kBarrierPulled) CountBarrierPull(field, gPipeInputs->CurrentVerb());
     }
-#endif // MOBILEGL_BUILD_DISAGGREGATED
+#endif // MOBILEGL_BUILD_RECORD_ARM && MOBILEGL_PIPE_POISON
 
 #if MOBILEGL_PIPE_VERIFY
     namespace {
@@ -710,6 +657,22 @@ namespace MobileGL::MG_Pipe {
             CorruptStorage(x);
             return true;
         });
+    }
+
+    Optional<MGPipeInputField> MGPipeFindInputField(const char* name) {
+        if (name == nullptr) return std::nullopt;
+        for (SizeT i = 0; i < kMGPipeInputFieldCount; ++i) {
+            if (std::strcmp(kMGPipeInputFieldNames[i], name) == 0) return static_cast<MGPipeInputField>(i);
+        }
+        return std::nullopt;
+    }
+
+    Optional<MGPipeVerb> MGPipeFindVerb(const char* name) {
+        if (name == nullptr) return std::nullopt;
+        for (SizeT i = 0; i < kMGPipeVerbCount; ++i) {
+            if (std::strcmp(kMGPipeVerbNames[i], name) == 0) return static_cast<MGPipeVerb>(i);
+        }
+        return std::nullopt;
     }
 #endif // MOBILEGL_PIPE_VERIFY
 } // namespace MobileGL::MG_Pipe

@@ -38,6 +38,7 @@
 #include <MG_Backend/DirectGLES/Utils.h>
 #include <MG_Backend/MGPipe/PipeInputs.h>
 #include <MG_Backend/DirectVulkan/Renderer/VulkanRenderer.h>
+#include <MG_Backend/DirectVulkan/Renderer/OffscreenSurfaceRoute.h>
 #include <MG_Impl/Pipe/PipeFill.h>
 #include <MG_Impl/Pipe/ResourceTracker.h>
 #include <MG_Pipe/MGPipe.h>
@@ -45,13 +46,14 @@
 #include <MG_Pipe/PipeApply.h>
 #include <MG_Remote/CapsCodec.h>
 #include <MG_Remote/Client/ClientSession.h>
+#include <MG_Remote/Client/EmitTables.h>
 #include <MG_Remote/FatalFunnel.h>
 #include <MG_Remote/Protocol/generated/protocol_generated.h>
 #include <MG_Remote/Protocol/SurfaceOpCodec.h>
 #include <MG_Remote/Server/PipeApplier.h>
 #include <MG_Remote/Server/ServerLoop.h>
 #include <MG_Remote/Server/ServerSession.h>
-#include <MG_Remote/Server/StagedShadow.h>
+#include <MG_Backend/Record/StagedShadow.h>
 #include <MG_Remote/Transport/InProcessTransport.h>
 #include <MG_Remote/Transport/ReplySlot.h>
 #include <MG_Remote/Transport/Ring.h>
@@ -155,13 +157,13 @@ namespace {
                 auto stamp = builder.CreateString(GIT_COMMIT_HASH_SHORT);
                 auto hello = ::MobileGL::Wire::CreateHello(
                     builder, MOBILEGL_PROTOCOL_ABI_MAJOR, MOBILEGL_PROTOCOL_ABI_MINOR, stamp,
-                    /*backendType=*/0u, /*pid=*/0u, /*configBlob=*/0, CapsAbiFingerprint(),
-                    CapsAbiFingerprint(), ::MobileGL::Wire::CreateLinkTerms(builder));
-                auto root = ::MobileGL::Wire::CreateCtrlEnvelope(
-                    builder, ::MobileGL::Wire::CtrlMsg::Hello, hello.Union());
+                    /*backendType=*/0u, /*pid=*/0u, /*configBlob=*/0, CapsAbiFingerprint(), CapsAbiFingerprint(),
+                    ::MobileGL::Wire::CreateLinkTerms(builder));
+                auto root =
+                    ::MobileGL::Wire::CreateCtrlEnvelope(builder, ::MobileGL::Wire::CtrlMsg::Hello, hello.Union());
                 ::MobileGL::Wire::FinishCtrlEnvelopeBuffer(builder, root);
-                if (clientTransport->SendFrame(MobileGLByteSpan{builder.GetBufferPointer(),
-                                                                builder.GetSize()}) != MOBILEGL_OK) {
+                if (clientTransport->SendFrame(MobileGLByteSpan{builder.GetBufferPointer(), builder.GetSize()}) !=
+                    MOBILEGL_OK) {
                     return false;
                 }
             }
@@ -172,18 +174,17 @@ namespace {
             session->SetCapabilityBits(0);
             session->SetConsumedSubsystems(MG_Pipe::kMGPipeSubsystemsMigratedAtP4a);
             if (session->Accept(*serverTransport) != MOBILEGL_OK) return false;
-            if (clientSegments.AttachInProcess(session->Shm(), Transport::MemoryRole::Client) !=
-                MOBILEGL_OK) {
+            if (clientSegments.AttachInProcess(session->Shm(), Transport::MemoryRole::Client) != MOBILEGL_OK) {
                 return false;
             }
             Transport::RingControl* control = clientSegments.CmdControl();
-            cmd = Transport::RingProducer(control, clientSegments.CmdRingBase(),
-                                          clientSegments.CmdRingCapacity(), Transport::RingCursorSet::Cmd);
+            cmd = Transport::RingProducer(control, clientSegments.CmdRingBase(), clientSegments.CmdRingCapacity(),
+                                          Transport::RingCursorSet::Cmd);
             if (!cmd.Valid()) return false;
-            producer.Attach(control, &cmd, &clientTransport->PeerDoorbell(),
-                            &clientTransport->SelfDoorbell(), MG_Config::Ipc.SpinUs);
-            clientTable.Install(Codec::kSegCmd, Codec::SegmentView{clientSegments.CmdRingBase(),
-                                                                 clientSegments.CmdRingCapacity()});
+            producer.Attach(control, &cmd, &clientTransport->PeerDoorbell(), &clientTransport->SelfDoorbell(),
+                            MG_Config::Ipc.SpinUs);
+            clientTable.Install(Codec::kSegCmd,
+                                Codec::SegmentView{clientSegments.CmdRingBase(), clientSegments.CmdRingCapacity()});
             clientTable.Install(Codec::kSegStage,
                                 Codec::SegmentView{clientSegments.StageBase(), clientSegments.StageBytes()});
             clientTable.Install(Codec::kSegReply,
@@ -192,15 +193,12 @@ namespace {
             return true;
         }
 
-        bool StartLoop() {
-            return Server::ServerLoopInstance().Start(*session) == MOBILEGL_OK;
-        }
+        bool StartLoop() { return Server::ServerLoopInstance().Start(*session) == MOBILEGL_OK; }
 
         // Emit one record and wait for the server to apply it. This is the verb barrier's own
         // wait (R-3/R-5) - appliedSeq, not a sleep - so a case that goes green here has really
         // seen the apply thread move the watermark.
-        bool EmitAndWait(MG_Pipe::MGPWireOp op, const void* payload, Uint64 payloadBytes,
-                         Uint32 timeoutMs = 5000) {
+        bool EmitAndWait(MG_Pipe::MGPWireOp op, const void* payload, Uint64 payloadBytes, Uint32 timeoutMs = 5000) {
             const Uint64 seq = encoder.EncodeRecord(op, payload, payloadBytes);
             if (seq == Codec::kInvalidSeq) return false;
             encoder.Publish();
@@ -208,8 +206,8 @@ namespace {
             return producer.WaitForApplied(seq, timeoutMs) == Transport::SessionWait::Reached;
         }
 
-        bool EmitAndWaitWithTail(MG_Pipe::MGPWireOp op, const void* payload, Uint64 payloadBytes,
-                                 const void* tail, Uint64 tailBytes, Uint32 timeoutMs = 5000) {
+        bool EmitAndWaitWithTail(MG_Pipe::MGPWireOp op, const void* payload, Uint64 payloadBytes, const void* tail,
+                                 Uint64 tailBytes, Uint32 timeoutMs = 5000) {
             const Uint64 seq = encoder.EncodeRecord(op, payload, payloadBytes, tail, tailBytes);
             if (seq == Codec::kInvalidSeq) return false;
             encoder.Publish();
@@ -389,10 +387,8 @@ TEST(ServerLoopTest, TheControlShadowIsClearedWhenThePumpTakesTheRequest) {
             +[](void* user) -> MobileGLResult {
                 Gate* g = static_cast<Gate*>(user);
                 g->running.store(true, std::memory_order_release);
-                const auto gateDeadline =
-                    std::chrono::steady_clock::now() + std::chrono::seconds(5);
-                while (!g->release.load(std::memory_order_acquire) &&
-                       std::chrono::steady_clock::now() < gateDeadline) {
+                const auto gateDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!g->release.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < gateDeadline) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 }
                 return MOBILEGL_OK;
@@ -403,8 +399,7 @@ TEST(ServerLoopTest, TheControlShadowIsClearedWhenThePumpTakesTheRequest) {
 
     // Wait until the work is really running, i.e. until the pump has taken the request.
     const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (!gate.running.load(std::memory_order_acquire) &&
-           std::chrono::steady_clock::now() < startDeadline) {
+    while (!gate.running.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < startDeadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     const Bool started = gate.running.load(std::memory_order_acquire);
@@ -488,14 +483,14 @@ namespace {
 
     // Posts `hook` from a helper thread (N-9's reason: a lost post must be said in the case's own
     // words, not as ctest's timeout) and waits for its answer within `deadlineMs`.
-    bool PostProbeAndWait(Server::ServerLoop::ControlProbeHook hook, void* user, Uint32 deadlineMs,
-                          MobileGLResult* rc, long long* waitedMs) {
+    bool PostProbeAndWait(Server::ServerLoop::ControlProbeHook hook, void* user, Uint32 deadlineMs, MobileGLResult* rc,
+                          long long* waitedMs) {
         std::atomic<Bool> answered{false};
         std::thread poster([&] {
             const auto start = std::chrono::steady_clock::now();
             *rc = Server::ServerLoopInstance().RunProbeOnApplyThreadForTesting(hook, user);
-            *waitedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - start).count();
+            *waitedMs =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
             answered.store(true, std::memory_order_release);
         });
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(deadlineMs);
@@ -604,7 +599,8 @@ TEST(ServerLoopTest, AFramePostedButNotYetTakenIsNotReportedHoweverLongItWaits) 
 
     // THE WINDOW WAS REAL: the probe waited behind the drain for several slices.
     EXPECT_GE(waitedMs, static_cast<long long>(2 * Server::ServerLoop::kControlProgressIntervalMs))
-        << "the probe was answered after " << waitedMs << " ms, so it was never posted-and-waiting "
+        << "the probe was answered after " << waitedMs
+        << " ms, so it was never posted-and-waiting "
            "long enough for this case to say anything";
     EXPECT_TRUE(log.Snapshot().empty())
         << log.Snapshot().size() << " progress report(s) for a frame the apply thread had NOT "
@@ -650,10 +646,9 @@ TEST(ServerLoopTest, WireSequenceSurvivesRealDispatchAndFailureReply) {
     ASSERT_TRUE(fixture.Handshake());
     ASSERT_TRUE(fixture.StartLoop());
     flatbuffers::FlatBufferBuilder builder(256);
-    const auto op = ::MobileGL::Wire::CreateSurfaceOp(
-        builder, 4242, ::MobileGL::Wire::SurfaceOpKind::SetSwapInterval);
-    const auto envelope = ::MobileGL::Wire::CreateCtrlEnvelope(
-        builder, ::MobileGL::Wire::CtrlMsg::SurfaceOp, op.Union());
+    const auto op = ::MobileGL::Wire::CreateSurfaceOp(builder, 4242, ::MobileGL::Wire::SurfaceOpKind::SetSwapInterval);
+    const auto envelope =
+        ::MobileGL::Wire::CreateCtrlEnvelope(builder, ::MobileGL::Wire::CtrlMsg::SurfaceOp, op.Union());
     ::MobileGL::Wire::FinishCtrlEnvelopeBuffer(builder, envelope);
     Server::SurfaceControlFrame reply;
     EXPECT_EQ(MG_Remote::ServerApplyWireSurfaceOp(
@@ -683,7 +678,8 @@ TEST(ServerLoopTest, ConcurrentProbesKeepTheirArgumentsAcrossNestedProbes) {
     std::vector<std::thread> posters;
     for (auto& probe : probes) {
         posters.emplace_back([&go, &probe] {
-            while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+            while (!go.load(std::memory_order_acquire))
+                std::this_thread::yield();
             for (int i = 0; i < kCalls; ++i) {
                 const auto rc = Server::ServerLoopInstance().RunProbeOnApplyThreadForTesting(
                     +[](void* user) -> MobileGLResult {
@@ -694,14 +690,17 @@ TEST(ServerLoopTest, ConcurrentProbesKeepTheirArgumentsAcrossNestedProbes) {
                             +[](void* nestedUser) -> MobileGLResult {
                                 static_cast<Probe*>(nestedUser)->nested.fetch_add(1);
                                 return MOBILEGL_OK;
-                            }, p);
-                    }, &probe);
+                            },
+                            p);
+                    },
+                    &probe);
                 if (rc != MOBILEGL_OK) probe.errors.fetch_add(1);
             }
         });
     }
     go.store(true, std::memory_order_release);
-    for (auto& poster : posters) poster.join();
+    for (auto& poster : posters)
+        poster.join();
     for (const auto& probe : probes) {
         EXPECT_EQ(probe.calls.load(), kCalls) << "another poster or nested probe replaced this hook/user pair";
         EXPECT_EQ(probe.nested.load(), kCalls);
@@ -747,25 +746,24 @@ TEST(ServerLoopTest, TheAffinityStringResolvesToAMaskAndTheMaskIsLogged) {
     ASSERT_TRUE(fixture.Handshake());
     ASSERT_TRUE(fixture.StartLoop());
     ASSERT_TRUE(fixture.WaitUntilTrulyParked());
-    EXPECT_EQ(Server::ServerLoopInstance().ResolvedAffinityMask(), 0u)
-        << "`off` did not resolve to no-affinity";
+    EXPECT_EQ(Server::ServerLoopInstance().ResolvedAffinityMask(), 0u) << "`off` did not resolve to no-affinity";
 
     const std::string log = ReadLog();
     EXPECT_NE(log.find("RESOLVED mask"), std::string::npos)
         << "the apply thread did not log its resolved affinity mask; an affinity that silently "
            "did nothing is indistinguishable from one that worked";
     EXPECT_NE(log.find("mgl-srv-apply started"), std::string::npos);
-    // M-4: `off` must be a RECOGNISED string, not fall through to the numeric-parse "not
-    // recognised" arm. Deleting the `off` branch in RequestedAffinityMask makes off unrecognised;
+    // M-4: `off` must be a RECOGNIZED string, not fall through to the numeric-parse "not
+    // recognized" arm. Deleting the `off` branch in RequestedAffinityMask makes off unrecognized;
     // this asserts it did not, so that branch's deletion goes red here (its own reason).
     EXPECT_EQ(log.find("is not `auto`, `off` or a number"), std::string::npos)
-        << "`off` was treated as an unrecognised affinity string; its own branch is gone";
+        << "`off` was treated as an unrecognized affinity string; its own branch is gone";
 
     fixture.Stop();
     MG_Config::Ipc.ServerAffinity = saved;
 }
 
-// M-4, the explicit-mask half: an EXPLICIT mask the box can honour must resolve to itself and be
+// M-4, the explicit-mask half: an EXPLICIT mask the box can honor must resolve to itself and be
 // LOGGED. `off` -> 0 and `0x3` -> 0x3 are two answers that must DIFFER, so the resolver cannot be a
 // constant. This case does NOT gate codex 11's effective-mask read-back - on an unrestricted box the
 // request and the effective set are the same and `return requested` stays green here (review v2
@@ -775,7 +773,7 @@ TEST(ServerLoopTest, TheAffinityStringResolvesToAMaskAndTheMaskIsLogged) {
 TEST(ServerLoopTest, TheExplicitAffinityMaskResolvesToItselfAndIsLogged) {
 #if defined(__linux__) || defined(__ANDROID__)
     if (std::thread::hardware_concurrency() < 2) {
-        GTEST_SKIP() << "needs at least 2 online cpus to honour 0x3";
+        GTEST_SKIP() << "needs at least 2 online cpus to honor 0x3";
     }
     const String saved = MG_Config::Ipc.ServerAffinity;
     MG_Config::Ipc.ServerAffinity = "0x3"; // cpu 0 and cpu 1, both online on any 2+-cpu box
@@ -786,11 +784,10 @@ TEST(ServerLoopTest, TheExplicitAffinityMaskResolvesToItselfAndIsLogged) {
     ASSERT_TRUE(fixture.WaitUntilTrulyParked());
 
     EXPECT_EQ(Server::ServerLoopInstance().ResolvedAffinityMask(), 0x3u)
-        << "an explicit mask the box can honour did not resolve to itself (0x3); the effective "
+        << "an explicit mask the box can honor did not resolve to itself (0x3); the effective "
            "mask read back from the kernel differs from the request, or the resolver is broken";
     const std::string log = ReadLog();
-    EXPECT_NE(log.find("RESOLVED mask 0x3"), std::string::npos)
-        << "the logged RESOLVED mask is not the effective 0x3";
+    EXPECT_NE(log.find("RESOLVED mask 0x3"), std::string::npos) << "the logged RESOLVED mask is not the effective 0x3";
 
     fixture.Stop();
     MG_Config::Ipc.ServerAffinity = saved;
@@ -814,21 +811,21 @@ TEST(ServerLoopTest, AClearRecordCrossesAndIsStampedAsAVerbBoundary) {
     ASSERT_TRUE(fixture.StartLoop());
 
     // The pre-state is the honest one: nothing has stamped yet in this process.
-    ASSERT_NE(MG_Pipe::gPipeInputs.CurrentVerb(), MG_Pipe::MGPipeVerb::Clear);
+    ASSERT_NE(MG_Pipe::gPipeInputs->CurrentVerb(), MG_Pipe::MGPipeVerb::Clear);
 
     const MG_Pipe::MGPClear clear = WholeFramebufferClear();
     ASSERT_TRUE(fixture.EmitAndWait(MG_Pipe::MGPWireOp::Clear, &clear, sizeof(clear)));
 
     Server::ServerLoop& loop = Server::ServerLoopInstance();
     EXPECT_EQ(loop.DrainedRecords(), 1u);
-    EXPECT_EQ(MG_Pipe::gPipeInputs.CurrentVerb(), MG_Pipe::MGPipeVerb::Clear)
+    EXPECT_EQ(MG_Pipe::gPipeInputs->CurrentVerb(), MG_Pipe::MGPipeVerb::Clear)
         << "PipeApplier::StampVerbBoundary did not run, so every server-side PipeInputs read "
            "would abort on the first field inside SyncRenderState";
 
     // MANDATORY on leaving the applier (p1's M-5): without it a SPAWNED server latches the flag
     // for its whole life, every later read is judged against the last verb's mask, and the
     // sticky forwards start aborting under strict on the very case their exemption exists for.
-    EXPECT_FALSE(MG_Pipe::gPipeInputs.ServerStampedVerb())
+    EXPECT_FALSE(MG_Pipe::gPipeInputs->ServerStampedVerb())
         << "MGPipeServerClearVerbBoundary was not called when the apply thread left the applier";
 
     // No backend object in this process, so the five class-B verbs DECLINE. Asserted rather
@@ -922,16 +919,14 @@ TEST(ServerLoopTest, TheAuditPoisonFillsExactlyTheStagedRunAfterTheApplierReturn
     MG_Pipe::MGPResourceDesc respecify = create;
     respecify.HasDefinedContent = 1;
     MG_Pipe::MGPipeSetRespecifiedLevel(
-        respecify,
-        MG_Pipe::MGPipePackSubDataTarget(static_cast<Uint32>(MG_Pipe::MGPipeResourceTarget::Tex2D), 0u),
-        0, 4, 4, 1);
+        respecify, MG_Pipe::MGPipePackSubDataTarget(static_cast<Uint32>(MG_Pipe::MGPipeResourceTarget::Tex2D), 0u), 0,
+        4, 4, 1);
     ASSERT_TRUE(fixture.EmitAndWait(MG_Pipe::MGPWireOp::ResourceRespecify, &respecify, sizeof(respecify)));
 
     Vector<Uint8> texels(4 * 4 * 4, 0x5A);
     MG_Pipe::MGPSubData upload{};
     upload.Res = create.Resource;
-    upload.Target = MG_Pipe::MGPipePackSubDataTarget(
-        static_cast<Uint32>(MG_Pipe::MGPipeResourceTarget::Tex2D), 0u);
+    upload.Target = MG_Pipe::MGPipePackSubDataTarget(static_cast<Uint32>(MG_Pipe::MGPipeResourceTarget::Tex2D), 0u);
     upload.Level = 0;
     upload.UnionBox = MG_Pipe::MGPBox{0, 0, 0, 4, 4, 1};
     upload.RegionCount = 1;
@@ -940,8 +935,7 @@ TEST(ServerLoopTest, TheAuditPoisonFillsExactlyTheStagedRunAfterTheApplierReturn
 
     // The bytes are in SEG_STAGE and readable through the CLIENT's own mapping right now - the
     // record has not been published yet, so nothing has retired it.
-    const void* stagedBefore =
-        fixture.clientTable.Resolve(upload.Blob.Seg, upload.Blob.Offset, upload.Blob.Size);
+    const void* stagedBefore = fixture.clientTable.Resolve(upload.Blob.Seg, upload.Blob.Offset, upload.Blob.Size);
     ASSERT_NE(stagedBefore, nullptr);
     ASSERT_EQ(std::memcmp(stagedBefore, texels.data(), texels.size()), 0);
 
@@ -949,18 +943,19 @@ TEST(ServerLoopTest, TheAuditPoisonFillsExactlyTheStagedRunAfterTheApplierReturn
     region.W = 4;
     region.H = 4;
     region.D = 1;
-    ASSERT_TRUE(fixture.EmitAndWaitWithTail(MG_Pipe::MGPWireOp::ResourceSubData, &upload,
-                                            sizeof(upload), &region, sizeof(region)));
+    ASSERT_TRUE(fixture.EmitAndWaitWithTail(MG_Pipe::MGPWireOp::ResourceSubData, &upload, sizeof(upload), &region,
+                                            sizeof(region)));
 
     EXPECT_GT(fixture.session->Applier().PoisonedStageBytes(), 0u)
         << "MOBILEGL_IPC_AUDIT=1 poisoned nothing, so R-2.5's only mechanical control against a "
            "retained SEG_STAGE pointer never ran";
 
-    const auto* poisoned = static_cast<const Uint8*>(
-        fixture.clientTable.Resolve(upload.Blob.Seg, upload.Blob.Offset, upload.Blob.Size));
+    const auto* poisoned =
+        static_cast<const Uint8*>(fixture.clientTable.Resolve(upload.Blob.Seg, upload.Blob.Offset, upload.Blob.Size));
     ASSERT_NE(poisoned, nullptr);
     for (Uint64 i = 0; i < upload.Blob.Size; ++i) {
-        ASSERT_EQ(poisoned[i], 0xDD) << "staged byte " << i << " was not poisoned; an applier "
+        ASSERT_EQ(poisoned[i], 0xDD) << "staged byte " << i
+                                     << " was not poisoned; an applier "
                                         "that kept this pointer would still read real bytes and "
                                         "the control would prove nothing";
     }
@@ -979,8 +974,8 @@ TEST(ServerLoopTest, TheAuditPoisonFillsExactlyTheStagedRunAfterTheApplierReturn
 // `raw - offset` cannot pass this, and the monolith arm below is the control that says so: it
 // is the SAME call with the same inputs, and it must see the 0xDD.
 TEST(StagedShadowTest, TheSplitArmCopiesAndSurvivesTheSourceBeingPoisoned) {
-    Server::StagedShadowStore splitStore(/*copies=*/true);
-    Server::StagedShadowStore monolithStore(/*copies=*/false);
+    MG_Record::StagedShadowStore splitStore(/*copies=*/true);
+    MG_Record::StagedShadowStore monolithStore(/*copies=*/false);
     const int key = 0;
 
     Vector<Uint8> staged(32, 0xAB);
@@ -998,7 +993,8 @@ TEST(StagedShadowTest, TheSplitArmCopiesAndSurvivesTheSourceBeingPoisoned) {
     std::fill(staged.begin(), staged.end(), Uint8{0xDD});
 
     for (SizeT i = 0; i < 32; ++i) {
-        EXPECT_EQ(splitBase[16 + i], 0xAB) << "byte " << i << " of the server's copy is the "
+        EXPECT_EQ(splitBase[16 + i], 0xAB) << "byte " << i
+                                           << " of the server's copy is the "
                                               "poison, so the copy never happened";
     }
     // And the control: the monolith arm reads the poison, which is what makes the assertion
@@ -1010,7 +1006,7 @@ TEST(StagedShadowTest, TheSplitArmCopiesAndSurvivesTheSourceBeingPoisoned) {
 // between them; runs with a gap do not, and that is the whole mechanism - it is what makes a
 // missing record detectable instead of papered over by a widened INVALIDATE_RANGE.
 TEST(StagedShadowTest, CoverageIsExactAndAGapIsNotCovered) {
-    Server::StagedShadowStore store(/*copies=*/true);
+    MG_Record::StagedShadowStore store(/*copies=*/true);
     const int key = 0;
     Vector<Uint8> bytes(16, 0x11);
 
@@ -1037,7 +1033,7 @@ TEST(StagedShadowTest, CoverageIsExactAndAGapIsNotCovered) {
 // just staged in the same generation (that regression really happened - TriangleScenario read a
 // shifted VBO). Both directions are asserted here.
 TEST(StagedShadowTest, HasShadowIsTrueAfterAdoptAndFalseAfterTheShadowIsDropped) {
-    Server::StagedShadowStore store(/*copies=*/true);
+    MG_Record::StagedShadowStore store(/*copies=*/true);
     const int key = 0;
     Vector<Uint8> bytes(16, Uint8{0x44});
     EXPECT_FALSE(store.HasShadow(&key)) << "nothing staged yet";
@@ -1050,7 +1046,7 @@ TEST(StagedShadowTest, HasShadowIsTrueAfterAdoptAndFalseAfterTheShadowIsDropped)
 }
 
 TEST(StagedShadowTest, DropForgetsOneResourceAndDropAllForgetsEveryOne) {
-    Server::StagedShadowStore store(/*copies=*/true);
+    MG_Record::StagedShadowStore store(/*copies=*/true);
     const int a = 0;
     const int b = 0;
     Vector<Uint8> bytes(8, 0x22);
@@ -1070,7 +1066,7 @@ TEST(StagedShadowTest, DropForgetsOneResourceAndDropAllForgetsEveryOne) {
 // exactly the shape this wave shipped three of.
 #if !defined(_WIN32)
 TEST(StagedShadowTest, ADrainOutsideTheStagedCoverageIsFatalByName) {
-    Server::StagedShadowStore store(/*copies=*/true);
+    MG_Record::StagedShadowStore store(/*copies=*/true);
     const int key = 0;
     Vector<Uint8> bytes(16, 0x33);
     const Uint8* base = store.Adopt(&key, 64, bytes.data(), 0, 16);
@@ -1087,8 +1083,8 @@ TEST(StagedShadowTest, ADrainOutsideTheStagedCoverageIsFatalByName) {
     // it to the Fatal's abort() (a segfault is SIGSEGV and fails this), and the log grep names the
     // exact wording. The log flush is pinned: Log.cpp's WriteToFile fflushes after every write and
     // MGLOG_F logs before abort(), so the line is on disk in the forked child before it dies.
-    EXPECT_EXIT(store.RequireCoverage(&key, base, 0, 64, "unit_out_of_range"),
-                ::testing::KilledBySignal(SIGABRT), ".*");
+    EXPECT_EXIT(store.RequireCoverage(&key, base, 0, 64, "unit_out_of_range"), ::testing::KilledBySignal(SIGABRT),
+                ".*");
     const std::string log = ReadLog();
     EXPECT_NE(log.find("Fatal{StageSnapshotTooNarrow, \"unit_out_of_range\"}"), std::string::npos)
         << "the abort happened but not for this rule's reason; the log says: " << log;
@@ -1101,7 +1097,7 @@ TEST(StagedShadowTest, ADrainOutsideTheStagedCoverageIsFatalByName) {
 
 // M-1 / codex 8: the R-11 gate that drives the PRODUCTION path - the real resource op table
 // installed by RegisterBufferBackendOps, dispatched through MGPipeGetResourceOps()->SubData, i.e.
-// the exact Managers.cpp:2118 call site R-11 changed - and NOT StagedShadowStore in isolation.
+// the exact MGL_SERVER_STAGED_ADOPT call site in Ops_H_SubData - and not StagedShadowStore in isolation.
 // StagedShadowTest stays as the container test; this is the gate that goes red under the two
 // perturbations the reviewer used (restore `hostBytes = raw - offset`, neuter the coverage clamp).
 #if !defined(_WIN32)
@@ -1137,9 +1133,9 @@ TEST(StagedShadowProductionTest, SubDataThroughTheRealOpsTableCopiesAndSurvivesT
     // client's staging run is dead. A server that copied still reads the original bytes.
     std::fill(src.begin(), src.end(), Uint8{0xDD});
     for (SizeT i = 0; i < src.size(); ++i) {
-        ASSERT_EQ(found->hostBytes[i], 0xAB)
-            << "byte " << i << " of the server base is the poison: Ops_H_SubData kept a pointer "
-               "into SEG_STAGE instead of copying";
+        ASSERT_EQ(found->hostBytes[i], 0xAB) << "byte " << i
+                                             << " of the server base is the poison: Ops_H_SubData kept a pointer "
+                                                "into SEG_STAGE instead of copying";
     }
     MG_Backend::DirectGLES::BufferImpl::UnregisterBufferBackendOps();
 }
@@ -1199,6 +1195,32 @@ TEST(ServerLoopTest, AVoidForwarderCrossesAsOneDispatchedFrame) {
     fixture.Stop();
 }
 
+// P10 B: THE EMIT TABLE'S SetSwapInterval SLOT REACHES THE SERVER. It was the last class-C slot
+// (Fatal{UnmigratedVerb, "SetSwapInterval"}) and is now the forwarder above, which is what
+// BackendObject::SetEGLSwapInterval calls for every eglSwapInterval on the client. The case goes
+// through the TABLE, not the forwarder by name, and requires the frame to have crossed: the same
+// dispatch counter as the case above. Red once by pointing the slot at a no-op lambda in
+// BuildRemoteEmitTable - the counter stays 0 - and with the P5 stub restored the call aborts
+// with Fatal{UnmigratedVerb, "SetSwapInterval"}.
+TEST(ServerLoopTest, TheEmitTableSwapIntervalSlotCrossesAsOneDispatchedFrame) {
+    ServerFixture fixture;
+    ASSERT_TRUE(fixture.Handshake());
+    ASSERT_TRUE(fixture.StartLoop());
+    Server::ServerLoop& loop = Server::ServerLoopInstance();
+    ASSERT_TRUE(fixture.WaitUntilTrulyParked());
+    ASSERT_EQ(loop.ControlFramesDispatched(), 0u);
+
+    const auto slot = MobileGL::MG_Remote::Client::RemoteEmitTable().SetSwapInterval;
+    ASSERT_NE(slot, nullptr);
+    slot(1);
+
+    EXPECT_EQ(loop.ControlFramesDispatched(), 1u)
+        << "the emit table's SetSwapInterval slot did not put exactly one control frame on the "
+           "server's channel; eglSwapInterval under split would not reach the server";
+
+    fixture.Stop();
+}
+
 // P5d round 3, package D: THE IDENTITY MUST DIE WITH THE THREAD, and this is the case that says
 // so. OnApplyThread() is no longer `m_running && id == mine` - it is one relaxed load of
 // Server::Detail::g_applyThreadKey compared against the caller's own thread pointer - so there
@@ -1241,12 +1263,11 @@ TEST(ServerLoopTest, AThreadCreatedAfterTheLoopStoppedIsNotMistakenForTheApplyTh
     // has been joined and is therefore the likeliest candidate to receive the recycled block.
     for (int i = 0; i < 8; ++i) {
         std::atomic<Bool> onApplyThread{true};
-        std::thread probe([&] {
-            onApplyThread.store(Server::ServerLoop::OnApplyThread(), std::memory_order_release);
-        });
+        std::thread probe([&] { onApplyThread.store(Server::ServerLoop::OnApplyThread(), std::memory_order_release); });
         probe.join();
         ASSERT_FALSE(onApplyThread.load(std::memory_order_acquire))
-            << "thread " << i << " created after the apply thread was joined answers "
+            << "thread " << i
+            << " created after the apply thread was joined answers "
                "OnApplyThread() TRUE - it inherited the exited thread's TLS block and the stale "
                "key still names it. Every role guard in the tree is now inverted on that thread";
     }
@@ -1324,8 +1345,8 @@ TEST(ServerLoopTest, MakeCurrentClassifiesRepeatAndReleaseWithoutRebinding) {
     const EGLContext ctx = reinterpret_cast<EGLContext>(0x3);
 
     // Nothing current yet: a genuine bind.
-    EXPECT_EQ(Server::ClassifyEglMakeCurrent(false, EGL_NO_DISPLAY, EGL_NO_SURFACE, EGL_NO_SURFACE,
-                                             EGL_NO_CONTEXT, dpy, draw, read, ctx),
+    EXPECT_EQ(Server::ClassifyEglMakeCurrent(false, EGL_NO_DISPLAY, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT, dpy,
+                                             draw, read, ctx),
               Server::EglBindAction::NativeBind);
     // The SAME tuple already held: a no-op, no native bind, no owner write.
     EXPECT_EQ(Server::ClassifyEglMakeCurrent(true, dpy, draw, read, ctx, dpy, draw, read, ctx),
@@ -1337,9 +1358,9 @@ TEST(ServerLoopTest, MakeCurrentClassifiesRepeatAndReleaseWithoutRebinding) {
     EXPECT_EQ(Server::ClassifyEglMakeCurrent(true, dpy, draw, read, ctx, dpy, draw, read, otherCtx),
               Server::EglBindAction::NativeBind);
     // A release request, whatever is current: recorded, not forwarded (the context is held).
-    EXPECT_EQ(Server::ClassifyEglMakeCurrent(true, dpy, draw, read, ctx, dpy, EGL_NO_SURFACE,
-                                             EGL_NO_SURFACE, EGL_NO_CONTEXT),
-              Server::EglBindAction::ClientRelease);
+    EXPECT_EQ(
+        Server::ClassifyEglMakeCurrent(true, dpy, draw, read, ctx, dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT),
+        Server::EglBindAction::ClientRelease);
 }
 
 // =====================================================================================
@@ -1489,7 +1510,7 @@ TEST(ServerLoopTest, TheSevenFormatCapabilityReadsAnswerFromTheServersBackendNot
         << "the renderbuffer sample clamp answered from the global's probed counts (6), not the server's";
 
     // (B) the null-check reads: global NULL, server present. RGB8_SNORM, not RGB8: the fallback
-    // normalisation's three-channel widening is APPLICABLE to GL_RGB8_SNORM and not to GL_RGB8
+    // normalization's three-channel widening is APPLICABLE to GL_RGB8_SNORM and not to GL_RGB8
     // (TextureFormatProcessor.cpp's applicability table), so it is the format whose answer the
     // "no backend" arm actually changes - the first cut of this case used RGB8 and both arms agreed.
     MG_Backend::pActiveBackendObject.reset();
@@ -1500,9 +1521,9 @@ TEST(ServerLoopTest, TheSevenFormatCapabilityReadsAnswerFromTheServersBackendNot
     TextureImpl::GenerateTextureFormatInfo(TextureInternalFormat::RGB8Snorm, &internalFormat, &format, &type,
                                            TextureTarget::Texture2D);
     EXPECT_EQ(internalFormat, kGlRgb8Snorm)
-        << "the format info followed the global (null, so the fallback normalisation widened RGB8_SNORM) "
-           "instead of the server's backend (present, so native RGB8_SNORM); got 0x" << std::hex
-        << internalFormat;
+        << "the format info followed the global (null, so the fallback normalization widened RGB8_SNORM) "
+           "instead of the server's backend (present, so native RGB8_SNORM); got 0x"
+        << std::hex << internalFormat;
     EXPECT_FALSE(TextureImpl::BackendTextureFormatAddsAlpha(TextureInternalFormat::RGB8Snorm, TextureTarget::Texture2D))
         << "the adds-alpha answer followed the global (null, so the fallback adds alpha) instead of "
            "the server's backend";
@@ -1513,7 +1534,7 @@ TEST(ServerLoopTest, TheSevenFormatCapabilityReadsAnswerFromTheServersBackendNot
 }
 
 // =====================================================================================
-// The EGL fixture: the SERVER's real DirectGLES backend, a real headless context (mesa
+// The EGL fixture: the SERVER's real DirectGLES backend, a real headless context (EGL
 // surfaceless, llvmpipe) on the apply thread, driven only through v1's twelve forwarders
 // =====================================================================================
 //
@@ -1535,7 +1556,7 @@ TEST(ServerLoopTest, TheSevenFormatCapabilityReadsAnswerFromTheServersBackendNot
 // counting 1, review v2 item 10).
 //
 // NO USABLE EGL IS A SKIP, UNLESS MOBILEGL_ITEST_REQUIRE_GPU SAYS OTHERWISE - the integration
-// harness's own rule (ScenarioFixture.h): a developer box without mesa should not fail a run it could
+// harness's own rule (ScenarioFixture.h): a developer box without headless EGL should not fail a run it could
 // not perform, but a lane that relies on these cases sets the variable, and then an unusable EGL is
 // a FAILURE naming the step, never a green that ran nothing (review v2 N-1's lesson).
 #if !defined(_WIN32)
@@ -1560,7 +1581,7 @@ namespace {
     }
 
     // The integration harness's headless pin (HeadlessGL.cpp, EnsureHeadlessPlatform), for the same
-    // reason: mesa's surfaceless platform needs no display, and glvnd has to be told which vendor to
+    // reason: the EGL surfaceless platform needs no display, and glvnd has to be told which vendor to
     // load. The vendor json is the one MG_IntegrationTest/CMakeLists.txt pins by default; an operator
     // who set __EGL_VENDOR_LIBRARY_FILENAMES keeps theirs.
     void PinHeadlessEglEnvironment() {
@@ -1596,12 +1617,12 @@ namespace {
         // The backend's draw-shaped paths (ReadPixels syncs the bound textures and the read
         // framebuffer) walk the process's frontend GLContext, which a bare unit process does not
         // have; installed for the case's life and put back afterwards (SplitBufferTest's shape).
-        UniquePtr<MG_State::GLState::GLContext> savedContext;
+        SharedPtr<MG_State::GLState::GLContext> savedContext;
 
         // Empty on success, else the step that failed - the harness's SkipReason shape.
         std::string BringUp() {
             PinHeadlessEglEnvironment();
-            savedContext = Move(MG_State::pGLContext);
+            savedContext = MG_State::pGLContext.Take();
             MG_State::pGLContext = MakeUnique<MG_State::GLState::GLContext>();
             Server::ServerLoop& loop = Server::ServerLoopInstance();
             // InitSplitRoles step 1: the server's private backend, no GL and no EGL yet; its
@@ -1626,7 +1647,7 @@ namespace {
             // THE SURFACE'S OWN CREATION is what binds natively (InitPbufferSurface -> MakeCurrent).
             if (!Server::ServerCreateEGLPbufferSurface(Surf(), 64, 64)) {
                 return "ServerCreateEGLPbufferSurface - no usable headless EGL (EGL_PLATFORM=surfaceless, "
-                       "__EGL_VENDOR_LIBRARY_FILENAMES -> mesa/llvmpipe) on this box";
+                       "__EGL_VENDOR_LIBRARY_FILENAMES -> llvmpipe) on this box";
             }
             return {};
         }
@@ -1646,19 +1667,19 @@ namespace {
     };
 
 // FAIL() and GTEST_SKIP() both return from the enclosing void test body.
-#define MGL_EGL_BRING_UP_OR_BAIL(fixture)                                                             \
-    do {                                                                                              \
-        const std::string why = (fixture).BringUp();                                                  \
-        if (!why.empty()) {                                                                           \
-            (fixture).Stop();                                                                         \
-            MG_State::pGLContext = Move((fixture).savedContext);                                      \
-            if (RequireGpuFromEnvironment()) {                                                        \
-                FAIL() << "MOBILEGL_ITEST_REQUIRE_GPU is set, so the server's EGL bring-up failing is " \
-                          "a failure, not a skip. It failed at: "                                     \
-                       << why;                                                                        \
-            }                                                                                         \
-            GTEST_SKIP() << "no usable headless EGL for the server backend: " << why;                 \
-        }                                                                                             \
+#define MGL_EGL_BRING_UP_OR_BAIL(fixture)                                                                              \
+    do {                                                                                                               \
+        const std::string why = (fixture).BringUp();                                                                   \
+        if (!why.empty()) {                                                                                            \
+            (fixture).Stop();                                                                                          \
+            MG_State::pGLContext = Move((fixture).savedContext);                                                       \
+            if (RequireGpuFromEnvironment()) {                                                                         \
+                FAIL() << "MOBILEGL_ITEST_REQUIRE_GPU is set, so the server's EGL bring-up failing is "                \
+                          "a failure, not a skip. It failed at: "                                                      \
+                       << why;                                                                                         \
+            }                                                                                                          \
+            GTEST_SKIP() << "no usable headless EGL for the server backend: " << why;                                  \
+        }                                                                                                              \
     } while (0)
 
     // The production shape of a buffer under split, step by step through the applier's own entry
@@ -1702,7 +1723,7 @@ namespace {
     }
 
     MG_Backend::DirectGLES::BufferImpl::GLESBufferResource* Ensure(MG_Pipe::MGPipeHandle res) {
-        return MG_Backend::DirectGLES::BufferImpl::EnsureBufferResourceForHandle({}, res);
+        return MG_Backend::DirectGLES::BufferImpl::EnsureBufferResourceForHandle(res);
     }
 
     MG_Backend::DirectGLES::BufferImpl::GLESBufferResource* Twin(MG_Pipe::MGPipeHandle res) {
@@ -1715,22 +1736,22 @@ TEST(ServerLoopEglTest, SuccessfulVoidWireOperationsReplyWithSuccessAndOriginalS
     EglServerFixture fixture;
     MGL_EGL_BRING_UP_OR_BAIL(fixture);
     // Release last: it deliberately destroys the native context used by the preceding ops.
-    const auto kinds = {::MobileGL::Wire::SurfaceOpKind::SetSwapInterval,
-                        ::MobileGL::Wire::SurfaceOpKind::SetWindowHandle,
-                        ::MobileGL::Wire::SurfaceOpKind::ReleaseSurface,
-                        ::MobileGL::Wire::SurfaceOpKind::ReleaseResources};
+    const auto kinds = {
+        ::MobileGL::Wire::SurfaceOpKind::SetSwapInterval, ::MobileGL::Wire::SurfaceOpKind::SetWindowHandle,
+        ::MobileGL::Wire::SurfaceOpKind::ReleaseSurface, ::MobileGL::Wire::SurfaceOpKind::ReleaseResources};
     Uint64 seq = 9000;
     for (const auto kind : kinds) {
         flatbuffers::FlatBufferBuilder builder(256);
-        const auto op = ::MobileGL::Wire::CreateSurfaceOp(
-            builder, ++seq, kind, 0, 0, ::MobileGL::Wire::WindowKind::None, 0, 0, 0, 1);
-        const auto envelope = ::MobileGL::Wire::CreateCtrlEnvelope(
-            builder, ::MobileGL::Wire::CtrlMsg::SurfaceOp, op.Union());
+        const auto op = ::MobileGL::Wire::CreateSurfaceOp(builder, ++seq, kind, 0, 0,
+                                                          ::MobileGL::Wire::WindowKind::None, 0, 0, 0, 1);
+        const auto envelope =
+            ::MobileGL::Wire::CreateCtrlEnvelope(builder, ::MobileGL::Wire::CtrlMsg::SurfaceOp, op.Union());
         ::MobileGL::Wire::FinishCtrlEnvelopeBuffer(builder, envelope);
         Server::SurfaceControlFrame reply;
         EXPECT_EQ(MG_Remote::ServerApplyWireSurfaceOp(
                       *::MobileGL::Wire::GetCtrlEnvelope(builder.GetBufferPointer())->msg_as_SurfaceOp(), &reply),
-                  MOBILEGL_OK) << static_cast<int>(kind);
+                  MOBILEGL_OK)
+            << static_cast<int>(kind);
         flatbuffers::FlatBufferBuilder replies(256);
         MG_Remote::EncodeSurfaceReplyFrame(reply, &replies);
         const auto* wireReply = ::MobileGL::Wire::GetCtrlEnvelope(replies.GetBufferPointer())->msg_as_SurfaceReply();
@@ -1890,22 +1911,23 @@ TEST(ServerLoopEglTest, RenderShadowCannotSkipAnUnchangedVersionAfterContextEpoc
     ASSERT_TRUE(fixture.MakeCurrent());
     Bool nativeRestored = false, servedRestored = false;
     ASSERT_EQ(OnApply([&] {
-        using namespace MG_Backend::DirectGLES;
-        MG_Pipe::MGPipeServerStampVerbBoundary(MG_Pipe::MGPipeVerb::Clear);
-        RenderStateImpl::SyncRenderState(true);
-        // Simulate the successor driver's default/foreign state while retaining exactly
-        // the same parameter bytes and version. Epoch, not a value diff, must force it.
-        g_GLESFuncs.glEnable(GL_BLEND);
-        ++g_backendContextGeneration;
-        RenderStateImpl::SyncRenderState(true);
-        nativeRestored = g_GLESFuncs.glIsEnabled(GL_BLEND) == GL_FALSE;
-        g_GLESFuncs.glEnable(GL_BLEND);
-        MG_Pipe::MGPipeApplierReset();
-        MG_Pipe::MGPipeServerStampVerbBoundary(MG_Pipe::MGPipeVerb::Clear);
-        RenderStateImpl::SyncRenderState(true);
-        servedRestored = g_GLESFuncs.glIsEnabled(GL_BLEND) == GL_FALSE;
-        MG_Pipe::MGPipeServerClearVerbBoundary();
-    }), MOBILEGL_OK);
+                  using namespace MG_Backend::DirectGLES;
+                  MG_Pipe::MGPipeServerStampVerbBoundary(MG_Pipe::MGPipeVerb::Clear);
+                  RenderStateImpl::SyncRenderState(true);
+                  // Simulate the successor driver's default/foreign state while retaining exactly
+                  // the same parameter bytes and version. Epoch, not a value diff, must force it.
+                  g_GLESFuncs.glEnable(GL_BLEND);
+                  ++g_backendContextGeneration;
+                  RenderStateImpl::SyncRenderState(true);
+                  nativeRestored = g_GLESFuncs.glIsEnabled(GL_BLEND) == GL_FALSE;
+                  g_GLESFuncs.glEnable(GL_BLEND);
+                  MG_Pipe::MGPipeApplierReset();
+                  MG_Pipe::MGPipeServerStampVerbBoundary(MG_Pipe::MGPipeVerb::Clear);
+                  RenderStateImpl::SyncRenderState(true);
+                  servedRestored = g_GLESFuncs.glIsEnabled(GL_BLEND) == GL_FALSE;
+                  MG_Pipe::MGPipeServerClearVerbBoundary();
+              }),
+              MOBILEGL_OK);
     EXPECT_TRUE(nativeRestored) << "unchanged render version hid a new native context";
     EXPECT_TRUE(servedRestored) << "unchanged render version hid a new served context";
     fixture.TearDown();
@@ -1916,13 +1938,13 @@ TEST(ServerLoopEglTest, ServerLivenessFollowsControlFramesAcrossReleaseAndRecrea
     MGL_EGL_BRING_UP_OR_BAIL(fixture);
     const auto live = [] {
         Bool answer = false;
-        EXPECT_EQ(OnApply([&] { answer = MG_Pipe::gPipeInputs.IsLive(); }), MOBILEGL_OK);
+        EXPECT_EQ(OnApply([&] { answer = MG_Pipe::gPipeInputs->IsLive(); }), MOBILEGL_OK);
         return answer;
     };
     EXPECT_FALSE(live()) << "surface creation alone is not a served current context";
     ASSERT_TRUE(fixture.MakeCurrent());
     EXPECT_TRUE(live());
-    auto client = Move(MG_State::pGLContext);
+    auto client = MG_State::pGLContext.Take();
     EXPECT_TRUE(live()) << "server liveness must not consult the client GLContext";
     MG_State::pGLContext = Move(client);
     ASSERT_TRUE(fixture.ReleaseCurrent());
@@ -1958,6 +1980,150 @@ TEST(ServerLoopEglTest, TheInitializeDisplayReplyArrivesThroughTheFrame) {
     fixture.TearDown();
 }
 
+// ESPRYT'S HALF OF HANG CONTAINMENT (DirectGLES EnsureNativeContext / LatchIfDeviceLost). With the
+// driver's default strategy a context whose shader hung the GPU is never told - measured on Adreno
+// 750, the guilty context reads NO_ERROR, and after a reset that a failed preemption ended (~10 s) its
+// next frame stops the GPU again, so a client that hangs every frame freezes the device for good.
+// The server's native contexts must ask for EGL_LOSE_CONTEXT_ON_RESET. Red with EnsureNativeContext's
+// strategy attribute removed: the context answers GL_NO_RESET_NOTIFICATION (0x8261).
+TEST(ServerLoopEglTest, TheServersNativeContextAsksTheDriverToReportResets) {
+    EglServerFixture fixture;
+    MGL_EGL_BRING_UP_OR_BAIL(fixture);
+    // On the apply thread: the server's display and context are current there, not here.
+    Bool robustness = false;
+    GLint strategy = 0;
+    ASSERT_EQ(OnApply([&] {
+                  const auto& egl = MG_Backend::DirectGLES::g_EGLFuncs;
+                  const char* extensions = egl.eglQueryString(egl.eglGetCurrentDisplay(), EGL_EXTENSIONS);
+                  robustness =
+                      extensions != nullptr && std::strstr(extensions, "EGL_EXT_create_context_robustness") != nullptr;
+                  MG_Backend::DirectGLES::g_GLESFuncs.glGetIntegerv(0x8256 /*GL_RESET_NOTIFICATION_STRATEGY*/,
+                                                                    &strategy);
+              }),
+              MOBILEGL_OK);
+    if (!robustness) {
+        fixture.TearDown();
+        GTEST_SKIP() << "this EGL has no EGL_EXT_create_context_robustness";
+    }
+    EXPECT_EQ(strategy, 0x8252 /*GL_LOSE_CONTEXT_ON_RESET*/) << std::hex << "strategy 0x" << strategy;
+    EXPECT_TRUE(MG_Backend::DirectGLES::NativeContextsNotifyResets());
+    fixture.TearDown();
+}
+
+namespace {
+    // The driver's reset status, as the backend sees it through its function table.
+    std::atomic<GLenum> g_fakeResetStatus{GL_NO_ERROR};
+    GLenum FakeGetGraphicsResetStatus() {
+        return g_fakeResetStatus.exchange(GL_NO_ERROR);
+    }
+
+    // THE WINDOW, HELD OPEN. The server acknowledges a record before it looks for the next one, so a
+    // record published right after that acknowledgment can be popped by the SAME drain, past the
+    // apply loop's per-wake fault poll. The between-records hook makes that happen every time: it
+    // holds the drain after the healthy record until GUILTY is in the ring, and the client publishes
+    // GUILTY once the hold is entered. The hold is armed by the healthy record's seq: the wait for the
+    // record before it returns inside that record's apply callback, before its drain reaches this
+    // hook, so a bare "next record" flag let that drain take the hold.
+    constexpr Uint32 kResetStepMs = 10000; // every wait ends on its event; only a failing run waits this long
+    std::atomic<Uint64> g_holdAfterSeq{0};
+    std::atomic<const std::atomic<std::uint64_t>*> g_holdAppliedSeq{nullptr};
+    std::atomic<bool> g_holdEntered{false};
+    std::atomic<bool> g_guiltyPublished{false};
+    void HoldDrainUntilTheGuiltyRecordIsPublished() {
+        const Uint64 after = g_holdAfterSeq.load(std::memory_order_acquire);
+        const auto* appliedSeq = g_holdAppliedSeq.load(std::memory_order_acquire);
+        if (after == 0 || appliedSeq == nullptr || !Transport::Watermark::Reached(*appliedSeq, after)) return;
+        g_holdAfterSeq.store(0, std::memory_order_release); // once; only the apply thread runs this hook
+        g_holdEntered.store(true, std::memory_order_release);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(kResetStepMs);
+        while (!g_guiltyPublished.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until)
+            std::this_thread::yield();
+    }
+
+    enum : int {
+        kResetInnocentEnded = 1,     // an INNOCENT report latched the session (the compositor would die with a client)
+        kResetGuiltyApplied = 2,     // a record published after the GUILTY report was applied
+        kResetGuiltyNotLatched = 4,  // GUILTY did not latch BackendDeviceLost through Espryt's apply-loop site
+        kResetHealthyNotApplied = 8, // a record before the GUILTY report was not applied
+    };
+
+    [[noreturn]] void ResetReportsAndExit() {
+        MG_Remote::ArmSessionLatch();
+        MG_Remote::InstallPipeSessionFailHook(); // the MG_Pipe latch seam LatchIfDeviceLost latches through
+        EglServerFixture fixture;
+        const std::string why = fixture.BringUp();
+        if (!why.empty()) {
+            std::fprintf(stderr, "[reset] SKIPPED - no headless EGL: %s\n", why.c_str());
+            ::_exit(RequireGpuFromEnvironment() ? 98 : 0);
+        }
+        MG_External::GLESFunctionsTable gles = MG_Backend::DirectGLES::g_GLESFuncs;
+        gles.glGetGraphicsResetStatus = &FakeGetGraphicsResetStatus;
+        MG_Backend::DirectGLES::SetGLESFuncsTable(gles);
+        int failed = 0;
+        const auto encode = [&] {
+            MG_Pipe::MGPMemoryBarrier barrier{};
+            barrier.Bits = 0x2000u;
+            return fixture.encoder.EncodeRecord(MG_Pipe::MGPWireOp::MemoryBarrier, &barrier, sizeof(barrier));
+        };
+        const auto send = [&](Uint64 seq) {
+            fixture.encoder.Publish();
+            fixture.producer.PublishAndNotify(seq);
+            return seq;
+        };
+        const auto publish = [&] { return send(encode()); };
+        const auto applied = [&](Uint64 seq) {
+            return fixture.producer.WaitForApplied(seq, kResetStepMs) == Transport::SessionWait::Reached;
+        };
+        // Another context hung the GPU; this one only waited behind it.
+        g_fakeResetStatus = GL_INNOCENT_CONTEXT_RESET;
+        if (!applied(publish())) failed |= kResetHealthyNotApplied;
+        if (!applied(publish()) || MG_Remote::SessionLatched()) failed |= kResetInnocentEnded;
+        // The drain that applies this healthy record is held, after acknowledging it, until the
+        // GUILTY record below is published, so that drain pops the GUILTY record itself.
+        // Armed with the healthy record's seq BEFORE it is published, so the hold can be neither
+        // taken by the drain still finishing the previous record nor missed by this one.
+        g_holdAppliedSeq.store(&fixture.producer.Progress()->appliedSeq, std::memory_order_release);
+        Server::ServerLoopInstance().SetBetweenRecordsHookForTesting(&HoldDrainUntilTheGuiltyRecordIsPublished);
+        const Uint64 healthy = encode();
+        g_holdAfterSeq.store(healthy, std::memory_order_release);
+        send(healthy);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(kResetStepMs);
+        while (!g_holdEntered.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until)
+            std::this_thread::yield();
+        if (!g_holdEntered.load(std::memory_order_acquire)) failed |= kResetHealthyNotApplied;
+        // This context's own work hung the GPU.
+        g_fakeResetStatus = GL_GUILTY_CONTEXT_RESET;
+        const Uint64 guilty = publish();
+        g_guiltyPublished.store(true, std::memory_order_release);
+        if (!applied(healthy)) failed |= kResetHealthyNotApplied;
+        // GUILTY latches the session: its apply thread leaves the loop without applying the record.
+        const auto stopped = std::chrono::steady_clock::now() + std::chrono::milliseconds(kResetStepMs);
+        while (Server::ServerLoopInstance().Running() && std::chrono::steady_clock::now() < stopped)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (!MG_Remote::SessionLatched() ||
+            MG_Remote::SessionLatchedFamily() != MG_Remote::MGFatalFamily::BackendDeviceLost ||
+            std::strstr(MG_Remote::SessionLatchedLine(), "Espryt:apply") == nullptr)
+            failed |= kResetGuiltyNotLatched;
+        std::fprintf(stderr, "[reset] latched=%d line=%s\n", MG_Remote::SessionLatched() ? 1 : 0,
+                     MG_Remote::SessionLatchedLine());
+        Server::ServerLoopInstance().Stop(); // joined: nothing can apply the GUILTY record after this
+        if (Transport::Watermark::Reached(fixture.producer.Progress()->appliedSeq, guilty))
+            failed |= kResetGuiltyApplied;
+        ::_exit(failed);
+    }
+} // namespace
+
+// A GUILTY report ends the session before its next record; an INNOCENT one does not. Red with the
+// apply loop's LatchIfGpuFaulted call deleted (the record after GUILTY is applied, nothing latches:
+// bits 2|4), and with LatchIfDeviceLost latching every non-NO_ERROR status (bit 1).
+TEST(ServerLoopEglLatchTest, AGuiltyResetEndsTheSessionBeforeItsNextRecordAndAnInnocentOneDoesNot) {
+    PinHeadlessEglEnvironment();
+    EXPECT_EXIT(ResetReportsAndExit(), ::testing::ExitedWithCode(0), ".*")
+        << "bits: 1 = INNOCENT latched; 2 = a record after GUILTY was applied; 4 = GUILTY did not latch "
+           "BackendDeviceLost at Espryt:apply; 8 = a healthy record was not applied (98 = no headless EGL while "
+           "MOBILEGL_ITEST_REQUIRE_GPU is set)";
+}
+
 // ID-49's tight-size half, gated (review v2 N-5: "nothing, unit and joint"). The client's DstSize is
 // deliberately WRONG - 80, the size a ROW_LENGTH=8 / SKIP_* client would compute for a 4x3 RGBA8
 // read whose tight extent is 48 - and the reply must still be the tight 48 bytes: posted at 48,
@@ -1985,11 +2151,11 @@ TEST(ServerLoopEglTest, AReadPixelsReplyIsTheTightExtentWhateverDstSizeTheClient
     framebuffer.Width = framebuffer.Height = 64;
     framebuffer.Layers = framebuffer.Samples = 1;
     framebuffer.FixedSampleLocations = 1;
-    for (auto& drawBuffer : framebuffer.DrawBuffers) drawBuffer = -1;
+    for (auto& drawBuffer : framebuffer.DrawBuffers)
+        drawBuffer = -1;
     framebuffer.DrawBuffers[0] = 0;
     framebuffer.ContentHash = 1;
-    ASSERT_TRUE(fixture.EmitAndWait(MG_Pipe::MGPWireOp::SetFramebufferState,
-                                   &framebuffer, sizeof(framebuffer)));
+    ASSERT_TRUE(fixture.EmitAndWait(MG_Pipe::MGPWireOp::SetFramebufferState, &framebuffer, sizeof(framebuffer)));
 
     MG_Pipe::MGPPixelPackState pack{};
     pack.Pack.Alignment = 4;
@@ -2000,13 +2166,13 @@ TEST(ServerLoopEglTest, AReadPixelsReplyIsTheTightExtentWhateverDstSizeTheClient
     MG_Pipe::MGPSamplerViews views{};
     views.Count = 1;
     MG_Pipe::MGPBoundView unboundView{};
-    ASSERT_TRUE(fixture.EmitAndWaitWithTail(MG_Pipe::MGPWireOp::SetSamplerViews,
-                                          &views, sizeof(views), &unboundView, sizeof(unboundView)));
+    ASSERT_TRUE(fixture.EmitAndWaitWithTail(MG_Pipe::MGPWireOp::SetSamplerViews, &views, sizeof(views), &unboundView,
+                                            sizeof(unboundView)));
     MG_Pipe::MGPSamplerStates samplers{};
     samplers.Count = 1;
     const MG_Pipe::MGPipeHandle unboundSampler = MG_Pipe::kMGPipeNullHandle;
-    ASSERT_TRUE(fixture.EmitAndWaitWithTail(MG_Pipe::MGPWireOp::BindSamplerStates,
-                                          &samplers, sizeof(samplers), &unboundSampler, sizeof(unboundSampler)));
+    ASSERT_TRUE(fixture.EmitAndWaitWithTail(MG_Pipe::MGPWireOp::BindSamplerStates, &samplers, sizeof(samplers),
+                                            &unboundSampler, sizeof(unboundSampler)));
     MG_Pipe::MGPContextValues context{}; // unit zero is unbound; no open XFB capture
     ASSERT_TRUE(fixture.EmitAndWait(MG_Pipe::MGPWireOp::SetContextValues, &context, sizeof(context)));
 
@@ -2155,7 +2321,8 @@ TEST(StagedShadowProductionTest, AQueuedRangeOutsideTheStagedCoverageIsFatalAtTh
     const std::string log = ReadLog();
     EXPECT_NE(log.find("Fatal{StageSnapshotTooNarrow, \"ensure_flush_pending\"}"), std::string::npos)
         << "the abort was not the pending-coverage clamp's (M-1, RequireStagedCoverageForPendingRanges); "
-           "the log says: " << log;
+           "the log says: "
+        << log;
 
     fixture.TearDown();
 }
@@ -2198,16 +2365,8 @@ TEST(StagedShadowProductionTest, ATwinSurvivingContextLossDropsItsFreedShadowBas
     fixture.TearDown();
 }
 
-// M-2 / ID-52 item 3, SHIPPED AND EXECUTED (joint report joint-v1.md 3, "Audit and its R-16
-// limit": the corrupt-staged-bytes perturbation existed only by hand). Under an active transport
-// the server's staged copy is the draw's ONLY base; the frontend object's MappedData() - which under
-// inproc is the same process's memory and always non-null - may not be read. So: a real frontend
-// BufferObject whose shadow holds pattern A, a server shadow staged with pattern B through the real
-// op table (what resource_subdata delivers), and the production ensure path given BOTH. The driver
-// store must hold B. That is the executable form of "corrupt only the staged bytes and the draw
-// shows it": B is the corruption, the upload is the draw, the mapped read-back is the picture. Red
-// once by restoring the MappedData() fallback in liveHostBase(): the store then holds A, the
-// client's bytes, and the R-2.5 audit could never reach a draw again.
+// The split server must use its staged copy even when the same process has a live
+// frontend shadow for the same handle and the monolith query is installed.
 TEST(StagedShadowProductionTest, TheEnsurePathUploadsTheServerShadowNotTheClientObjectsBytes) {
     EglServerFixture fixture;
     MGL_EGL_BRING_UP_OR_BAIL(fixture);
@@ -2221,35 +2380,39 @@ TEST(StagedShadowProductionTest, TheEnsurePathUploadsTheServerShadowNotTheClient
     ASSERT_EQ(buffer->MappedData()[0], 0xA5);
     ASSERT_TRUE(buffer->HasDefinedContent());
 
-    // Keep this object coherently mapped: Ensure's retained backend sync site must not
-    // re-enter the client producer and replace the staged 0x5B bytes with this 0xA5 map.
-    ASSERT_NE(buffer->AcquireMemoryRange({0, 64}, BufferMappingAccessBit::Write |
-                         BufferMappingAccessBit::Persistent | BufferMappingAccessBit::Coherent), nullptr);
+    // Keep a live coherent map while the server consumes the staged copy.
+    ASSERT_NE(buffer->AcquireMemoryRange({0, 64}, BufferMappingAccessBit::Write | BufferMappingAccessBit::Persistent |
+                                                      BufferMappingAccessBit::Coherent),
+              nullptr);
     ASSERT_TRUE(buffer->IsMapped());
 
     // The server shadow for the twin the draw will use: B, staged the way the wire delivers it.
-    const MG_Pipe::MGPipeHandle res = DeclareBuffer(BufferDesc(26, 64, true));
+    auto desc = BufferDesc(0, 64, true);
+    desc.Resource = MG_Pipe::MGPipeResourceTrackerInstance().Find(*buffer);
+    ASSERT_FALSE(MG_Pipe::MGPipeHandleIsNull(desc.Resource));
+    const MG_Pipe::MGPipeHandle res = DeclareBuffer(desc);
     StageBytes(res, 0, 64, 0x5B);
 
-    // The production ensure, WITH the frontend object (the draw-time shape), on the apply thread;
-    // then the driver's store read back through a READ map on the same thread.
     Vector<Uint8> store(64, 0);
     Bool ensured = false;
     Bool mapped = false;
-    ASSERT_EQ(OnApply([&] {
-                  ensured = MG_Backend::DirectGLES::BufferImpl::EnsureBufferResourceForHandle(buffer, res) != nullptr;
-                  auto* twin = Twin(res);
-                  if (!ensured || twin == nullptr || twin->id == 0) return;
-                  const auto& gl = MG_Backend::DirectGLES::g_GLESFuncs;
-                  gl.glBindBuffer(GL_ARRAY_BUFFER, twin->id);
-                  void* view = gl.glMapBufferRange(GL_ARRAY_BUFFER, 0, 64, GL_MAP_READ_BIT);
-                  if (view != nullptr) {
-                      std::memcpy(store.data(), view, 64);
-                      gl.glUnmapBuffer(GL_ARRAY_BUFFER);
-                      mapped = true;
-                  }
-              }),
-              MOBILEGL_OK);
+    const auto savedQuery = MG_Pipe::gMGPipeQueryLocalBufferShadow;
+    MG_Pipe::gMGPipeQueryLocalBufferShadow = &MG_Pipe::MGPipeClientQueryLocalBufferShadow;
+    const auto result = OnApply([&] {
+        ensured = Ensure(res) != nullptr;
+        auto* twin = Twin(res);
+        if (!ensured || twin == nullptr || twin->id == 0) return;
+        const auto& gl = MG_Backend::DirectGLES::g_GLESFuncs;
+        gl.glBindBuffer(GL_ARRAY_BUFFER, twin->id);
+        void* view = gl.glMapBufferRange(GL_ARRAY_BUFFER, 0, 64, GL_MAP_READ_BIT);
+        if (view != nullptr) {
+            std::memcpy(store.data(), view, 64);
+            gl.glUnmapBuffer(GL_ARRAY_BUFFER);
+            mapped = true;
+        }
+    });
+    MG_Pipe::gMGPipeQueryLocalBufferShadow = savedQuery;
+    ASSERT_EQ(result, MOBILEGL_OK);
     ASSERT_TRUE(ensured);
     ASSERT_TRUE(mapped) << "the driver store could not be mapped for reading, so the case cannot see the upload";
 
@@ -2281,15 +2444,14 @@ namespace {
     // (the respecify reader, or the pool-reuse reader when a 64-byte id is waiting in the pool)
     // must go through and leave 16 bytes of pattern and 48 of zero in the driver's store. Exit 0
     // when it did, 7 when the wrong bytes landed, 8 when the child's bring-up failed.
-    enum class IdiomArm { Respecify, PoolReuse };
+    enum class IdiomArm {
+        Respecify,
+        PoolReuse
+    };
 
     [[noreturn]] void RunTheStreamingIdiomAndExit(IdiomArm arm) {
         EglServerFixture fixture;
         if (!fixture.BringUp().empty() || !fixture.MakeCurrent()) ::_exit(8);
-        Vector<Uint8> sixteen(16, Uint8{0x77});
-        auto buffer = MakeShared<MG_State::GLState::BufferObject>(arm == IdiomArm::PoolReuse ? 33u : 32u);
-        buffer->Respecify(64, nullptr);
-        buffer->UploadSubData(DataPtr{sixteen.data(), sixteen.size()}, 0);
         Bool ok = false;
         (void)OnApply([&] {
             if (arm == IdiomArm::PoolReuse) {
@@ -2305,7 +2467,7 @@ namespace {
             const Uint32 slot = arm == IdiomArm::PoolReuse ? 30u : 28u;
             const MG_Pipe::MGPipeHandle b = DeclareBuffer(BufferDesc(slot, 64, false));
             StageBytes(b, 0, 16, 0x77);
-            auto* twin = MG_Backend::DirectGLES::BufferImpl::EnsureBufferResourceForHandle(buffer, b); // the draw
+            auto* twin = Ensure(b); // the draw
             if (twin == nullptr || twin->id == 0) return;
             const auto& gl = MG_Backend::DirectGLES::g_GLESFuncs;
             gl.glBindBuffer(GL_ARRAY_BUFFER, twin->id);
@@ -2339,7 +2501,8 @@ TEST(StagedShadowProductionTest, TheStreamingIdiomOrphanThenPartialSubDataIsUplo
     EXPECT_EQ(appended.find("Fatal{StageSnapshotTooNarrow"), std::string::npos)
         << "the orphan-then-partial-subdata idiom was refused by name (M-3's whole-store refusal must "
            "key on the descriptor's HasDefinedContent, not on the frontend flag a partial subdata "
-           "flips); the log says: " << appended;
+           "flips); the log says: "
+        << appended;
 }
 
 // The same idiom through the POOL-REUSE reader: a 64-byte id retired to the pool by a previous
@@ -2361,54 +2524,11 @@ TEST(StagedShadowProductionTest, TheStreamingIdiomThroughAPoolReuseIsUploadedNot
            "whole-store refusal must key on the descriptor's HasDefinedContent); the log says: "
         << appended;
 }
-namespace {
-    // The drive below, in a FORKED CHILD that brings the server up itself (the integration
-    // harness's pre-flight shape), so a Fatal on the apply thread ends the child and not the
-    // case. Exit 8 = the child's bring-up failed; exit 0 = the apply-thread twin mint ran,
-    // which is the refusal this case pins having been removed.
-    [[noreturn]] void RunFrontendFramebufferDeathOnApplyThreadAndExit() {
-        EglServerFixture fixture;
-        if (!fixture.BringUp().empty() || !fixture.MakeCurrent()) ::_exit(8);
-        namespace GLES = MG_Backend::DirectGLES;
-        auto framebuffer = MakeShared<MG_State::GLState::FramebufferObject>(901u);
-        (void)OnApply([&] {
-            auto& twin = GLES::FramebufferImpl::g_backendFramebufferObjects.GetOrCreate(framebuffer);
-            twin = MakeShared<GLES::FramebufferImpl::BackendFramebufferObject>();
-        });
-        framebuffer.reset();
-        ::_exit(0);
-    }
-} // namespace
-
-// P5c (hd, CONTRACT-P5C §3.1 / §6 layer 1): this case's original drive - mint the framebuffer
-// twin on the apply thread off the frontend object's lifetime id, then let the frontend death
-// notice reach the in-process death switch there - is refused by name at the first step:
-// the minting GetOrCreate(StatePtr) is monolith glue and the apply-thread call is
-// Fatal{RoleViolation, "MGPipeSlots"}. The deletion-on-owner semantics it pinned return with
-// ct's object_death record (the framebuffer family's first wire delete), whose sink releases
-// the twin BY HANDLE. The name stays; the pin is now the refusal that stands until ct lands.
-TEST(ServerLoopEglTest, FrontendFramebufferDeathDeletesOnTheContextOwner) {
-    MG_Config::Features.PipePush |= MG_Pipe::kMGPipeSubsystemEsprytSlots;
-    {
-        EglServerFixture probe;
-        MGL_EGL_BRING_UP_OR_BAIL(probe);
-        probe.TearDown();
-    }
-    const SizeT mark = ReadLog().size();
-    EXPECT_EXIT(RunFrontendFramebufferDeathOnApplyThreadAndExit(), ::testing::KilledBySignal(SIGABRT), ".*")
-        << "the apply-thread mint of a frontend framebuffer's twin was not refused; exit 8 is the "
-           "child's own bring-up failing";
-    const std::string appended = ReadLogFrom(mark);
-    EXPECT_NE(appended.find("Fatal{RoleViolation, \"MGPipeSlots\"}"), std::string::npos)
-        << "the abort was not the allocator guard's; the log says: " << appended;
-}
-
-
 #endif // !_WIN32
 
 // =====================================================================================
 // P5b d1: a draw_vbo record of every d1 shape crosses to the REAL ServerVerbSink with its
-// fields intact (MG_Remote/CONTRACT-P5B.md §2 d1). No backend object lives in this process,
+// fields intact (§2 d1). No backend object lives in this process,
 // so each record is DECLINED after the sink has witnessed it - which is exactly the point:
 // the witness is taken before the backend is consulted, so these cases pin the wire's fields
 // and not a backend call. The emitter half (GL args -> these fields) is RemoteClientTest's
@@ -2442,11 +2562,10 @@ TEST(ServerLoopTest, AnInstancedBaseVertexDrawRecordReachesTheSinkWithItsFieldsI
     ASSERT_TRUE(fixture.StartLoop());
 
     MG_Pipe::MGPDrawInfo info = D1DrawInfo(/*indexSize=*/2, /*numDraws=*/1);
-    info.InstanceCount = 7;     // DrawElementsInstancedBaseVertex(..., 7, 5): the Minecraft slot
+    info.InstanceCount = 7; // DrawElementsInstancedBaseVertex(..., 7, 5): the Minecraft slot
     info.IndexResource = D1Handle(31);
     const MG_Pipe::MGPDrawRange range{/*Start=*/12, /*Count=*/36, /*IndexBias=*/5};
-    ASSERT_TRUE(fixture.EmitAndWaitWithTail(MG_Pipe::MGPWireOp::DrawVbo, &info, sizeof(info), &range,
-                                            sizeof(range)));
+    ASSERT_TRUE(fixture.EmitAndWaitWithTail(MG_Pipe::MGPWireOp::DrawVbo, &info, sizeof(info), &range, sizeof(range)));
 
     const Server::ServerVerbSink& verbs = fixture.session->Applier().Verbs();
     EXPECT_EQ(verbs.DrawRecords(), 1u) << "the record did not reach OnDrawVbo";
@@ -2461,7 +2580,7 @@ TEST(ServerLoopTest, AnInstancedBaseVertexDrawRecordReachesTheSinkWithItsFieldsI
     EXPECT_EQ(seen.FirstRange.IndexBias, 5);
     EXPECT_FALSE(seen.HadUserIndices);
     EXPECT_FALSE(seen.HadIndirect);
-    EXPECT_FALSE(MG_Pipe::gPipeInputs.ServerStampedVerb());
+    EXPECT_FALSE(MG_Pipe::gPipeInputs->ServerStampedVerb());
 
     fixture.Stop();
 }
@@ -2487,8 +2606,7 @@ TEST(ServerLoopTest, AClientIndexArrayCrossesAsAStagedSpanAndTheSinkSeesItsByteC
     info.Flags = MG_Pipe::kDrawHasUserIndices;
     const MG_Pipe::MGPDrawRange range{0, 6, 0};
     const Codec::WireTail tails[2] = {{&range, sizeof(range)}, {&span, sizeof(span)}};
-    const Uint64 seq = fixture.encoder.EncodeRecord(MG_Pipe::MGPWireOp::DrawVbo, &info, sizeof(info),
-                                                    tails, 2);
+    const Uint64 seq = fixture.encoder.EncodeRecord(MG_Pipe::MGPWireOp::DrawVbo, &info, sizeof(info), tails, 2);
     ASSERT_NE(seq, Codec::kInvalidSeq);
     fixture.encoder.Publish();
     fixture.producer.PublishAndNotify(seq);
@@ -2520,8 +2638,7 @@ TEST(ServerLoopTest, AnIndirectDrawRecordReachesTheSinkWithItsBlockIntact) {
     block.Stride = 16;
     block.DrawCount = 3;
     const Codec::WireTail tails[2] = {{nullptr, 0}, {&block, sizeof(block)}};
-    const Uint64 seq = fixture.encoder.EncodeRecord(MG_Pipe::MGPWireOp::DrawVbo, &info, sizeof(info),
-                                                    tails, 2);
+    const Uint64 seq = fixture.encoder.EncodeRecord(MG_Pipe::MGPWireOp::DrawVbo, &info, sizeof(info), tails, 2);
     ASSERT_NE(seq, Codec::kInvalidSeq);
     fixture.encoder.Publish();
     fixture.producer.PublishAndNotify(seq);
@@ -2567,7 +2684,7 @@ namespace {
     struct FvSession : ServerFixture {
         ~FvSession() { Stop(); }
     };
-}
+} // namespace
 
 namespace {
     // Exercise the real hidden-resource constructors without adding a production test API.
@@ -2581,12 +2698,13 @@ namespace {
         using type = Bool (FvRenderer::*)();
         friend type FvPrivateMember(FvMipmapInitTag);
     };
-    template <class Tag, typename Tag::type Member> struct FvMemberAccess {
+    template <class Tag, typename Tag::type Member>
+    struct FvMemberAccess {
         friend typename Tag::type FvPrivateMember(Tag) { return Member; }
     };
     template struct FvMemberAccess<FvBlitInitTag, &FvRenderer::InitializeBlitResources>;
     template struct FvMemberAccess<FvMipmapInitTag, &FvRenderer::InitializeDepthMipmapResources>;
-}
+} // namespace
 
 TEST(P5fReverseChannel, TransportDoesNotConstructHiddenFrontendPrograms) {
     // No Vulkan device, program factory or client GLContext is supplied. A transport
@@ -2604,8 +2722,8 @@ TEST(P5fReverseChannel, GlErrorsUseTheOwnedCallbackWithoutAResidualPull) {
     g_fvErrorCalls = 0;
     MG_Pipe::MGPipeResetResidualPullCountForTesting();
     MG_Pipe::MGPipeServerStampVerbBoundary(MG_Pipe::MGPipeVerb::Clear);
-    MG_Pipe::gPipeInputs.RecordError(ErrorCode::InvalidOperation,
-        MakeUnique<GenericErrorInfo>("fv", "draw", "driver message"));
+    MG_Pipe::gPipeInputs->RecordError(ErrorCode::InvalidOperation,
+                                      MakeUnique<GenericErrorInfo>("fv", "draw", "driver message"));
     EXPECT_EQ(g_fvErrorCalls, 1u);
     EXPECT_EQ(g_fvErrorCode, static_cast<Uint32>(ErrorCode::InvalidOperation));
     EXPECT_EQ(g_fvErrorMessage, "[fv] [draw] driver message");
@@ -2641,54 +2759,62 @@ TEST(P5fReverseChannel, CloseDoesNotEraseAnotherGlErrorOwner) {
 
 #if !defined(_WIN32)
 TEST(P5fReverseChannel, GlErrorCallbackRejectsDoubleInstallation) {
-    EXPECT_EXIT({
-        MG_Pipe::gMGPipeCallbacks.OnGlError = &CaptureFvError;
-        FvSession fixture;
-        (void)fixture.Handshake();
-        std::_Exit(9);
-    }, ::testing::KilledBySignal(SIGABRT), "");
+    EXPECT_EXIT(
+        {
+            MG_Pipe::gMGPipeCallbacks.OnGlError = &CaptureFvError;
+            FvSession fixture;
+            (void)fixture.Handshake();
+            std::_Exit(9);
+        },
+        ::testing::KilledBySignal(SIGABRT), "");
     EXPECT_NE(ReadLog().find("callback-double-install"), std::string::npos);
 }
 
 TEST(P5fReverseChannel, ASecondSessionCannotClaimTheSameReverseChannel) {
-    EXPECT_EXIT({
-        FvSession owner;
-        if (!owner.Handshake()) std::_Exit(7);
-        std::unique_ptr<Transport::InProcessTransport> client;
-        std::unique_ptr<Transport::InProcessTransport> server;
-        Transport::InProcessTransport::CreatePair(client, server);
-        Server::ServerSession other;
-        // The owner refusal precedes receiving a Hello or replacing the segment resolver.
-        (void)other.Accept(*server);
-        std::_Exit(9);
-    }, ::testing::KilledBySignal(SIGABRT), "");
+    EXPECT_EXIT(
+        {
+            FvSession owner;
+            if (!owner.Handshake()) std::_Exit(7);
+            std::unique_ptr<Transport::InProcessTransport> client;
+            std::unique_ptr<Transport::InProcessTransport> server;
+            Transport::InProcessTransport::CreatePair(client, server);
+            Server::ServerSession other;
+            // The owner refusal precedes receiving a Hello or replacing the segment resolver.
+            (void)other.Accept(*server);
+            std::_Exit(9);
+        },
+        ::testing::KilledBySignal(SIGABRT), "");
     EXPECT_NE(ReadLog().find("another ServerSession already owns"), std::string::npos);
 }
 
 TEST(P5fReverseChannel, RecordErrorWithoutCallbackIsNamedFatal) {
-    EXPECT_EXIT({
-        MG_Config::Ipc.StrictErrors = true;
-        MG_Config::Ipc.RoleSplitState = true;
-        MG_Pipe::gMGPipeCallbacks.OnGlError = nullptr;
-        MG_Pipe::gPipeInputs.RecordError(ErrorCode::InvalidOperation, nullptr);
-        std::_Exit(9);
-    }, ::testing::KilledBySignal(SIGABRT), "");
+    EXPECT_EXIT(
+        {
+            MG_Config::Ipc.StrictErrors = true;
+            MG_Config::Ipc.RoleSplitState = true;
+            MG_Pipe::gMGPipeCallbacks.OnGlError = nullptr;
+            MG_Pipe::gPipeInputs->RecordError(ErrorCode::InvalidOperation, nullptr);
+            std::_Exit(9);
+        },
+        ::testing::KilledBySignal(SIGABRT), "");
     EXPECT_NE(ReadLog().find("OnGlError.callback-missing"), std::string::npos);
 }
 
 TEST(P5fReverseChannel, LegacyGpuWrittenNeverReadsAFrontendObjectInTransport) {
     for (Bool installed : {false, true}) {
-        EXPECT_EXIT({
-            MG_Pipe::gMGPipeCallbacks.OnGpuWritten = installed ?
-                +[](MG_Pipe::MGPipeHandle, Uint, const MG_Pipe::MGPRange*) {} : nullptr;
-            // Deliberately unreadable object: a guard after a lifetime-id probe or
-            // either MarkGpuWritten fallback would SIGSEGV instead of the named abort.
-            SharedPtr<MG_State::GLState::BufferObject> foreign(
-                reinterpret_cast<MG_State::GLState::BufferObject*>(std::uintptr_t{1}),
-                [](MG_State::GLState::BufferObject*) {});
-            MG_Pipe::MGPipeAnnounceBufferGpuWritten(foreign);
-            std::_Exit(9);
-        }, ::testing::KilledBySignal(SIGABRT), "");
+        EXPECT_EXIT(
+            {
+                MG_Pipe::gMGPipeCallbacks.OnGpuWritten =
+                    installed ? +[](MG_Pipe::MGPipeHandle, Uint, const MG_Pipe::MGPRange*) {} : nullptr;
+                // Deliberately unreadable object: a guard after a lifetime-id probe or
+                // either MarkGpuWritten fallback would SIGSEGV instead of the named abort.
+                SharedPtr<MG_State::GLState::BufferObject> foreign(
+                    reinterpret_cast<MG_State::GLState::BufferObject*>(std::uintptr_t{1}),
+                    [](MG_State::GLState::BufferObject*) {});
+                MG_Pipe::MGPipeAnnounceBufferGpuWritten(foreign);
+                std::_Exit(9);
+            },
+            ::testing::KilledBySignal(SIGABRT), "");
     }
     EXPECT_NE(ReadLog().find("gpu-written-legacy-object"), std::string::npos);
 }
@@ -2703,32 +2829,36 @@ TEST(P5fReverseChannel, GlErrorMessagesShareFifoWithOtherReverseEvents) {
     ASSERT_TRUE(fixture.Handshake());
     ASSERT_TRUE(fixture.StartLoop());
     ASSERT_EQ(Server::ServerLoopInstance().RunProbeOnApplyThreadForTesting(
-        +[](void*) -> MobileGLResult {
-            MG_Pipe::MGPipeServerStampVerbBoundary(MG_Pipe::MGPipeVerb::Clear);
-            MG_Pipe::gPipeInputs.RecordError(ErrorCode::InvalidOperation,
-                MakeUnique<GenericErrorInfo>("fv", "driver error"));
-            const MG_Pipe::MGPRange whole{0, MG_Pipe::kMGPipeWholeBuffer};
-            MG_Pipe::gMGPipeCallbacks.OnGpuWritten({17, 3}, 1, &whole);
-            Uint8 bytes[] = {11, 22, 33, 44};
-            MG_Pipe::gMGPipeCallbacks.OnBufferWriteback({17, 3}, 24,
-                MG_Pipe::MGPBlobRef{reinterpret_cast<Uint64>(bytes), sizeof(bytes),
-                                   MG_Pipe::kMGHostSpanSegNone, 0});
-            std::memset(bytes, 0xDD, sizeof(bytes));
-            String longMessage(Transport::kEventGlErrorMaxMessageBytes * 2, 'Q');
-            MG_Pipe::gMGPipeCallbacks.OnGlError(static_cast<Uint32>(ErrorCode::InvalidValue),
-                                               longMessage.c_str());
-            std::fill(longMessage.begin(), longMessage.end(), '?');
-            MG_Pipe::gMGPipeCallbacks.OnGlError(static_cast<Uint32>(ErrorCode::InvalidEnum), nullptr);
-            MG_Pipe::MGPipeServerClearVerbBoundary();
-            return MOBILEGL_OK;
-        }, nullptr), MOBILEGL_OK);
+                  +[](void*) -> MobileGLResult {
+                      MG_Pipe::MGPipeServerStampVerbBoundary(MG_Pipe::MGPipeVerb::Clear);
+                      MG_Pipe::gPipeInputs->RecordError(ErrorCode::InvalidOperation,
+                                                        MakeUnique<GenericErrorInfo>("fv", "driver error"));
+                      const MG_Pipe::MGPRange whole{0, MG_Pipe::kMGPipeWholeBuffer};
+                      MG_Pipe::gMGPipeCallbacks.OnGpuWritten({17, 3}, 1, &whole);
+                      Uint8 bytes[] = {11, 22, 33, 44};
+                      MG_Pipe::gMGPipeCallbacks.OnBufferWriteback({17, 3}, 24,
+                                                                  MG_Pipe::MGPBlobRef{reinterpret_cast<Uint64>(bytes),
+                                                                                      sizeof(bytes),
+                                                                                      MG_Pipe::kMGHostSpanSegNone, 0});
+                      std::memset(bytes, 0xDD, sizeof(bytes));
+                      String longMessage(Transport::kEventGlErrorMaxMessageBytes * 2, 'Q');
+                      MG_Pipe::gMGPipeCallbacks.OnGlError(static_cast<Uint32>(ErrorCode::InvalidValue),
+                                                          longMessage.c_str());
+                      std::fill(longMessage.begin(), longMessage.end(), '?');
+                      MG_Pipe::gMGPipeCallbacks.OnGlError(static_cast<Uint32>(ErrorCode::InvalidEnum), nullptr);
+                      MG_Pipe::MGPipeServerClearVerbBoundary();
+                      return MOBILEGL_OK;
+                  },
+                  nullptr),
+              MOBILEGL_OK);
 
-    Transport::EventRingConsumer events(fixture.clientSegments.EventControl(),
-        fixture.clientSegments.CmdControl(), fixture.clientSegments.EventRingBase(),
-        fixture.clientSegments.EventRingCapacity(), fixture.clientSegments.EventSegmentBase());
+    Transport::EventRingConsumer events(fixture.clientSegments.EventControl(), fixture.clientSegments.CmdControl(),
+                                        fixture.clientSegments.EventRingBase(),
+                                        fixture.clientSegments.EventRingCapacity(),
+                                        fixture.clientSegments.EventSegmentBase());
     ASSERT_TRUE(events.Valid());
-    const Uint16 kinds[] = {Transport::kEventGlError, Transport::kEventGpuWritten,
-        Transport::kEventBufferWriteback, Transport::kEventGlError, Transport::kEventGlError};
+    const Uint16 kinds[] = {Transport::kEventGlError, Transport::kEventGpuWritten, Transport::kEventBufferWriteback,
+                            Transport::kEventGlError, Transport::kEventGlError};
     for (SizeT i = 0; i < 5; ++i) {
         Transport::RingRecordView event;
         ASSERT_TRUE(events.Pop(event)) << i;
@@ -2783,29 +2913,33 @@ TEST(P5fReverseChannel, ANonSingletonSessionOwnsAllFourReverseCallbacks) {
     ASSERT_NE(fixture.session, &Server::ServerSessionInstance());
     ASSERT_TRUE(fixture.StartLoop());
     ASSERT_EQ(Server::ServerLoopInstance().RunProbeOnApplyThreadForTesting(
-        +[](void*) -> MobileGLResult {
-            MG_Pipe::gMGPipeCallbacks.OnGlError(static_cast<Uint32>(ErrorCode::InvalidOperation),
-                                               "non-singleton owner");
-            const MG_Pipe::MGPRange whole{0, MG_Pipe::kMGPipeWholeBuffer};
-            MG_Pipe::gMGPipeCallbacks.OnGpuWritten({41, 7}, 1, &whole);
-            const Uint8 bytes[] = {17, 34, 51, 68};
-            MG_Pipe::gMGPipeCallbacks.OnBufferWriteback({41, 7}, 20,
-                MG_Pipe::MGPBlobRef{reinterpret_cast<Uint64>(bytes), sizeof(bytes),
-                                   MG_Pipe::kMGHostSpanSegNone, 0});
-            MG_Pipe::MGPSurfaceInfo surface{};
-            surface.Width = 321;
-            surface.Height = 123;
-            surface.InternalFormat = static_cast<Uint32>(TextureInternalFormat::RGBA8);
-            surface.Samples = 4;
-            surface.Layers = 2;
-            surface.IsDefault = 1;
-            MG_Pipe::gMGPipeCallbacks.OnSurfaceChanged(&surface);
-            return MOBILEGL_OK;
-        }, nullptr), MOBILEGL_OK);
+                  +[](void*) -> MobileGLResult {
+                      MG_Pipe::gMGPipeCallbacks.OnGlError(static_cast<Uint32>(ErrorCode::InvalidOperation),
+                                                          "non-singleton owner");
+                      const MG_Pipe::MGPRange whole{0, MG_Pipe::kMGPipeWholeBuffer};
+                      MG_Pipe::gMGPipeCallbacks.OnGpuWritten({41, 7}, 1, &whole);
+                      const Uint8 bytes[] = {17, 34, 51, 68};
+                      MG_Pipe::gMGPipeCallbacks.OnBufferWriteback({41, 7}, 20,
+                                                                  MG_Pipe::MGPBlobRef{reinterpret_cast<Uint64>(bytes),
+                                                                                      sizeof(bytes),
+                                                                                      MG_Pipe::kMGHostSpanSegNone, 0});
+                      MG_Pipe::MGPSurfaceInfo surface{};
+                      surface.Width = 321;
+                      surface.Height = 123;
+                      surface.InternalFormat = static_cast<Uint32>(TextureInternalFormat::RGBA8);
+                      surface.Samples = 4;
+                      surface.Layers = 2;
+                      surface.IsDefault = 1;
+                      MG_Pipe::gMGPipeCallbacks.OnSurfaceChanged(&surface);
+                      return MOBILEGL_OK;
+                  },
+                  nullptr),
+              MOBILEGL_OK);
 
-    Transport::EventRingConsumer events(fixture.clientSegments.EventControl(),
-        fixture.clientSegments.CmdControl(), fixture.clientSegments.EventRingBase(),
-        fixture.clientSegments.EventRingCapacity(), fixture.clientSegments.EventSegmentBase());
+    Transport::EventRingConsumer events(fixture.clientSegments.EventControl(), fixture.clientSegments.CmdControl(),
+                                        fixture.clientSegments.EventRingBase(),
+                                        fixture.clientSegments.EventRingCapacity(),
+                                        fixture.clientSegments.EventSegmentBase());
     ASSERT_TRUE(events.Valid());
     Transport::RingRecordView event;
     ASSERT_TRUE(events.Pop(event));
@@ -2860,15 +2994,25 @@ TEST(P5fReverseChannel, CachedReverseCallbacksRejectAMissingSessionOwner) {
     const char* names[] = {"OnGlError", "OnGpuWritten", "OnBufferWriteback", "OnSurfaceChanged"};
     for (Uint32 callback = 0; callback < 4; ++callback) {
         const auto logSize = ReadLog().size();
-        EXPECT_EXIT({
-            switch (callback) {
-            case 0: callbacks.OnGlError(0, "retired"); break;
-            case 1: callbacks.OnGpuWritten(MG_Pipe::kMGPipeNullHandle, 0, nullptr); break;
-            case 2: callbacks.OnBufferWriteback(MG_Pipe::kMGPipeNullHandle, 0, MG_Pipe::MGPBlobRef{}); break;
-            case 3: callbacks.OnSurfaceChanged(nullptr); break;
-            }
-            std::_Exit(9);
-        }, ::testing::KilledBySignal(SIGABRT), "");
+        EXPECT_EXIT(
+            {
+                switch (callback) {
+                case 0:
+                    callbacks.OnGlError(0, "retired");
+                    break;
+                case 1:
+                    callbacks.OnGpuWritten(MG_Pipe::kMGPipeNullHandle, 0, nullptr);
+                    break;
+                case 2:
+                    callbacks.OnBufferWriteback(MG_Pipe::kMGPipeNullHandle, 0, MG_Pipe::MGPBlobRef{});
+                    break;
+                case 3:
+                    callbacks.OnSurfaceChanged(nullptr);
+                    break;
+                }
+                std::_Exit(9);
+            },
+            ::testing::KilledBySignal(SIGABRT), "");
         const auto marker = String(names[callback]) + ".session-missing";
         EXPECT_NE(ReadLog().substr(logSize).find(marker), String::npos) << marker;
     }
@@ -2922,8 +3066,7 @@ namespace {
         barrier.Bits = 0x2000u;
         (void)fixture.encoder.EncodeRecord(MG_Pipe::MGPWireOp::ObjectDeath, &kind, sizeof(kind));
         (void)fixture.encoder.EncodeRecord(MG_Pipe::MGPWireOp::ObjectDeath, &nullHandle, sizeof(nullHandle));
-        const Uint64 last =
-            fixture.encoder.EncodeRecord(MG_Pipe::MGPWireOp::MemoryBarrier, &barrier, sizeof(barrier));
+        const Uint64 last = fixture.encoder.EncodeRecord(MG_Pipe::MGPWireOp::MemoryBarrier, &barrier, sizeof(barrier));
         if (last == Codec::kInvalidSeq) ::_exit(66);
         fixture.encoder.Publish();
         fixture.producer.PublishAndNotify(last);
@@ -3014,8 +3157,9 @@ namespace {
                                                 "MGPipe: Fatal{ProtocolCorruption, \"unit.first\"} - the first "
                                                 "named fault (%d)",
                                                 1);
-        const bool second = Remote::SessionLatch(Remote::MGFatalFamily::UnmigratedVerb,
-                                                 "MGPipe: Fatal{UnmigratedVerb, \"unit.second\"} - a later one (%d)", 2);
+        const bool second =
+            Remote::SessionLatch(Remote::MGFatalFamily::UnmigratedVerb,
+                                 "MGPipe: Fatal{UnmigratedVerb, \"unit.second\"} - a later one (%d)", 2);
         int failed = 0;
         if (first || second) failed |= kSemReturned;
         if (!Remote::SessionLatched()) failed |= kSemNotLatched;
@@ -3055,7 +3199,7 @@ namespace {
         const MG_Pipe::MGPDrawRange range{0, 3, 0};
         if (!fixture.EmitAndWaitWithTail(MG_Pipe::MGPWireOp::DrawVbo, &info, sizeof(info), &range, sizeof(range)))
             ::_exit(65);
-        if (MG_Pipe::gPipeInputs.CurrentVerb() == MG_Pipe::MGPipeVerb::Clear) ::_exit(66);
+        if (MG_Pipe::gPipeInputs->CurrentVerb() == MG_Pipe::MGPipeVerb::Clear) ::_exit(66);
         // A Clear encoded legally and then SHORTENED in the ring before it is published - the
         // raw-record peer driver's move, in process: its header says 8 bytes, a header and no
         // MGPClear at all.
@@ -3067,15 +3211,14 @@ namespace {
         const Uint64 mask = fixture.clientSegments.CmdRingCapacity() - 1;
         auto* header =
             reinterpret_cast<Transport::RingRecordHeader*>(ring + ((fixture.cmd.LocalHead() - total) & mask));
-        if (header->size != total || header->kind != static_cast<std::uint16_t>(MG_Pipe::MGPWireOp::Clear))
-            ::_exit(68);
+        if (header->size != total || header->kind != static_cast<std::uint16_t>(MG_Pipe::MGPWireOp::Clear)) ::_exit(68);
         header->size = 8;
         fixture.encoder.Publish();
         fixture.producer.PublishAndNotify(seq);
         Server::ServerLoop& loop = Server::ServerLoopInstance();
         (void)PollUntil([&] { return !loop.Running(); }, 3000);
         int failed = 0;
-        if (MG_Pipe::gPipeInputs.CurrentVerb() == MG_Pipe::MGPipeVerb::Clear) failed |= kShortStamped;
+        if (MG_Pipe::gPipeInputs->CurrentVerb() == MG_Pipe::MGPipeVerb::Clear) failed |= kShortStamped;
         if (!Remote::SessionLatched() || std::strstr(Remote::SessionLatchedLine(), "\"record.Minimum\"") == nullptr)
             failed |= kShortWrongFault;
         if (loop.DrainedRecords() != 2) failed |= kShortDrained;
@@ -3132,8 +3275,8 @@ namespace {
         const MG_Pipe::MGPDrawRange range{0, 3, 0};
         Uint64 last = Codec::kInvalidSeq;
         for (int i = 0; i < 3; ++i) {
-            last = fixture.encoder.EncodeRecord(MG_Pipe::MGPWireOp::DrawVbo, &info, sizeof(info), &range,
-                                                sizeof(range));
+            last =
+                fixture.encoder.EncodeRecord(MG_Pipe::MGPWireOp::DrawVbo, &info, sizeof(info), &range, sizeof(range));
             if (last == Codec::kInvalidSeq) ::_exit(66);
         }
         fixture.encoder.Publish();
@@ -3201,9 +3344,10 @@ TEST(ServerLoopLatchTest, ARecordShorterThanItsTypeIsLatchedBeforeTheApplierStam
 }
 
 // Codex closeout finding 6: a latch ANOTHER thread stores between two records of one batch, before the
-// next pop's check, stops that pop (the check-to-pop span itself stays open - narrowed, not closed). Red with DrainRing's pre-pop check put back to the F2 shape (a check at the function's
-// top and one under `++applied;`, the hook where it is now): the latch lands after the first
-// record's checks, the drain pops and applies the second draw, and only then looks again (bits 2|8).
+// next pop's check, stops that pop (the check-to-pop span itself stays open - narrowed, not closed). Red with
+// DrainRing's pre-pop check put back to the F2 shape (a check at the function's top and one under `++applied;`, the
+// hook where it is now): the latch lands after the first record's checks, the drain pops and applies the second draw,
+// and only then looks again (bits 2|8).
 TEST(ServerLoopLatchTest, ALatchFromAnotherThreadBetweenTwoRecordsStopsTheNextPop) {
     EXPECT_EXIT(LatchFromAnotherThreadBetweenTwoRecordsAndExit(), ::testing::ExitedWithCode(0), ".*")
         << "bits: 1 = the apply thread was still running 3 s after the latch; 2 = a record behind the "
@@ -3255,7 +3399,9 @@ namespace {
     // D6 ON THE REAL APPLY THREAD. The session holds the display's window (a lease taken on the apply
     // thread, as the ServerOwned arm takes it); the UI thread's surfaceDestroyed (Detach) must get the
     // apply thread to release it, see the session latch ServerWindowLost, and only then release the
-    // window's reference - all while the apply thread was PARKED when the request came.
+    // window's reference - all while the apply thread was PARKED when the request came. This session
+    // has NO backend, so nothing can suspend it: the latch is the path of a backend that cannot (the
+    // suspend contract's own cases are below, with a backend double).
     enum : int {
         kLostNotLeased = 1,     // the probe could not take the lease
         kLostDetach = 2,        // Detach did not answer ReleasedBySession
@@ -3277,7 +3423,8 @@ namespace {
         ServerWindowProbe probe;
         probe.width = 64;
         probe.height = 48;
-        if (loop.RunProbeOnApplyThreadForTesting(&AcquireServerWindowOnTheApplyThread, &probe) != MOBILEGL_OK) ::_exit(66);
+        if (loop.RunProbeOnApplyThreadForTesting(&AcquireServerWindowOnTheApplyThread, &probe) != MOBILEGL_OK)
+            ::_exit(66);
         int failed = 0;
         if (probe.rc != MOBILEGL_OK || probe.lease.window != &g_fakeServerWindow || !probe.onApplyThread)
             failed |= kLostNotLeased;
@@ -3306,6 +3453,73 @@ TEST(ServerLoopLatchTest, ALostServerWindowIsReleasedOnTheApplyThreadBeforeDetac
 }
 
 namespace {
+    // A SESSION THAT LATCHES WHILE IT HOLDS THE SERVER WINDOW (a compositor's device loss). Its client
+    // hears of the loss at once and re-creates its window surface on a fresh session, which asks the
+    // display for the window while the lost session still holds it - its apply thread has the
+    // backend to tear down first. The latch itself marks the lease ending (before the peer is told),
+    // so the fresh session's request waits for the lease and gets the window when the session ends.
+    enum : int {
+        kEndingNotLeased = 1,     // the probe could not take the lease
+        kEndingNotMarked = 2,     // the latch did not mark the lease ending
+        kEndingRefused = 4,       // the fresh holder was refused instead of waiting
+        kEndingNotHandedOver = 8, // the fresh holder did not get the window once the session ended
+        kEndingReleased = 16,     // the window's reference was released in the hand-over
+    };
+
+    int g_freshServerWindowHolder = 0;
+
+    [[noreturn]] void LatchWhileHoldingTheServerWindowAndExit() {
+        Remote::ArmSessionLatch();
+        ServerFixture fixture;
+        if (!fixture.Handshake() || !fixture.StartLoop()) ::_exit(64);
+        if (!fixture.WaitUntilTrulyParked()) ::_exit(65);
+        Server::ServerLoop& loop = Server::ServerLoopInstance();
+        Server::ServerDisplay& display = Server::ServerDisplayInstance();
+        display.Install(CountingWindowHooks::Hooks());
+        display.Attach(&g_fakeServerWindow, 64, 48);
+        ServerWindowProbe probe;
+        probe.width = 64;
+        probe.height = 48;
+        if (loop.RunProbeOnApplyThreadForTesting(&AcquireServerWindowOnTheApplyThread, &probe) != MOBILEGL_OK)
+            ::_exit(66);
+        int failed = 0;
+        if (probe.rc != MOBILEGL_OK || probe.lease.window != &g_fakeServerWindow) failed |= kEndingNotLeased;
+        if (!fixture.WaitUntilTrulyParked()) ::_exit(67);
+
+        // The loss, latched by a thread of the session while its apply thread is parked.
+        (void)Remote::SessionLatch(Remote::MGFatalFamily::BackendDeviceLost,
+                                   "MGPipe: Fatal{BackendDeviceLost, \"test\"} - the session's device is lost while it "
+                                   "holds the server window");
+        if (!display.LeaseEnding()) failed |= kEndingNotMarked;
+
+        std::atomic<int> fresh{-1};
+        std::thread freshSession([&] {
+            Server::ServerWindowLease lease;
+            fresh.store(static_cast<int>(
+                display.AcquireFor(0, 0, 5000, &g_freshServerWindowHolder, nullptr, nullptr, nullptr, &lease)));
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        if (fresh.load() == static_cast<int>(Server::ServerWindowAcquire::LeasedElsewhere)) failed |= kEndingRefused;
+        // The session ends: its backend goes, then its lease.
+        fixture.Stop();
+        freshSession.join();
+        if (fresh.load() != static_cast<int>(Server::ServerWindowAcquire::Acquired)) failed |= kEndingNotHandedOver;
+        if (CountingWindowHooks::releases.load() != 0) failed |= kEndingReleased;
+        display.EndLease(&g_freshServerWindowHolder);
+        ::_exit(failed);
+    }
+} // namespace
+
+// Red with the latch observer not installed (bits 2|4: the fresh session is refused at once, and a
+// compositor whose session was lost could never draw again).
+TEST(ServerLoopLatchTest, ALatchedSessionsWindowLeaseIsWaitedForAndHandedToAFreshSession) {
+    EXPECT_EXIT(LatchWhileHoldingTheServerWindowAndExit(), ::testing::ExitedWithCode(0), ".*")
+        << "bits: 1 = the lease was not taken; 2 = the latch did not mark it ending; 4 = the fresh session was "
+           "refused; 8 = it did not get the window after the session ended; 16 = the window was released "
+           "(64+ = setup)";
+}
+
+namespace {
     // P12 review fix (major): THE LOST WINDOW IS ANSWERED IN THE MIDDLE OF A BATCH. A client streaming
     // frames keeps the command ring from emptying, and the first version answered a window-lost request
     // only between batches (PumpControlRequest). The between-records hook is that stream here: after
@@ -3315,12 +3529,12 @@ namespace {
     constexpr int kStreamRecords = 200;
     constexpr int kStreamRecordMs = 20;
     enum : int {
-        kStreamNotLeased = 1,       // the probe could not take the lease
-        kStreamDetach = 2,          // Detach did not answer ReleasedBySession
-        kStreamDetachSlow = 4,      // Detach took 1 s or more (the batch ran on under it)
-        kStreamDrainedOn = 8,       // more than two records were applied (the stream was not cut)
-        kStreamNotLatched = 16,     // the session did not latch ServerWindowLost
-        kStreamThreadStayed = 32,   // the apply thread was still running 3 s after the latch
+        kStreamNotLeased = 1,     // the probe could not take the lease
+        kStreamDetach = 2,        // Detach did not answer ReleasedBySession
+        kStreamDetachSlow = 4,    // Detach took 1 s or more (the batch ran on under it)
+        kStreamDrainedOn = 8,     // more than two records were applied (the stream was not cut)
+        kStreamNotLatched = 16,   // the session did not latch ServerWindowLost
+        kStreamThreadStayed = 32, // the apply thread was still running 3 s after the latch
     };
 
     std::atomic<int> g_streamRecords{0};
@@ -3333,10 +3547,10 @@ namespace {
             g_streamDetachThread = std::thread([] {
                 const auto started = std::chrono::steady_clock::now();
                 const Server::ServerWindowDetach detached = Server::ServerDisplayInstance().Detach(3000);
-                g_streamDetachMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                           std::chrono::steady_clock::now() - started)
-                                           .count(),
-                                       std::memory_order_release);
+                g_streamDetachMs.store(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started)
+                        .count(),
+                    std::memory_order_release);
                 g_streamDetachResult.store(static_cast<int>(detached), std::memory_order_release);
             });
             // Detach clears the window and calls the lost hook under one lock hold, so once the window
@@ -3358,7 +3572,8 @@ namespace {
         ServerWindowProbe probe;
         probe.width = 64;
         probe.height = 48;
-        if (loop.RunProbeOnApplyThreadForTesting(&AcquireServerWindowOnTheApplyThread, &probe) != MOBILEGL_OK) ::_exit(66);
+        if (loop.RunProbeOnApplyThreadForTesting(&AcquireServerWindowOnTheApplyThread, &probe) != MOBILEGL_OK)
+            ::_exit(66);
         int failed = 0;
         if (probe.rc != MOBILEGL_OK || probe.lease.window != &g_fakeServerWindow) failed |= kStreamNotLeased;
         if (!fixture.WaitUntilTrulyParked()) ::_exit(67);
@@ -3374,8 +3589,8 @@ namespace {
         const MG_Pipe::MGPDrawRange range{0, 3, 0};
         Uint64 last = Codec::kInvalidSeq;
         for (int i = 0; i < kStreamRecords; ++i) {
-            last = fixture.encoder.EncodeRecord(MG_Pipe::MGPWireOp::DrawVbo, &info, sizeof(info), &range,
-                                                sizeof(range));
+            last =
+                fixture.encoder.EncodeRecord(MG_Pipe::MGPWireOp::DrawVbo, &info, sizeof(info), &range, sizeof(range));
             if (last == Codec::kInvalidSeq) ::_exit(68);
         }
         fixture.encoder.Publish();
@@ -3390,11 +3605,10 @@ namespace {
         if (loop.DrainedRecords() > 2) failed |= kStreamDrainedOn;
         if (!Remote::SessionLatched() || Remote::SessionLatchedFamily() != Remote::MGFatalFamily::ServerWindowLost)
             failed |= kStreamNotLatched;
-        std::fprintf(stderr, "[stream] Detach answered %s in %lld ms after %llu of %d streamed records\n",
-                     Server::ServerWindowDetachName(
-                         static_cast<Server::ServerWindowDetach>(g_streamDetachResult.load())),
-                     g_streamDetachMs.load(), static_cast<unsigned long long>(loop.DrainedRecords()),
-                     kStreamRecords);
+        std::fprintf(
+            stderr, "[stream] Detach answered %s in %lld ms after %llu of %d streamed records\n",
+            Server::ServerWindowDetachName(static_cast<Server::ServerWindowDetach>(g_streamDetachResult.load())),
+            g_streamDetachMs.load(), static_cast<unsigned long long>(loop.DrainedRecords()), kStreamRecords);
         loop.SetBetweenRecordsHookForTesting(nullptr);
         fixture.Stop();
         ::_exit(failed);
@@ -3408,6 +3622,540 @@ TEST(ServerLoopLatchTest, ALostServerWindowIsReleasedMidBatchWhileTheClientStrea
         << "bits: 1 = the lease was not taken; 2 = Detach did not answer ReleasedBySession; 4 = Detach took "
            "1 s or more; 8 = more than two records applied after the window went; 16 = no ServerWindowLost "
            "latch; 32 = the apply thread stayed (64+ = setup)";
+}
+
+// =====================================================================================
+// A SESSION WHOSE OWN GPU WORK HUNG THE GPU APPLIES NOTHING MORE (ServerHooks::LatchIfGpuFaulted)
+// =====================================================================================
+
+namespace {
+    // The backend's verdict arrives from elsewhere - the driver's GUILTY report (Espryt) or the hang
+    // watch's thread (Magma) - while the session's next frame is already queued. The double counts
+    // the frames that reach it and, once `faulted` is set, latches its session from the apply thread
+    // as both real backends do.
+    class GpuFaultBackendDouble final : public MG_Backend::BackendObject, public MG_Backend::ServerHooks {
+    public:
+        GpuFaultBackendDouble() { m_functions.Present = &Present; }
+        ServerHooks* AsServer() override { return this; }
+        Bool LatchIfGpuFaulted() override {
+            asked.fetch_add(1, std::memory_order_acq_rel);
+            if (!faulted.load(std::memory_order_acquire)) return false;
+            (void)MG_Pipe::MGPipeSessionLatch(MG_Pipe::MGPipeFatalFamily::DeviceLost,
+                                              "MGPipe: Fatal{BackendDeviceLost, \"unit:gpu-hang\"} - the double's "
+                                              "own GPU work hung the GPU");
+            return true;
+        }
+        void Initialize() override {}
+        Bool InitCapabilities() override { return true; }
+        Bool InitWindowSurface() override { return true; }
+        const RendererInfo& GetRendererInfo() const override { return m_info; }
+        String GetBackendAPIVersionString() const override { return "gpu fault double"; }
+        const MG_Backend::GlobalBackendFunctionsTable& GetBackendFunctions() const override { return m_functions; }
+        const MG_Backend::DynamicBackendParameters& GetDynamicParameters() const override { return m_params; }
+        BackendType GetBackendType() const override { return BackendType::Unknown; }
+
+        static void Present() { presents.fetch_add(1, std::memory_order_acq_rel); }
+
+        static inline std::atomic<int> presents{0};
+        static inline std::atomic<int> asked{0};
+        static inline std::atomic<Bool> faulted{false};
+
+    private:
+        MG_Backend::GlobalBackendFunctionsTable m_functions{};
+        MG_Backend::DynamicBackendParameters m_params{};
+        RendererInfo m_info{.RendererName = "Test",
+                            .BackendName = "GpuFaultBackendDouble",
+                            .ExtraVendor = Nullopt,
+                            .RendererGLInfo = {.TargetGLVersion = {3, 3, 0},
+                                               .TargetGLSLVersion = {4, 6, 0},
+                                               .Extensions = {},
+                                               .IsCompatibilityProfile = false},
+                            .StaticBackendCapability = {.AllowVSOnlyPrograms = false}};
+    };
+
+    enum : int {
+        kFaultFirstFrame = 1,   // the healthy frame before the fault was not applied
+        kFaultFrameApplied = 2, // a frame published after the verdict reached the backend
+        kFaultNotLatched = 4,   // the session did not latch DeviceLost with the backend's line
+        kFaultThreadStayed = 8, // the apply thread was still running 3 s after the verdict
+        kFaultNotAsked = 16,    // the loop never asked the backend
+    };
+
+    [[noreturn]] void ApplyNothingAfterAGpuFaultAndExit() {
+        Remote::ArmSessionLatch();
+        Remote::InstallPipeSessionFailHook(); // the MG_Pipe latch seam the backends latch through
+                                              // (InitServerRoleCommon)
+        ServerFixture fixture;
+        if (!fixture.Handshake()) ::_exit(64);
+        if (Server::ServerLoopInstance().InstallBackendForTesting(MakeUnique<GpuFaultBackendDouble>()) != MOBILEGL_OK)
+            ::_exit(65);
+        if (!fixture.StartLoop() || !fixture.WaitUntilTrulyParked()) ::_exit(66);
+        Server::ServerLoop& loop = Server::ServerLoopInstance();
+        int failed = 0;
+
+        // One healthy frame.
+        MG_Pipe::MGPPresent present{};
+        present.FrameSerial = 1;
+        Uint64 seq = fixture.encoder.EncodeRecord(MG_Pipe::MGPWireOp::Present, &present, sizeof(present));
+        if (seq == Codec::kInvalidSeq) ::_exit(67);
+        fixture.encoder.Publish();
+        fixture.producer.PublishAndNotify(seq);
+        if (fixture.producer.WaitForApplied(seq, 3000) != Transport::SessionWait::Reached ||
+            GpuFaultBackendDouble::presents.load() != 1)
+            failed |= kFaultFirstFrame;
+        if (!fixture.WaitUntilTrulyParked()) ::_exit(68);
+
+        // The verdict lands while the session is parked; then its next frames arrive.
+        GpuFaultBackendDouble::faulted.store(true, std::memory_order_release);
+        for (Uint64 serial = 2; serial <= 4; ++serial) {
+            present.FrameSerial = serial;
+            seq = fixture.encoder.EncodeRecord(MG_Pipe::MGPWireOp::Present, &present, sizeof(present));
+            if (seq == Codec::kInvalidSeq) ::_exit(69);
+        }
+        fixture.encoder.Publish();
+        fixture.producer.PublishAndNotify(seq);
+
+        if (!PollUntil([&] { return !loop.Running(); }, 3000)) failed |= kFaultThreadStayed;
+        if (GpuFaultBackendDouble::presents.load() != 1) failed |= kFaultFrameApplied;
+        if (!Remote::SessionLatched() || Remote::SessionLatchedFamily() != Remote::MGFatalFamily::BackendDeviceLost ||
+            std::strstr(Remote::SessionLatchedLine(), "\"unit:gpu-hang\"") == nullptr)
+            failed |= kFaultNotLatched;
+        if (GpuFaultBackendDouble::asked.load() == 0) failed |= kFaultNotAsked;
+        std::fprintf(stderr, "[gpu-fault] presents %d, asked %d, drained %llu\n",
+                     GpuFaultBackendDouble::presents.load(), GpuFaultBackendDouble::asked.load(),
+                     static_cast<unsigned long long>(loop.DrainedRecords()));
+        fixture.Stop();
+        ::_exit(failed);
+    }
+} // namespace
+
+// Red with ServerLoop's per-wakeup LatchIfGpuFaulted call deleted: the three frames behind the
+// verdict are applied - on a device each would stop the GPU again - and nothing latches (bits
+// 2|4|8|16).
+TEST(ServerLoopLatchTest, ASessionWhoseGpuWorkHungAppliesNoFrameAfterTheVerdict) {
+    EXPECT_EXIT(ApplyNothingAfterAGpuFaultAndExit(), ::testing::ExitedWithCode(0), ".*")
+        << "bits: 1 = the healthy frame was not applied; 2 = a frame behind the verdict was applied; 4 = no "
+           "DeviceLost latch with the backend's line; 8 = the apply thread stayed; 16 = the loop never asked "
+           "(64+ = setup)";
+}
+
+// =====================================================================================
+// SUSPEND, NOT END: the server window going away (screen off, lock) and coming back
+// =====================================================================================
+
+namespace {
+    // A backend double for the window cases. It takes the server's window the way a real backend
+    // does (CreateEGLWindowSurface on the substituted handle) and, when it CAN suspend, answers
+    // SuspendServerWindow / ResumeServerWindow the way Espryt and Magma do: by letting go of the
+    // window - presents from then on reach no window - and by taking the new one. Its Present counts
+    // the frames and the ones that came while no window was held. Statics, because the loop owns
+    // (and destroys) the object and each case runs in its own death-test child.
+    class WindowBackendDouble final : public MG_Backend::BackendObject, public MG_Backend::ServerHooks {
+    public:
+        explicit WindowBackendDouble(Bool canSuspend) : m_canSuspend(canSuspend) { m_functions.Present = &Present; }
+        ServerHooks* AsServer() override { return this; }
+        void Initialize() override {}
+        Bool InitCapabilities() override { return true; }
+        Bool InitWindowSurface() override { return true; }
+        Bool CreateEGLWindowSurface(EGLSurface, const MG_Backend::WindowHandle& handle) override {
+            window.store(handle.Handle, std::memory_order_release);
+            NoteExtentAt(createExtent);
+            creates.fetch_add(1, std::memory_order_acq_rel);
+            return true;
+        }
+        Bool SuspendServerWindow(void* lost) override {
+            if (!m_canSuspend) return false;
+            suspendedOn.store(lost, std::memory_order_release);
+            suspendOnApplyThread.store(Server::ServerLoop::OnApplyThread(), std::memory_order_release);
+            window.store(nullptr, std::memory_order_release);
+            suspends.fetch_add(1, std::memory_order_acq_rel);
+            return true;
+        }
+        Bool ResumeServerWindow(void* fresh, Uint32 width, Uint32 height) override {
+            resumeOnApplyThread.store(Server::ServerLoop::OnApplyThread(), std::memory_order_release);
+            resumeWidth.store(width, std::memory_order_release);
+            resumeHeight.store(height, std::memory_order_release);
+            NoteExtentAt(resumeExtent);
+            window.store(fresh, std::memory_order_release);
+            resumes.fetch_add(1, std::memory_order_acq_rel);
+            return true;
+        }
+        Bool ServerWindowResized(void* resizedWindow, Uint32 width, Uint32 height) override {
+            if (resizedWindow != window.load(std::memory_order_acquire)) return false;
+            resizedOnApplyThread.store(Server::ServerLoop::OnApplyThread(), std::memory_order_release);
+            resizedTo.store(Pack(width, height), std::memory_order_release);
+            NoteExtentAt(resizeExtent);
+            resizes.fetch_add(1, std::memory_order_acq_rel);
+            return true;
+        }
+        void ReleaseEGLResources() override {
+            releases.fetch_add(1, std::memory_order_acq_rel);
+            BackendObject::ReleaseEGLResources();
+        }
+        const RendererInfo& GetRendererInfo() const override { return m_info; }
+        String GetBackendAPIVersionString() const override { return "window double"; }
+        const MG_Backend::GlobalBackendFunctionsTable& GetBackendFunctions() const override { return m_functions; }
+        const MG_Backend::DynamicBackendParameters& GetDynamicParameters() const override { return m_params; }
+        BackendType GetBackendType() const override { return BackendType::Unknown; }
+
+        static void Present() {
+            presents.fetch_add(1, std::memory_order_acq_rel);
+            if (window.load(std::memory_order_acquire) == nullptr)
+                presentsWithoutWindow.fetch_add(1, std::memory_order_acq_rel);
+        }
+
+        static inline std::atomic<void*> window{nullptr};
+        static inline std::atomic<void*> suspendedOn{nullptr};
+        static inline std::atomic<int> creates{0};
+        static inline std::atomic<int> suspends{0};
+        static inline std::atomic<int> resumes{0};
+        static inline std::atomic<int> releases{0};
+        static inline std::atomic<int> presents{0};
+        static inline std::atomic<int> presentsWithoutWindow{0};
+        static inline std::atomic<Bool> suspendOnApplyThread{false};
+        static inline std::atomic<Bool> resumeOnApplyThread{false};
+        static inline std::atomic<Uint32> resumeWidth{0};
+        static inline std::atomic<Uint32> resumeHeight{0};
+        // The extent the server window had in MGPipe - the one a real backend publishes - when each
+        // call ran (width << 32 | height; 0 = none).
+        static inline std::atomic<Uint64> createExtent{0};
+        static inline std::atomic<Uint64> resumeExtent{0};
+        static inline std::atomic<Uint64> resizeExtent{0};
+        static inline std::atomic<Uint64> resizedTo{0};
+        static inline std::atomic<int> resizes{0};
+        static inline std::atomic<Bool> resizedOnApplyThread{false};
+        static constexpr Uint64 Pack(Uint32 width, Uint32 height) { return (Uint64{width} << 32) | height; }
+        static void NoteExtentAt(std::atomic<Uint64>& slot) {
+            Uint32 width = 0;
+            Uint32 height = 0;
+            slot.store(MG_Pipe::MGPipeServerOwnedWindowExtent(&width, &height) ? Pack(width, height) : 0,
+                       std::memory_order_release);
+        }
+
+    private:
+        Bool m_canSuspend = false;
+        MG_Backend::GlobalBackendFunctionsTable m_functions{};
+        MG_Backend::DynamicBackendParameters m_params{};
+        RendererInfo m_info{.RendererName = "Test",
+                            .BackendName = "WindowBackendDouble",
+                            .ExtraVendor = Nullopt,
+                            .RendererGLInfo = {.TargetGLVersion = {3, 3, 0},
+                                               .TargetGLSLVersion = {4, 6, 0},
+                                               .Extensions = {},
+                                               .IsCompatibilityProfile = false},
+                            .StaticBackendCapability = {.AllowVSOnlyPrograms = false}};
+    };
+
+    int g_secondFakeServerWindow = 0;
+    const EGLSurface kServerOwnedSurface = reinterpret_cast<EGLSurface>(static_cast<std::uintptr_t>(0x51));
+
+    // Handshake, the double installed, the loop started and parked, a display with a window, and the
+    // session's first surface created on that window through the ServerOwned arm (as a headless
+    // client's eglCreateWindowSurface reaches it). False on any setup failure.
+    bool BringUpAnOnScreenSession(ServerFixture& fixture, Bool canSuspend) {
+        if (!fixture.Handshake()) return false;
+        if (Server::ServerLoopInstance().InstallBackendForTesting(MakeUnique<WindowBackendDouble>(canSuspend)) !=
+            MOBILEGL_OK)
+            return false;
+        if (!fixture.StartLoop() || !fixture.WaitUntilTrulyParked()) return false;
+        Server::ServerDisplay& display = Server::ServerDisplayInstance();
+        display.Install(CountingWindowHooks::Hooks());
+        display.Attach(&g_fakeServerWindow, 64, 48);
+        const Server::ServerOwnedWindowReply reply =
+            Server::ServerCreateServerOwnedWindowSurface(kServerOwnedSurface, 64, 48);
+        return reply.ok && reply.width == 64 && reply.height == 48 &&
+               WindowBackendDouble::window.load() == &g_fakeServerWindow && display.Leased() &&
+               fixture.WaitUntilTrulyParked();
+    }
+
+    // `count` presents under ONE publish, serials from `firstSerial`; true once all are applied.
+    bool PresentAndWait(ServerFixture& fixture, Uint64 firstSerial, int count, Uint32 timeoutMs = 5000) {
+        Uint64 last = Codec::kInvalidSeq;
+        for (int i = 0; i < count; ++i) {
+            MG_Pipe::MGPPresent present{};
+            present.FrameSerial = firstSerial + static_cast<Uint64>(i);
+            last = fixture.encoder.EncodeRecord(MG_Pipe::MGPWireOp::Present, &present, sizeof(present));
+            if (last == Codec::kInvalidSeq) return false;
+        }
+        fixture.encoder.Publish();
+        fixture.producer.PublishAndNotify(last);
+        return fixture.producer.WaitForApplied(last, timeoutMs) == Transport::SessionWait::Reached;
+    }
+
+    enum : int {
+        kSuspendDetach = 1,  // Detach did not answer ReleasedBySession
+        kSuspendLatched = 2, // the session latched, or the apply thread left
+        kSuspendBackend =
+            4, // the backend was not asked to suspend exactly once, on the apply thread, for the lost window
+        kSuspendState = 8,         // the loop's counters / the display's lease and wait are not the suspended state
+        kSuspendRecords = 16,      // presents after the loss were not applied (all of them, none reaching a window)
+        kSuspendResume = 32,       // a new window did not resume the session on it, on the apply thread
+        kSuspendAgain = 64,        // the resumed session did not suspend again on the next loss
+        kSuspendNotCanceled = 128, // the session's end left it waiting for a window
+    };
+
+    [[noreturn]] void SuspendResumeAndExit() {
+        Remote::ArmSessionLatch();
+        ServerFixture fixture;
+        if (!BringUpAnOnScreenSession(fixture, /*canSuspend=*/true)) ::_exit(250);
+        Server::ServerLoop& loop = Server::ServerLoopInstance();
+        Server::ServerDisplay& display = Server::ServerDisplayInstance();
+        int failed = 0;
+
+        // The screen goes off: surfaceDestroyed.
+        if (display.Detach(3000) != Server::ServerWindowDetach::ReleasedBySession) failed |= kSuspendDetach;
+        if (CountingWindowHooks::releases.load() != 1) failed |= kSuspendDetach;
+        if (Remote::SessionLatched() || !loop.Running()) failed |= kSuspendLatched;
+        if (WindowBackendDouble::suspends.load() != 1 ||
+            WindowBackendDouble::suspendedOn.load() != &g_fakeServerWindow ||
+            !WindowBackendDouble::suspendOnApplyThread.load() || WindowBackendDouble::releases.load() != 0)
+            failed |= kSuspendBackend;
+        if (loop.ServerWindowsSuspended() != 1 || loop.ServerWindowsLost() != 0 || !loop.ServerWindowSuspended() ||
+            display.Leased() || display.SuspendedHolders() != 1)
+            failed |= kSuspendState;
+
+        // The client keeps drawing: its frames are applied - and their credit returned - with no window.
+        if (!PresentAndWait(fixture, 1, 3) || WindowBackendDouble::presents.load() != 3 ||
+            WindowBackendDouble::presentsWithoutWindow.load() != 3)
+            failed |= kSuspendRecords;
+        if (Remote::SessionLatched() || !loop.Running()) failed |= kSuspendLatched;
+
+        // The screen comes back: a NEW window.
+        display.Attach(&g_secondFakeServerWindow, 64, 48);
+        if (!PollUntil([&] { return loop.ServerWindowsResumed() == 1; }, 3000) ||
+            WindowBackendDouble::resumes.load() != 1 ||
+            WindowBackendDouble::window.load() != &g_secondFakeServerWindow ||
+            WindowBackendDouble::resumeWidth.load() != 64 || WindowBackendDouble::resumeHeight.load() != 48 ||
+            !WindowBackendDouble::resumeOnApplyThread.load() || loop.ServerWindowSuspended() || !display.Leased() ||
+            display.SuspendedHolders() != 0)
+            failed |= kSuspendResume;
+        if (!PresentAndWait(fixture, 4, 1) || WindowBackendDouble::presentsWithoutWindow.load() != 3)
+            failed |= kSuspendRecords;
+
+        // And again: the cycle holds.
+        if (!fixture.WaitUntilTrulyParked()) ::_exit(251);
+        if (display.Detach(3000) != Server::ServerWindowDetach::ReleasedBySession ||
+            WindowBackendDouble::suspends.load() != 2 ||
+            WindowBackendDouble::suspendedOn.load() != &g_secondFakeServerWindow ||
+            loop.ServerWindowsSuspended() != 2 || Remote::SessionLatched())
+            failed |= kSuspendAgain;
+
+        fixture.Stop();
+        if (display.SuspendedHolders() != 0) failed |= kSuspendNotCanceled;
+        std::fprintf(stderr, "[suspend] suspends=%d resumes=%d presents=%d (%d without a window) lost=%llu\n",
+                     WindowBackendDouble::suspends.load(), WindowBackendDouble::resumes.load(),
+                     WindowBackendDouble::presents.load(), WindowBackendDouble::presentsWithoutWindow.load(),
+                     static_cast<unsigned long long>(loop.ServerWindowsLost()));
+        ::_exit(failed);
+    }
+
+    // THE NEGATIVE CONTROL: the same session over a backend that cannot suspend (the BackendObject
+    // default) still ends the old way - its EGL resources released, ServerWindowLost latched by name.
+    enum : int {
+        kNoSuspendDetach = 1,     // Detach did not answer ReleasedBySession
+        kNoSuspendNotLatched = 2, // no ServerWindowLost latch
+        kNoSuspendRelease = 4,    // the backend's EGL resources were not released exactly once
+        kNoSuspendCounters = 8,   // ServerWindowsLost() != 1 or a suspend was counted
+        kNoSuspendStayed = 16,    // the apply thread was still running 3 s after the latch
+    };
+
+    [[noreturn]] void ABackendThatCannotSuspendLatchesAndExit() {
+        Remote::ArmSessionLatch();
+        ServerFixture fixture;
+        if (!BringUpAnOnScreenSession(fixture, /*canSuspend=*/false)) ::_exit(250);
+        Server::ServerLoop& loop = Server::ServerLoopInstance();
+        int failed = 0;
+        if (Server::ServerDisplayInstance().Detach(3000) != Server::ServerWindowDetach::ReleasedBySession)
+            failed |= kNoSuspendDetach;
+        if (!Remote::SessionLatched() || Remote::SessionLatchedFamily() != Remote::MGFatalFamily::ServerWindowLost)
+            failed |= kNoSuspendNotLatched;
+        if (WindowBackendDouble::releases.load() != 1) failed |= kNoSuspendRelease;
+        if (loop.ServerWindowsLost() != 1 || loop.ServerWindowsSuspended() != 0 || loop.ServerWindowSuspended())
+            failed |= kNoSuspendCounters;
+        if (!PollUntil([&] { return !loop.Running(); }, 3000)) failed |= kNoSuspendStayed;
+        fixture.Stop();
+        ::_exit(failed);
+    }
+
+    // The mid-stream case's suspend twin: the loss lands in the middle of a 4 s stream of presents,
+    // Detach is answered within the stream, and the stream is then applied to its end - not cut.
+    std::atomic<int> g_suspendStreamRecords{0};
+    std::thread g_suspendStreamDetachThread;
+    std::atomic<int> g_suspendStreamDetachResult{-1};
+    std::atomic<long long> g_suspendStreamDetachMs{-1};
+
+    void StreamOnePresentAndLoseTheWindowAfterTheFirst() {
+        if (g_suspendStreamRecords.fetch_add(1, std::memory_order_acq_rel) == 0) {
+            g_suspendStreamDetachThread = std::thread([] {
+                const auto started = std::chrono::steady_clock::now();
+                const Server::ServerWindowDetach detached = Server::ServerDisplayInstance().Detach(3000);
+                g_suspendStreamDetachMs.store(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started)
+                        .count(),
+                    std::memory_order_release);
+                g_suspendStreamDetachResult.store(static_cast<int>(detached), std::memory_order_release);
+            });
+            (void)PollUntil([] { return !Server::ServerDisplayInstance().Attached(); }, 1000);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(kStreamRecordMs));
+    }
+
+    enum : int {
+        kSuspendStreamDetach = 1,        // Detach did not answer ReleasedBySession
+        kSuspendStreamSlow = 2,          // Detach took 1 s or more
+        kSuspendStreamCut = 4,           // the stream was not applied to its end
+        kSuspendStreamLatched = 8,       // the session latched or the apply thread left
+        kSuspendStreamNotSuspended = 16, // the session is not suspended exactly once
+    };
+
+    [[noreturn]] void SuspendMidStreamAndExit() {
+        Remote::ArmSessionLatch();
+        ServerFixture fixture;
+        if (!BringUpAnOnScreenSession(fixture, /*canSuspend=*/true)) ::_exit(250);
+        Server::ServerLoop& loop = Server::ServerLoopInstance();
+        loop.SetBetweenRecordsHookForTesting(&StreamOnePresentAndLoseTheWindowAfterTheFirst);
+        const Uint64 drainedBefore = loop.DrainedRecords();
+        int failed = 0;
+        if (!PresentAndWait(fixture, 1, kStreamRecords, 15000)) failed |= kSuspendStreamCut;
+        if (!PollUntil([] { return g_suspendStreamDetachResult.load(std::memory_order_acquire) >= 0; }, 8000))
+            ::_exit(251);
+        if (g_suspendStreamDetachThread.joinable()) g_suspendStreamDetachThread.join();
+        if (g_suspendStreamDetachResult.load() != static_cast<int>(Server::ServerWindowDetach::ReleasedBySession))
+            failed |= kSuspendStreamDetach;
+        if (g_suspendStreamDetachMs.load() >= 1000) failed |= kSuspendStreamSlow;
+        if (loop.DrainedRecords() - drainedBefore != static_cast<Uint64>(kStreamRecords) ||
+            WindowBackendDouble::presents.load() != kStreamRecords)
+            failed |= kSuspendStreamCut;
+        if (Remote::SessionLatched() || !loop.Running()) failed |= kSuspendStreamLatched;
+        if (loop.ServerWindowsSuspended() != 1 || !loop.ServerWindowSuspended()) failed |= kSuspendStreamNotSuspended;
+        std::fprintf(
+            stderr, "[suspend-stream] Detach answered %s in %lld ms; %llu of %d presents applied\n",
+            Server::ServerWindowDetachName(static_cast<Server::ServerWindowDetach>(g_suspendStreamDetachResult.load())),
+            g_suspendStreamDetachMs.load(), static_cast<unsigned long long>(loop.DrainedRecords() - drainedBefore),
+            kStreamRecords);
+        loop.SetBetweenRecordsHookForTesting(nullptr);
+        fixture.Stop();
+        ::_exit(failed);
+    }
+} // namespace
+
+// THE CONTRACT. Red with ReleaseLostServerWindow's suspend arm deleted (the old latch for every
+// backend): the session latches and its loop is gone before the second loss (exit 251); red with
+// Attach no longer calling the attached hooks AND ForgetServerWindow's CancelResume deleted: nothing
+// resumes and the ended session is still registered (bits 16|32|64|128).
+TEST(ServerLoopSuspendTest, ALostServerWindowSuspendsTheSessionAndTheNextWindowResumesIt) {
+    EXPECT_EXIT(SuspendResumeAndExit(), ::testing::ExitedWithCode(0), ".*")
+        << "bits: 1 = Detach did not answer ReleasedBySession; 2 = the session latched or left; 4 = the "
+           "backend was not suspended once, on the apply thread, for the lost window; 8 = the suspended state "
+           "(counters, lease, wait) is wrong; 16 = presents after the loss were not applied; 32 = the new window "
+           "did not resume the session; 64 = the resumed session did not suspend again; 128 = the ended session "
+           "still waits for a window (250+ = setup)";
+}
+
+// The negative control: a backend that cannot suspend keeps today's ending. Red with the suspend arm
+// taken whatever the backend answers: no latch (bits 2|4|8|16).
+TEST(ServerLoopSuspendTest, ABackendThatCannotSuspendStillLatchesServerWindowLost) {
+    EXPECT_EXIT(ABackendThatCannotSuspendLatchesAndExit(), ::testing::ExitedWithCode(0), ".*")
+        << "bits: 1 = Detach did not answer ReleasedBySession; 2 = no ServerWindowLost latch; 4 = the EGL "
+           "resources were not released once; 8 = the counters are wrong; 16 = the apply thread stayed (250+ = "
+           "setup)";
+}
+
+// Mid-stream: answered within the stream (DrainRing's per-pop check) and the stream goes on. Red with
+// the suspend arm deleted: the stream is cut at the latch (bits 4|8|16).
+namespace {
+    enum : int {
+        kResizeNotPublished =
+            1, // a resize with no present was not handed to the backend at the new size, on the apply thread
+        kResizeExtent = 2,       // the extent a backend publishes (MGPipe's) did not follow the display
+        kResizeRepeated = 4,     // an unchanged report was published again
+        kResizePresented = 8,    // a present ran (the case is about publishing without one)
+        kResizeAfterResume = 16, // the resume did not take the new window's extent, or a later resize was lost
+    };
+
+    [[noreturn]] void ResizeWithoutAPresentAndExit() {
+        Remote::ArmSessionLatch();
+        ServerFixture fixture;
+        if (!BringUpAnOnScreenSession(fixture, /*canSuspend=*/true)) ::_exit(250);
+        Server::ServerLoop& loop = Server::ServerLoopInstance();
+        Server::ServerDisplay& display = Server::ServerDisplayInstance();
+        using Double = WindowBackendDouble;
+        int failed = 0;
+        if (Double::createExtent.load() != Double::Pack(64, 48)) failed |= kResizeExtent;
+
+        // The app's bar is hidden: the SAME window, taller - and the client draws nothing at all.
+        display.Attach(&g_fakeServerWindow, 64, 60);
+        if (!PollUntil([&] { return loop.ServerWindowResizesPublished() == 1; }, 3000) || Double::resizes.load() != 1 ||
+            Double::resizedTo.load() != Double::Pack(64, 60) || !Double::resizedOnApplyThread.load())
+            failed |= kResizeNotPublished;
+        if (Double::resizeExtent.load() != Double::Pack(64, 60)) failed |= kResizeExtent;
+        display.Attach(&g_fakeServerWindow, 64, 60);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (Double::resizes.load() != 1) failed |= kResizeRepeated;
+        if (Double::presents.load() != 0) failed |= kResizePresented;
+
+        // Screen off; the new window comes back at the session's own size, then the bar moves again.
+        if (!fixture.WaitUntilTrulyParked()) ::_exit(251);
+        if (display.Detach(3000) != Server::ServerWindowDetach::ReleasedBySession) failed |= kResizeAfterResume;
+        if (MG_Pipe::MGPipeServerOwnedWindowExtent(nullptr, nullptr)) failed |= kResizeExtent; // no window, no extent
+        display.Attach(&g_secondFakeServerWindow, 64, 48);
+        if (!PollUntil([&] { return loop.ServerWindowsResumed() == 1; }, 3000) ||
+            Double::resumeExtent.load() != Double::Pack(64, 48))
+            failed |= kResizeAfterResume;
+        display.Attach(&g_secondFakeServerWindow, 64, 60);
+        if (!PollUntil([&] { return Double::resizes.load() == 2; }, 3000) ||
+            Double::resizedTo.load() != Double::Pack(64, 60) || Double::resizeExtent.load() != Double::Pack(64, 60))
+            failed |= kResizeAfterResume;
+        std::fprintf(stderr, "[resize] published=%llu resizes=%d presents=%d\n",
+                     static_cast<unsigned long long>(loop.ServerWindowResizesPublished()), Double::resizes.load(),
+                     Double::presents.load());
+        fixture.Stop();
+        ::_exit(failed);
+    }
+} // namespace
+
+// THE RESIZE NOBODY PRESENTED FOR (device: the bar toggled while the compositor was idle, or just
+// before the lock, never reached it). The display's surfaceChanged of the leased window reaches the
+// session's apply thread at once, and the backend publishes the DISPLAY's extent - MGPipe's, which
+// every publish of the server window reads - with no present in between; after a suspend and resume
+// the resume publishes the new window's extent and a later resize is published again. Red with
+// ServerDisplay::Attach not telling the holder (exit 23: nothing published), and with the resize path
+// handing the backend the size without setting MGPipe's extent (exit 18: bits 2|16).
+TEST(ServerLoopSuspendTest, AResizeOfTheServerWindowIsPublishedWithoutWaitingForAPresent) {
+    EXPECT_EXIT(ResizeWithoutAPresentAndExit(), ::testing::ExitedWithCode(0), ".*")
+        << "bits: 1 = the resize was not published without a present; 2 = the published extent is not the "
+           "display's; 4 = an unchanged report was published again; 8 = a present ran; 16 = the resume or a "
+           "resize after it went wrong (250+ = setup)";
+}
+
+// MAGMA'S PLACEHOLDER ON A RENDERER CREATED FOR A WINDOW (the device crash: SIGSEGV at pc 0 in
+// VulkanRenderer::CreateSurface on screen-off). The on-screen session's renderer was built for the
+// server's window, so its instance enabled the Android surface extension and nothing headless; the
+// suspend's offscreen placeholder must take the AImageReader route - the way a windowless renderer's
+// pbuffers are built on drivers without the headless extension - and never call a headless entry point
+// the instance does not have. With no route at all the target is refused (and the suspend fails, so the
+// session latches as the cannot-suspend case below shows) instead of called through a null pointer.
+// Red with the route keyed on what the LOADER offers rather than what the instance enabled (the first
+// two expectations answer Headless).
+TEST(ServerLoopSuspendTest, AnOffscreenTargetNeverCallsAHeadlessEntryPointTheInstanceDoesNotHave) {
+    using MG_Backend::DirectVulkan::ChooseOffscreenSurfaceRoute;
+    using MG_Backend::DirectVulkan::OffscreenSurfaceRoute;
+    // A renderer created for a window: Android surfaces enabled, the headless extension never enabled -
+    // whether or not the loader would answer its entry point.
+    EXPECT_EQ(ChooseOffscreenSurfaceRoute(false, false, true), OffscreenSurfaceRoute::AndroidImageReader);
+    EXPECT_EQ(ChooseOffscreenSurfaceRoute(false, true, true), OffscreenSurfaceRoute::AndroidImageReader);
+    // Enabled, but the entry point is absent: still never called.
+    EXPECT_EQ(ChooseOffscreenSurfaceRoute(true, false, true), OffscreenSurfaceRoute::AndroidImageReader);
+    EXPECT_EQ(ChooseOffscreenSurfaceRoute(true, false, false), OffscreenSurfaceRoute::Unavailable);
+    EXPECT_EQ(ChooseOffscreenSurfaceRoute(false, false, false), OffscreenSurfaceRoute::Unavailable);
+    // A windowless renderer on a driver that has the extension.
+    EXPECT_EQ(ChooseOffscreenSurfaceRoute(true, true, false), OffscreenSurfaceRoute::Headless);
+}
+
+TEST(ServerLoopSuspendTest, ALostServerWindowMidStreamSuspendsPromptlyAndTheStreamCarriesOn) {
+    EXPECT_EXIT(SuspendMidStreamAndExit(), ::testing::ExitedWithCode(0), ".*")
+        << "bits: 1 = Detach did not answer ReleasedBySession; 2 = Detach took 1 s or more; 4 = the stream was "
+           "cut; 8 = the session latched or left; 16 = not suspended exactly once (250+ = setup)";
 }
 
 namespace {
@@ -3441,8 +4189,8 @@ namespace {
         const MG_Pipe::MGPDrawRange range{0, 3, 0};
         Uint64 last = Codec::kInvalidSeq;
         for (int i = 0; i < 200; ++i) {
-            last = fixture.encoder.EncodeRecord(MG_Pipe::MGPWireOp::DrawVbo, &info, sizeof(info), &range,
-                                                sizeof(range));
+            last =
+                fixture.encoder.EncodeRecord(MG_Pipe::MGPWireOp::DrawVbo, &info, sizeof(info), &range, sizeof(range));
             if (last == Codec::kInvalidSeq) ::_exit(66);
         }
         fixture.encoder.Publish();
@@ -3465,6 +4213,54 @@ namespace {
     }
 } // namespace
 
+namespace {
+    // A STOP WHILE THE APPLY THREAD IS BUSY IN THE BACKEND. One record whose apply takes 8 s - a
+    // GPU the driver needs ~10 s to reset blocks a fence wait just like this - is in hand when
+    // Stop() arrives, longer than the 5 s lost-wakeup bound. The thread is not parked, so the join
+    // waits for it instead of aborting the process (which, in the display server, is every other
+    // client's session too). Red with the busy arm removed: Fatal{ApplyThreadJoinTimeout} at 5 s.
+    std::atomic<int> g_busyRecords{0};
+    void StallOnce() {
+        if (g_busyRecords.fetch_add(1, std::memory_order_acq_rel) == 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(8000));
+    }
+
+    [[noreturn]] void StopWhileTheApplyThreadIsBusyAndExit() {
+        Remote::ArmSessionLatch();
+        ServerFixture fixture;
+        if (!fixture.Handshake() || !fixture.StartLoop()) ::_exit(64);
+        if (!fixture.WaitUntilTrulyParked()) ::_exit(65);
+        Server::ServerLoop& loop = Server::ServerLoopInstance();
+        loop.SetBetweenRecordsHookForTesting(&StallOnce);
+        MG_Pipe::MGPDrawInfo info{};
+        info.Mode = 0x0004; // GL_TRIANGLES
+        info.InstanceCount = 1;
+        info.MinIndex = ~0u;
+        info.MaxIndex = ~0u;
+        info.NumDraws = 1;
+        const MG_Pipe::MGPDrawRange range{0, 3, 0};
+        const Uint64 last =
+            fixture.encoder.EncodeRecord(MG_Pipe::MGPWireOp::DrawVbo, &info, sizeof(info), &range, sizeof(range));
+        if (last == Codec::kInvalidSeq) ::_exit(66);
+        fixture.encoder.Publish();
+        fixture.producer.PublishAndNotify(last);
+        if (!PollUntil([] { return g_busyRecords.load(std::memory_order_acquire) >= 1; }, 3000)) ::_exit(67);
+        const auto started = std::chrono::steady_clock::now();
+        loop.Stop();
+        const auto stopMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+        std::fprintf(stderr, "[busy-stop] Stop() returned in %lld ms\n", static_cast<long long>(stopMs));
+        loop.SetBetweenRecordsHookForTesting(nullptr);
+        fixture.Stop();
+        ::_exit(stopMs < 6000 ? 1 : 0); // it must have waited for the stall, not cut it short
+    }
+} // namespace
+
+TEST(ServerLoopTest, AStopWhileTheApplyThreadIsBusyInTheBackendWaitsForItInsteadOfAborting) {
+    EXPECT_EXIT(StopWhileTheApplyThreadIsBusyAndExit(), ::testing::ExitedWithCode(0), ".*")
+        << "1 = Stop() returned before the stall ended; 64+ = setup; SIGABRT = Fatal{ApplyThreadJoinTimeout}";
+}
+
 // P12 review fix. Red with AbandonQueuedRecords a no-op: the batch and the exit-path drain apply the
 // whole stream, Stop()'s join gives up at 5 s and Fatal{ApplyThreadJoinTimeout} aborts the process.
 TEST(ServerLoopTest, StoppingTheServerUnderAStreamingClientLeavesTheQueueAndJoinsPromptly) {
@@ -3484,8 +4280,9 @@ TEST(ServerLoopTest, AServerWindowRequestOnAServerWithNoDisplayIsRefusedByNameWi
     ServerWindowProbe probe;
     probe.width = 640;
     probe.height = 480;
-    ASSERT_EQ(Server::ServerLoopInstance().RunProbeOnApplyThreadForTesting(&AcquireServerWindowOnTheApplyThread, &probe),
-              MOBILEGL_OK);
+    ASSERT_EQ(
+        Server::ServerLoopInstance().RunProbeOnApplyThreadForTesting(&AcquireServerWindowOnTheApplyThread, &probe),
+        MOBILEGL_OK);
     EXPECT_EQ(probe.rc, MOBILEGL_ERR_UNSUPPORTED);
     EXPECT_EQ(probe.refusal, Server::SurfaceRefusalCode::NoServerDisplay);
     EXPECT_FALSE(MobileGL::MG_Remote::SessionLatched());
@@ -3508,6 +4305,103 @@ TEST(ServerLoopTest, SessionSurfaceModeAdmitsOnlyTheModeTheFirstSurfaceChose) {
     EXPECT_FALSE(Server::SessionSurfaceModeAdmits(SessionSurfaceMode::Offscreen, true))
         << "a ServerOwned window in an offscreen session is SurfaceModeMismatch";
 }
+#endif
+
+// =====================================================================================
+// P14 S4 (docs/Disaggregated/design/11-state-ownership.md): THE NATIVE TUPLE IS PER CONTEXT
+// =====================================================================================
+//
+// WHAT THESE CASES OWN. Before S4 the backend held ONE native EGLContext, one config and one
+// surface as file-level statics, and `InitDisplayAndContext` began with an unconditional
+// `DestroyEGLContext()` - so creating a second surface (or a second context) destroyed the first
+// one's native context and every GL object that lived in it. The three cases below pin the three
+// halves of the replacement, each at the driver:
+//
+//   * A SECOND CONTEXT DOES NOT TAKE THE FIRST ONE'S NATIVE CONTEXT WITH IT. Three client context
+//     tokens are created in one session and all three native contexts are alive AT THE SAME TIME,
+//     holding three different EGLContext handles. Red once by restoring the unconditional teardown:
+//     the third CreateContext leaves one live native context, not three.
+//
+//   * A SURFACE SWITCH KEEPS THE CONTEXT. Creating a second pbuffer surface leaves the tuple's
+//     native EGLContext the SAME object it was - which is what "pbuffer -> window -> pbuffer does
+//     not lose resources" means at this layer, since the objects live in the native context.
+//     Red once by restoring `DestroyEGLContext()` in CreateEGLPbufferSurface: the handle changes.
+//
+//   * (A THIRD CASE - "a share group is a sharing pair, proven at the driver" - was drafted and is
+//     NOT LANDED. See the S4 section of docs/Disaggregated/design/11-state-ownership.md: the
+//     sharing argument is wired (CreateNativeContextFor hands the group leader's EGLContext to
+//     eglCreateContext), but the headless probe that would prove object visibility across the pair
+//     did not produce a usable control on this box and is left to its own change rather than
+//     shipped as a green that ran nothing.)
+//
+// THE KEY OVERRIDE IS HOW A CASE NAMES A TUPLE. This fixture has no SessionRuntime, so the backend's
+// resolver answers {0,0} for every thread; ForceNativeContextKeyForTesting is the pure-key override
+// that lets a case drive exactly the tuple it means. It is a test-only seam and reaches no
+// production path (DirectGLES.h).
+//
+// NO USABLE EGL IS A SKIP (MGL_EGL_BRING_UP_OR_BAIL), the same rule as every case in this section.
+#if !defined(_WIN32)
+namespace {
+    namespace DirectGLES = MobileGL::MG_Backend::DirectGLES;
+
+    // A client context token that never collides with the fixture's token-0 tuple.
+    constexpr Uint64 kTokenA = 101;
+    constexpr Uint64 kTokenB = 102;
+    constexpr Uint64 kGroupA = 5001;
+    constexpr Uint64 kGroupB = 5002;
+
+} // namespace
+
+// The three-native-contexts control: creating contexts must ADD native contexts, never replace one.
+TEST(ServerLoopEglTest, CreatingASecondContextLeavesTheFirstNativeContextAlive) {
+    EglServerFixture fixture;
+    MGL_EGL_BRING_UP_OR_BAIL(fixture);
+
+    const EGLContext default0 = DirectGLES::NativeContextHandleFor(0, 0);
+    ASSERT_NE(default0, EGL_NO_CONTEXT)
+        << "the surface's own creation did not build a native context for the session's default tuple";
+
+    ASSERT_TRUE(Server::ServerCreateEGLContext(kTokenA, kGroupA, 0));
+    ASSERT_TRUE(Server::ServerCreateEGLContext(kTokenB, kGroupB, 0));
+
+    const EGLContext contextA = DirectGLES::NativeContextHandleFor(0, kTokenA);
+    const EGLContext contextB = DirectGLES::NativeContextHandleFor(0, kTokenB);
+    EXPECT_NE(contextA, EGL_NO_CONTEXT) << "CreateContext built no native context for token A";
+    EXPECT_NE(contextB, EGL_NO_CONTEXT) << "CreateContext built no native context for token B";
+    EXPECT_NE(contextA, contextB) << "two client contexts ended up sharing one EGLContext object";
+    EXPECT_NE(contextA, default0) << "token A reused the default tuple's native context";
+    EXPECT_NE(contextB, default0) << "token B reused the default tuple's native context";
+    EXPECT_EQ(DirectGLES::NativeContextHandleFor(0, 0), default0)
+        << "creating a context destroyed and rebuilt the default tuple's native context";
+    EXPECT_EQ(DirectGLES::NativeContextCountForSession(0), 3u)
+        << "not all three contexts are live at once - the pre-S4 shape kept exactly one";
+
+    fixture.TearDown();
+}
+
+// pbuffer -> a second pbuffer -> the same context. The native EGLContext is the tuple's, not the
+// surface's, so a surface switch must leave it alone.
+TEST(ServerLoopEglTest, CreatingAnotherSurfaceKeepsTheSameNativeContext) {
+    EglServerFixture fixture;
+    MGL_EGL_BRING_UP_OR_BAIL(fixture);
+
+    const EGLContext before = DirectGLES::NativeContextHandleFor(0, 0);
+    ASSERT_NE(before, EGL_NO_CONTEXT);
+
+    // A SECOND, DIFFERENT surface handle, exactly as a client's second eglCreatePbufferSurface would
+    // name it (EGLService-style small integers).
+    const EGLSurface second = reinterpret_cast<EGLSurface>(static_cast<std::uintptr_t>(0x2));
+    ASSERT_TRUE(Server::ServerCreateEGLPbufferSurface(second, 32, 32));
+
+    EXPECT_EQ(DirectGLES::NativeContextHandleFor(0, 0), before)
+        << "creating a second pbuffer surface replaced the native context: every buffer, texture and "
+           "program the application had built in it went with the old one (the pre-S4 teardown)";
+    EXPECT_EQ(DirectGLES::NativeContextCountForSession(0), 1u)
+        << "a surface switch left a second native context behind";
+
+    fixture.TearDown();
+}
+
 #endif
 
 int main(int argc, char** argv) {

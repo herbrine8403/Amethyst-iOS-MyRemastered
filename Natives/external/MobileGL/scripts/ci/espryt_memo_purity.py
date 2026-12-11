@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
+# MobileGL - scripts/ci/espryt_memo_purity.py
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Licensed under the GNU Lesser General Public License v3.0:
+#   https://www.gnu.org/licenses/gpl-3.0.txt
+#   https://www.gnu.org/licenses/lgpl-3.0.txt
+# SPDX-License-Identifier: LGPL-3.0-only
+# End of Source File Header
+
 """P3b/P4b Espryt memo re-keying, with explicit compatibility limits.
 
 P4a/P5f re-keyed the resolved-binding, sampler-pass, image-sweep and twin-registry
-memos onto {slot, gen} handles and applier serials. The legacy pointer-keyed arms
-were not deleted: they are the PULL build's only arms and G1 pins that build's
-.text, so they retire with the pull path itself (Config.h:395-399).
+memos onto {slot, gen} handles and applier serials. The legacy pointer-keyed arms lived
+behind MOBILEGL_PIPE_LEGACY_MEMOS until P13 W3b retired that macro with the pull build;
+TwinLookupMemo went with them, so it is no longer a family here.
 
-WHAT THE TWO GUARDS MEAN HERE IS A POLICY EXEMPTION, NOT AN ABSENCE, and the first
-version of this docstring got that wrong. MOBILEGL_PIPE_LEGACY_MEMOS defaults ON
-(CMakeLists.txt:43) and nothing in test.yml clears it, so a CI split build DOES
-compile the #if MOBILEGL_PIPE_LEGACY_MEMOS arms - TwinLookupMemo (DirectGLES.cpp:114)
-sits inside one and is compiled into every lane this repo runs. The rule is therefore
-"the legacy arm is ALLOWED to keep pointer keys", not "the split build never sees
-them". !MOBILEGL_BUILD_DISAGGREGATED is the genuinely-absent one.
-
-This gate does not pretend the pointer types disappeared; it rejects a frontend-pointer
-KEY outside those two exempted arms, inside the named memo families, and nothing else.
-It does not evaluate the preprocessor - it recognises the conditional spellings the
+SINCE P13 W3b THERE IS NO EXEMPTED ARM. The gate used to skip the `#if
+MOBILEGL_PIPE_LEGACY_MEMOS` arms and the `!MOBILEGL_BUILD_DISAGGREGATED` arms as policy
+exemptions; the first is gone from the tree, and the second is compiled into the library FCL
+embeds (the push monolith without MG_Remote), so it is shipped code and gets the same rule.
+The rule is now "no frontend-pointer KEY in any named memo family, in any build", and nothing
+else; the one allow-list entry below is a named, dated carve-out.
+It does not evaluate the preprocessor - it recognizes the conditional spellings the
 tree actually uses - and it does not look at DirectVulkan, whose own key inventory is
 P7 wave 2's.
 
@@ -32,10 +36,9 @@ from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCES = [
-    "MobileGL/MG_Backend/DirectGLES/DirectGLES.cpp",
-    "MobileGL/MG_Backend/DirectGLES/Managers.h",
-]
+# Every source of the Espryt backend: the memo families live in its .cpp files and headers.
+SOURCES = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "MobileGL/MG_Backend/DirectGLES").iterdir()
+                 if p.suffix in (".cpp", ".h", ".inc"))
 # The frontend object types a memo may not be keyed on. StateObject is the twin
 # registry's template parameter and is the ONLY spelling its map key ever has, so a
 # gate written in terms of the concrete names alone would read Managers.h and find
@@ -62,12 +65,11 @@ LIFETIME_KEY = r"GetLifetimeId\s*\(\s*\)"
 
 # THE MEMO FAMILIES THE PLAN ROW NAMES, each as the brace-matched body of its own
 # declaration. Scoping to the body rather than to the file is what keeps the gate from
-# firing on the hundreds of ordinary frontend pointers these two files legitimately
+# firing on the hundreds of ordinary frontend pointers these files legitimately
 # pass around.
 FAMILIES = [
     ("ResolvedTextureBindingMemo", r"struct\s+ResolvedTextureBindingMemo\s*\{"),
     ("UnitSamplerLookupMemo", r"struct\s+UnitSamplerLookupMemo\s*\{"),
-    ("TwinLookupMemo", r"class\s+TwinLookupMemo\s*\{"),
     ("SamplerPassMemo", r"struct\s+SamplerPassMemo\s*\{"),
     ("StateBackendObjectRegistry", r"class\s+StateBackendObjectRegistry\s*\{"),
 ]
@@ -76,11 +78,8 @@ IMAGE_SWEEP = r"^\s*static\s+.*\bg_imageSweep\w*"
 
 # ONE LINE PER ENTRY AND THE REASON IS THE ENTRY. A carve-out with no reason is how a
 # gate becomes a list of things that are allowed to be wrong.
-ALLOW = [
-    ("MobileGL/MG_Backend/DirectGLES/Managers.h", "using BackendMap",
-     "the legacy arm's map IS the pull build's only arm; deleting it moves pull .text and "
-     "fails G1's 0/0/0/0, so it retires with the pull path (P13), not here"),
-]
+# P13: the last entry (StateBackendObjectRegistry's non-slot `BackendMap`) went with the map itself.
+ALLOW = []
 # WHAT USED TO BE HERE, AND WHY IT IS NOT. Five more entries, and every one of them was a
 # carve-out for something no rule could have flagged in the first place:
 #   * two for `Array<SamplerImpl::BackendSamplerObject*...> rows` and
@@ -90,7 +89,7 @@ ALLOW = [
 #   * `const void* program` and `Uint64 programLifetimeId`, which no rule can consult -
 #     `void` is not in FRONTEND and neither line calls GetLifetimeId().
 # ResolvedTextureBindingMemo's type-erased monolith key is still there and still deliberate
-# (it is nulled under `byHandle`, DirectGLES.cpp:7369-7373, and the pull build needs it for
+# (it is nulled under `byHandle` in BindCurrentTextures, and the pull build needs it for
 # G1) - it simply never needed an exemption, and saying it did was misleading. The
 # allow-liveness check below is what stops this list growing that way again.
 
@@ -100,9 +99,15 @@ def code_only(source: str) -> str:
 
 
 def legacy_lines(code: str) -> set[int]:
-    """Line numbers (1-based) sitting in an arm a split build does not compile.
+    """Line numbers (1-based) sitting in an exempted arm. Since P13 W3b: none (see the module
+    docstring); kept as a function so the self-test can say so."""
+    return set()
 
-    NOT a preprocessor. It recognises `#if MOBILEGL_PIPE_LEGACY_MEMOS`,
+
+def _retired_legacy_lines(code: str) -> set[int]:
+    """The pre-W3b exemption, kept only for the self-test's record of what changed.
+
+    NOT a preprocessor. It recognizes `#if MOBILEGL_PIPE_LEGACY_MEMOS`,
     `#if !MOBILEGL_BUILD_DISAGGREGATED`, and the `#else` of
     `#if MOBILEGL_BUILD_DISAGGREGATED` - which is every spelling these two files use -
     and treats every other conditional as transparent."""
@@ -206,15 +211,24 @@ def violations(path: str, text: str) -> list[str]:
 
 
 def self_test() -> None:
-    gles = SOURCES[0]
-    managers = SOURCES[1]
+    gles = "MobileGL/MG_Backend/DirectGLES/DirectGLESBind.cpp"
+    managers = "MobileGL/MG_Backend/DirectGLES/Managers.h"
     controls = [
         (gles, "struct ResolvedTextureBindingMemo {\n"
                "    MG_State::GLState::ProgramObject* key = nullptr;\n};\n"),
         (gles, "struct UnitSamplerLookupMemo {\n"
                "    SamplerObject* frontend = nullptr;\n};\n"),
-        (gles, "class TwinLookupMemo {\n"
-               "    UnorderedMap<StateObject*, Slot> m_slots;\n};\n"),
+        # P13 W3b: the arms that used to be exempt are not any more.
+        (gles, "struct UnitSamplerLookupMemo {\n"
+               "#if MOBILEGL_PIPE_LEGACY_MEMOS\n"
+               "    SamplerObject* frontend = nullptr;\n"
+               "#endif\n};\n"),
+        (gles, "struct ResolvedTextureBindingMemo {\n"
+               "#if MOBILEGL_BUILD_DISAGGREGATED\n"
+               "    MG_Pipe::MGPipeHandle drawProgram{};\n"
+               "#else\n"
+               "    ProgramObject* program = nullptr;\n"
+               "#endif\n};\n"),
         (gles, "struct ResolvedTextureBindingMemo {\n"
                "    Uint64 id = program->GetLifetimeId();\n};\n"),
         (gles, "        static ITextureObject* g_imageSweepOwner = nullptr;\n"),
@@ -227,16 +241,10 @@ def self_test() -> None:
         assert violations(path, source), f"negative control did not turn red: {source!r}"
     # POSITIVE CONTROLS: each is a shape the tree deliberately keeps, and a gate that
     # reddened on them would be reverted within a day rather than fixed.
-    assert not violations(gles, "struct UnitSamplerLookupMemo {\n"
-                                "#if MOBILEGL_PIPE_LEGACY_MEMOS\n"
-                                "    SamplerObject* frontend = nullptr;\n"
-                                "#endif\n};\n"), "a LEGACY_MEMOS arm must stay green"
     assert not violations(gles, "struct ResolvedTextureBindingMemo {\n"
                                 "#if MOBILEGL_BUILD_DISAGGREGATED\n"
                                 "    MG_Pipe::MGPipeHandle drawProgram{};\n"
-                                "#else\n"
-                                "    ProgramObject* program = nullptr;\n"
-                                "#endif\n};\n"), "the #else of a DISAGGREGATED arm must stay green"
+                                "#endif\n};\n"), "a handle key must stay green in any arm"
     assert not violations(gles, "struct ResolvedTextureBindingMemo {\n"
                                 "    const void* program = nullptr;\n};\n"), \
         "the type-erased monolith key must stay green without needing an exemption"
@@ -272,14 +280,14 @@ def main() -> int:
     failures = [failure for name, text in sources.items() for failure in violations(name, text)]
 
     # STRUCTURAL CHECK 1: every family anchor found its declaration somewhere. Each family
-    # lives in exactly one of the two sources, so the test is over their union.
+    # lives in one of the sources, so the test is over their union.
     found_anywhere: set[str] = set()
     for text in sources.values():
         found_anywhere |= {name for name, _, _ in family_spans(code_only(text))}
     for name, anchor in FAMILIES:
         if name not in found_anywhere:
             failures.append(
-                f"{SOURCES[0]}:0: the anchor for {name} matched nothing in either source. It was "
+                f"MobileGL/MG_Backend/DirectGLES:0: the anchor for {name} matched nothing in any source. It was "
                 f"renamed, moved or reformatted, and this gate has silently stopped checking that "
                 f"family - every rule below still passes. Fix the anchor ({anchor!r}) or drop the "
                 f"family from FAMILIES with a reason.")
@@ -298,8 +306,7 @@ def main() -> int:
         print("\n".join(failures))
         return 1
     print(f"espryt memo key purity gate: PASS ({len(FAMILIES)} families anchored, "
-          f"{len(ALLOW)} allow-list entr(y/ies), all consulted; the legacy pointer-keyed arm "
-          f"behind MOBILEGL_PIPE_LEGACY_MEMOS is a policy exemption, not an absence)")
+          f"{len(ALLOW)} allow-list entr(y/ies), all consulted; no exempted arm since P13 W3b)")
     return 0
 
 

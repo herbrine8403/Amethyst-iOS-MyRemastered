@@ -6,30 +6,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
-// SEG_EVENT: the server -> client reverse channel. Owner: package s1.
-//
-// WHAT P5 OWES HERE AND NOTHING MORE (BRIEF R-12, and s1's brief): it must be
-// able to CARRY OnBufferWriteback, OnGpuWritten and OnSurfaceChanged. The other
-// seven MGPipeCallbacks members are off P5's reduced path, and THE OVERFLOW
-// POLICY IS P9's - what is here is the mechanism (a full ring latches
-// eventRingFull, a lossy post that is dropped counts in eventDropped) and not a
-// policy that decides between them.
-//
-// IT IS A SECOND RingControl, NOT A THIRD CURSOR SET. RingControl carries two
-// cursor triples (SEG_CMD and SEG_STAGE) and adding a third would resize the
-// shared page that Ring.h static_asserts at exactly 4096 bytes. So SEG_EVENT
-// gets its OWN control page at its own head and drives it with the Cmd cursor
-// set - the same RingProducer/RingConsumer code, in the opposite direction. The
-// two EVENT FLAGS still live in the SEG_CMD page, because that is where Ring.h
-// declares them and where the client's own waits already look.
-//
-// THE PAYLOAD SHAPES ARE FIXED-WIDTH AND LIVE HERE, not in MG_Pipe's headers.
-// Nothing under Transport/ may reach MobileGL/Includes.h (WireLog.h:9-24, and
-// the purity gate's `wire-header` probe), so MGPipeHandle / MGPRange /
-// MGPSurfaceInfo cannot be named in this file. The wire shapes below mirror them
-// field for field and the SESSIONS assert the two agree, which is the same
-// discipline the rest of the wire is held to: a wire struct is fixed-width, and
-// the conversion happens where the frontend types are legal.
+// SEG_EVENT: the server-to-client reverse channel for MGPipeCallbacks events; the overflow rules
+// (eventRingFull, eventDropped) are ARCHITECTURE.md §11.7. It has its own RingControl page,
+// driven with the Cmd cursor set by the same producer/consumer code in the opposite direction,
+// because a third cursor set would grow RingControl past its fixed 4 KiB page. The two event
+// flags stay in the SEG_CMD page, where Ring.h declares them. Nothing under Transport/ may
+// include MobileGL/Includes.h, so the payloads below are fixed-width mirrors of MGPipeHandle,
+// MGPRange and MGPSurfaceInfo, converted by the sessions where the frontend types are legal.
 
 #pragma once
 
@@ -50,16 +33,17 @@ namespace MobileGL::MG_Remote::Transport {
         kEventGpuWritten = 2,      // MGPipeCallbacks::OnGpuWritten
         kEventSurfaceChanged = 3,  // MGPipeCallbacks::OnSurfaceChanged
         kEventGlError = 4,         // PipeInputs::RecordError, posted by the server session
+        kEventFenceSignaled = 5,   // P10: a client fence the server saw signaled (CONTRACT-P10 §1)
     };
 
-    // The 8-byte {slot, gen} pair, mirrored (MGPipeHandles.h:54-65).
+    // The 8-byte {slot, gen} pair, mirrored (MGPipeHandle in MGPipeHandles.h).
     struct EventHandle {
         std::uint32_t Slot;
         std::uint32_t Gen;
     };
     static_assert(sizeof(EventHandle) == 8, "the handle is the 8-byte {slot, gen} pair");
 
-    // MGPRange, mirrored (MGPipeTypes.h:63-67).
+    // MGPRange, mirrored (MGPipeTypes.h).
     struct EventRange {
         std::uint64_t Offset;
         std::uint64_t Size;
@@ -72,12 +56,20 @@ namespace MobileGL::MG_Remote::Transport {
     // makes "the destination is the client's shadow" (contract table 1 row 22)
     // reachable without a second segment. `Size` is therefore the record's own
     // tail length and is cross-checked against it.
+    //
+    // `ProducedAtSeq` is the SEG_CMD seq of the record whose apply posted the
+    // writeback (the record count the server had applied, when it was posted
+    // between records). Writebacks a client did not ask for - a transform
+    // feedback capture closing - drain whenever the client next waits, which
+    // can be after it has marked the same buffer written by a later record; the
+    // seq is what lets it tell an old writeback from the answer to its own.
     struct EventBufferWritebackHead {
         EventHandle Resource;
-        std::uint64_t Offset; // destination offset inside the resource
-        std::uint64_t Size;   // inline byte count that follows
+        std::uint64_t Offset;        // destination offset inside the resource
+        std::uint64_t Size;          // inline byte count that follows
+        std::uint64_t ProducedAtSeq; // SEG_CMD seq the bytes are current as of
     };
-    static_assert(sizeof(EventBufferWritebackHead) == 24, "wire shape");
+    static_assert(sizeof(EventBufferWritebackHead) == 32, "wire shape");
 
     // OnGpuWritten(res, rangeCount, ranges). EventRange[RangeCount] follows.
     struct EventGpuWrittenHead {
@@ -87,7 +79,7 @@ namespace MobileGL::MG_Remote::Transport {
     };
     static_assert(sizeof(EventGpuWrittenHead) == 16, "wire shape");
 
-    // OnSurfaceChanged(const MGPSurfaceInfo*), mirrored (MGPipeTypes.h:1394-1401).
+    // OnSurfaceChanged(const MGPSurfaceInfo*), mirrored (MGPipeTypes.h).
     struct EventSurfaceChangedHead {
         std::uint32_t Width;
         std::uint32_t Height;
@@ -110,6 +102,14 @@ namespace MobileGL::MG_Remote::Transport {
         std::uint32_t MessageBytes; // strlen + 1, the NUL included
     };
     static_assert(sizeof(EventGlErrorHead) == 8, "wire shape");
+    // P10 (CONTRACT-P10.md §1): the fence the server's apply thread found signaled, once per
+    // fence. The client keeps the answer and gives it to every later glClientWaitSync /
+    // glGetSynciv(GL_SYNC_STATUS) on that fence without a round trip.
+    struct EventFenceSignaledHead {
+        EventHandle Fence;
+    };
+    static_assert(sizeof(EventFenceSignaledHead) == 8, "wire shape");
+
     inline constexpr std::uint32_t kEventGlErrorMaxMessageBytes = 1024;
     static_assert(kEventGlErrorMaxMessageBytes == 1024,
                   "CONTRACT-P5C §1 caps an inline GL-error message at 1024 bytes, NUL included");
@@ -122,10 +122,8 @@ namespace MobileGL::MG_Remote::Transport {
         // `eventControl` is SEG_EVENT's own control page; `cmdControl` is the
         // SEG_CMD page, because Ring.h declares eventRingFull / eventDropped
         // there and the client's waits already look at it.
-        EventRingProducer(RingControl* eventControl, RingControl* cmdControl, void* base,
-                          std::uint64_t capacityBytes)
-            : m_cmdControl(cmdControl),
-              m_producer(eventControl, base, capacityBytes, RingCursorSet::Cmd) {}
+        EventRingProducer(RingControl* eventControl, RingControl* cmdControl, void* base, std::uint64_t capacityBytes)
+            : m_cmdControl(cmdControl), m_producer(eventControl, base, capacityBytes, RingCursorSet::Cmd) {}
 
         bool Valid() const { return m_producer.Valid() && m_cmdControl != nullptr; }
 
@@ -135,7 +133,7 @@ namespace MobileGL::MG_Remote::Transport {
         void* Reserve(EventKind kind, std::uint64_t payloadBytes) {
             void* slot = m_producer.Reserve(static_cast<std::uint16_t>(kind), kRecNone, payloadBytes);
             if (slot == nullptr && m_cmdControl != nullptr) {
-                // "SEG_EVENT full, server stopped applying" - Ring.h:123. Latched
+                // "SEG_EVENT full, server stopped applying" - RingControl::eventRingFull in Ring.h. Latched
                 // here, cleared by the consumer once it has drained.
                 m_cmdControl->eventRingFull.store(1, std::memory_order_release);
             }
@@ -170,17 +168,14 @@ namespace MobileGL::MG_Remote::Transport {
     public:
         EventRingConsumer() = default;
 
-        EventRingConsumer(RingControl* eventControl, RingControl* cmdControl, void* base,
-                          std::uint64_t capacityBytes, const void* segmentBase)
-            : m_cmdControl(cmdControl),
-              m_consumer(eventControl, base, capacityBytes, RingCursorSet::Cmd),
+        EventRingConsumer(RingControl* eventControl, RingControl* cmdControl, void* base, std::uint64_t capacityBytes,
+                          const void* segmentBase)
+            : m_cmdControl(cmdControl), m_consumer(eventControl, base, capacityBytes, RingCursorSet::Cmd),
               m_segmentBase(static_cast<const std::uint8_t*>(segmentBase)) {}
 
         bool Valid() const { return m_consumer.Valid() && m_cmdControl != nullptr; }
 
-        bool Pop(RingRecordView& out, bool* outCorrupt = nullptr) {
-            return m_consumer.Pop(out, outCorrupt);
-        }
+        bool Pop(RingRecordView& out, bool* outCorrupt = nullptr) { return m_consumer.Pop(out, outCorrupt); }
 
         // Release the bytes and clear the full latch. Only after the caller has
         // finished with every payload pointer it popped: a writeback's bytes live
@@ -197,8 +192,7 @@ namespace MobileGL::MG_Remote::Transport {
                 // the forward direction's publish-then-ring order exists to prevent. The
                 // exchange is what makes the ring one-shot: only the drain that actually found
                 // the flag up rings, so a steady stream of drains costs one relaxed RMW.
-                const bool wasFull =
-                    m_cmdControl->eventRingFull.exchange(0, std::memory_order_acq_rel) != 0;
+                const bool wasFull = m_cmdControl->eventRingFull.exchange(0, std::memory_order_acq_rel) != 0;
                 if (wasFull && m_serverBell != nullptr) {
                     NotifyIfParked(*m_serverBell, m_cmdControl->consumerParked);
                 }
@@ -215,18 +209,14 @@ namespace MobileGL::MG_Remote::Transport {
         // OnBufferWriteback MGPBlobRef must carry (Seg = kSegEvent, Offset =
         // this, Size = the head's Size). Never a host address - R-2's rule B.
         std::uint64_t OffsetInSegment(const void* payload) const {
-            return static_cast<std::uint64_t>(static_cast<const std::uint8_t*>(payload) -
-                                              m_segmentBase);
+            return static_cast<std::uint64_t>(static_cast<const std::uint8_t*>(payload) - m_segmentBase);
         }
 
         std::uint64_t DroppedEvents() const {
-            return m_cmdControl == nullptr
-                       ? 0
-                       : m_cmdControl->eventDropped.load(std::memory_order_relaxed);
+            return m_cmdControl == nullptr ? 0 : m_cmdControl->eventDropped.load(std::memory_order_relaxed);
         }
         bool RingIsFull() const {
-            return m_cmdControl != nullptr &&
-                   m_cmdControl->eventRingFull.load(std::memory_order_acquire) != 0;
+            return m_cmdControl != nullptr && m_cmdControl->eventRingFull.load(std::memory_order_acquire) != 0;
         }
 
         RingConsumer& Ring() { return m_consumer; }

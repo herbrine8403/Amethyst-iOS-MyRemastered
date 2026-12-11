@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+# MobileGL - tools/device_bench/p6/render_ab.py
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Licensed under the GNU Lesser General Public License v3.0:
+#   https://www.gnu.org/licenses/gpl-3.0.txt
+#   https://www.gnu.org/licenses/lgpl-3.0.txt
+# SPDX-License-Identifier: LGPL-3.0-only
+# End of Source File Header
+
 """Renders an ab_session.py session into the markdown tables the report needs.
 
 Separate from the runner on purpose: the runner's job is to COLLECT, and a renderer that is reading
@@ -41,7 +49,7 @@ def steady_state_cpu(arm):
     `tailFrames`:
 
       - `medianFrameCpuMs` / `p95FrameCpuMs`: the client thread's own `clock_gettime(CLOCK_THREAD_
-        CPUTIME_ID)` deltas per frame, summarised over the tail. Host-side per-frame sampling cannot
+        CPUTIME_ID)` deltas per frame, summarized over the tail. Host-side per-frame sampling cannot
         reproduce this - a 0.5 s poll interval cannot resolve an 8 ms frame - and it is the primary
         metric (MEASUREMENTS.md section 9).
       - `medianFrameMs` / `p95FrameMs`: wall time per frame, which is what the frame budget is.
@@ -232,7 +240,7 @@ def main():
     # --- headline: frame time and per-thread CPU ------------------------------------------------
     lines.append("### Frame time and per-thread CPU (best of N)")
     lines.append("")
-    lines.append("The `frame cpu` column is the CLIENT thread's own per-frame CPU clock, summarised by the")
+    lines.append("The `frame cpu` column is the CLIENT thread's own per-frame CPU clock, summarized by the")
     lines.append("device over the trailing `tailFrames` - the primary metric (MEASUREMENTS.md section 9).")
     lines.append("`client total` / `server total` are the sampler's per-role CPU TOTALS over that repeat,")
     lines.append("which includes the one-off shader bring-up frame; they are not per-frame rates. See")

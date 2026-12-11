@@ -33,7 +33,7 @@
 //        must see it too.
 //   M-A  Nothing produced kMGPipeBindSampler / kMGPipeBindShaderImage, so ImageBindableHint was
 //        dead: the applier never saw a texture become image-bound, the metadata respecify
-//        (ID-18 M4) had no live trigger, and the remint pull the hint exists to prevent was
+//        (ID-18 M4) had no live trigger, and the re-mint the hint exists to prevent was
 //        neither prevented nor counted. The case here reads the applier's record around a
 //        glBindImageTexture: the hint arrives as a metadata update that keeps the pending upload
 //        standing beside it, and the picture after the transition is the texels that upload
@@ -117,8 +117,7 @@ void main() { oColor = texture(uTex, vUv); }
                 // The "other" texture: a complete, single-level white texture, so a draw that
                 // samples it is a verb the texture under test is not reached by.
                 m_other = MakeLevel0(255, 255, 255, /*maxLevel=*/0);
-                while (glGetError() != GL_NO_ERROR) {
-                }
+                while (glGetError() != GL_NO_ERROR) {}
             }
 
             void TearDown() override {
@@ -132,8 +131,7 @@ void main() { oColor = texture(uTex, vUv); }
                 if (m_vao != 0) glDeleteVertexArrays(1, &m_vao);
                 if (m_quadBuffer != 0) glDeleteBuffers(1, &m_quadBuffer);
                 if (m_program != 0) glDeleteProgram(m_program);
-                while (glGetError() != GL_NO_ERROR) {
-                }
+                while (glGetError() != GL_NO_ERROR) {}
             }
 
             // The C-1 and M-A pictures are about Espryt's consumption of the texture records;
@@ -156,7 +154,7 @@ void main() { oColor = texture(uTex, vUv); }
                 return texels;
             }
 
-            // A 4x4 level 0 of one colour, NEAREST_MIPMAP_NEAREST with the level range clamped
+            // A 4x4 level 0 of one color, NEAREST_MIPMAP_NEAREST with the level range clamped
             // to `maxLevel`, so a single-level texture is complete and a chain is complete once
             // its levels exist.
             static GLuint MakeLevel0(std::uint8_t r, std::uint8_t g, std::uint8_t b, int maxLevel, int size = 4) {
@@ -211,8 +209,33 @@ void main() { oColor = texture(uTex, vUv); }
                 const int cx = image.Width() / 2;
                 const int cy = image.Height() / 2;
                 std::cout << "[ P4aFinalFix ] case=" << caseName << " backend=" << Gl().BackendName()
-                          << " MOBILEGL_PIPE_PUSH=" << (mask ? mask : "(unset)") << " centre=" << image.At(cx, cy)
+                          << " MOBILEGL_PIPE_PUSH=" << (mask ? mask : "(unset)") << " center=" << image.At(cx, cy)
                           << " (" << image.ColorName(cx, cy) << ")" << std::endl;
+            }
+
+            // A REAL BOUNDARY BEFORE ANY WHITE-BOX READ OF THE APPLIER (P12).
+            //
+            // The reads below (RecordIsReadable and its callers) read state that lives in the
+            // APPLIER, and the records they assert about are the mask moves a sticky-bit change
+            // produces - `resource_respecify` rows. P12 made that row FIRE-AND-FORGET for a texture
+            // whose existence is already confirmed (PipeRoute.h's
+            // MGPipeResourceRespecifyWantsItsReply: the answer only ever said "the applier holds a
+            // record for this handle", which the client's own publication latch already answers), so
+            // the client no longer waits, and a read taken immediately after the setter now races
+            // the apply thread. MEASURED: DirectGLES.P4aFinalFixScenario's DSA case red with
+            // `Serial` 7 vs 7 and the RENDER_TARGET bit clear, twice in a row, on the inproc arm -
+            // and it is exactly the failure the CtWireScenario death gates had, from the same cause.
+            //
+            // A READBACK IS THE BOUNDARY THAT HOLDS ON EVERY ARM: ReadPixels is
+            // kReplySlot|kWaitReply, the client blocks on its answer, and an answer is posted only
+            // after its record has been APPLIED - so every record published before it, the mask move
+            // included, is applied too. (The harness's applied-seq fence would be the other choice
+            // and it is right for inproc only; it times out on the spawn/tcp arms, which this file
+            // has no registrations on today but may grow.)
+            void FenceTheApplierRead() {
+                GLubyte fencePixel[4]{};
+                glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, fencePixel);
+                ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR)) << "the applier-read fence left a GL error behind";
             }
 
             // The white-box gate of the M-A case: true when the applier holds a record for the
@@ -423,7 +446,7 @@ void main() { oColor = texture(uTex, vUv); }
 
         // A sampler object bound to the unit the draw samples through, deleted while bound: GL
         // unbinds it from every unit at glDeleteSamplers, and the texture's own parameters apply
-        // again. Both draws must be the texture's colour.
+        // again. Both draws must be the texture's color.
         TEST_F(P4aFinalFixScenario, ASamplerObjectDeletedWhileBoundLeavesTheNextDrawIntact) {
             if (!Ready()) return;
             const GLuint texture = MakeLevel0(255, 0, 0, /*maxLevel=*/0);
@@ -504,16 +527,18 @@ void main() { oColor = texture(uTex, vUv); }
             if (IsSkipped()) return;
             GLint maxImageUnits = 0;
             glGetIntegerv(GL_MAX_IMAGE_UNITS, &maxImageUnits);
-            while (glGetError() != GL_NO_ERROR) {
-            }
+            while (glGetError() != GL_NO_ERROR) {}
             if (maxImageUnits < 1) {
                 GTEST_SKIP() << "no image units";
                 return;
             }
 
-            // THE NUMBER ROADMAP OPEN QUESTION 2 ASKS FOR: a texture Espryt allocated BEFORE the
-            // hint reached it is re-minted image-bindable at the bind and its levels replayed
-            // from the client's shadow - one remint pull, counted. Arming the counter here is
+            // THE NUMBER ROADMAP OPEN QUESTION 2 ASKS FOR, on a texture Espryt allocated BEFORE the
+            // hint reached it. An immutable RGBA8 allocation is already what an image unit needs,
+            // so neither arm re-mints it and the counter does not move: the server has kept it
+            // since P9 W2, and the monolith re-mint has had the same keep path since dev's
+            // 568090f0 (merged in P11 M), where it used to re-mint from the shadow and count one.
+            // A counted re-mint is TextureRemintPullScenario's A and H. Arming the counter here is
             // what makes it readable without a stats-enabled lane.
             unsigned long long pullsBefore = 0;
             const bool pullsReadable = PeekPipeStatsTextureRemintPulls(&pullsBefore);
@@ -554,15 +579,15 @@ void main() { oColor = texture(uTex, vUv); }
 
             // THE TRANSITION. An immutable texture has no storage-defining respecify left, so the
             // hint can only arrive as a metadata update (ID-18 M4). Espryt syncs the texture
-            // eagerly inside glBindImageTexture and the widening re-mints its storage, replaying
-            // every defined level from the shadow (the remint pull the counter below counts), so
-            // the standing upload is consumed by that regeneration here and the picture that
-            // follows is blue whatever the metadata respecify did to the record - the KEPT
-            // property is proved further down, on a texture no remint stands in front of.
+            // eagerly inside glBindImageTexture and KEEPS the allocation (above), so the standing
+            // upload is consumed by the kept storage's own sync and the picture that follows is
+            // blue - the KEPT property of the record is proved further down, on a texture that is
+            // image-bindable already.
             (void)uploadsBeforeBind;
             (void)uploadsReadable;
             glBindImageTexture(0, texture, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
             ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR));
+            FenceTheApplierRead();
             if (readable) {
                 ASSERT_TRUE(PeekPipeTextureResourceRecord(texture, &record));
                 EXPECT_EQ(record.ImageBindableHint, 1u)
@@ -581,14 +606,10 @@ void main() { oColor = texture(uTex, vUv); }
                 const auto runtime = PeekSplitRuntime();
                 if (runtime.transportResolved && runtime.transportName == "inproc") {
                     ASSERT_TRUE(runtime.sessionActive);
-                    EXPECT_EQ(pullsAfter, pullsBefore)
-                        << "the server must preserve this already immutable RGBA8 allocation; "
-                           "image binding needs no remint pull";
-                } else {
-                    EXPECT_EQ(pullsAfter, pullsBefore + 1)
-                        << "the monolith re-mint of a texture allocated before its hint was not counted "
-                           "as a remint pull (trp= on the stats line is ROADMAP open question 2's number)";
                 }
+                EXPECT_EQ(pullsAfter, pullsBefore)
+                    << "an already immutable RGBA8 allocation must be kept on every arm; image binding "
+                       "needs no re-mint (trp= on the stats line is ROADMAP open question 2's number)";
             }
 
             // THE PREVENTION HALF, measured the other way round: a texture whose hint arrives at
@@ -637,6 +658,7 @@ void main() { oColor = texture(uTex, vUv); }
             glCreateFramebuffers(1, &namedFbo);
             glNamedFramebufferTexture(namedFbo, GL_COLOR_ATTACHMENT0, early, 0);
             ASSERT_EQ(FirstGLError(), GLenum(GL_NO_ERROR));
+            FenceTheApplierRead();
             if (earlyReadable) {
                 ASSERT_TRUE(PeekPipeTextureResourceRecord(early, &earlyRecord));
                 EXPECT_NE(earlyRecord.BindMask & (1u << 7), 0u)

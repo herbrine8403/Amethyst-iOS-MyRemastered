@@ -1,8 +1,17 @@
 #!/usr/bin/env python3
+# MobileGL - scripts/ci/junit_tally.py
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Licensed under the GNU Lesser General Public License v3.0:
+#   https://www.gnu.org/licenses/gpl-3.0.txt
+#   https://www.gnu.org/licenses/lgpl-3.0.txt
+# SPDX-License-Identifier: LGPL-3.0-only
+# End of Source File Header
+
 """Tally a ctest --output-junit file as "passed failed skipped".
 
-Split out of .github/workflows/test.yml's negative-control step so that the workflow, the local
-gate and the control smoke test all count a run the same way.
+Split out of .github/workflows/test.yml's split negative-control step (since retired) so that
+every caller counts a run the same way: the split, spawn, TCP, verify and dual-block lane steps,
+the split lane's fallback, and scripts/ci/dualblock_negative_control.sh.
 
 WHY THIS EXISTS AT ALL (ID-46 finding 8, second half). The counter this replaces lived inline in
 the workflow and counted a case as having "run" when it was merely not <skipped/>:
@@ -64,7 +73,7 @@ def _list_property(test, name):
 
 def tcp_lock_violations(document):
     """Entries of a ctest --show-only=json-v1 document that reach the loopback TCP supervisor -
-    FIXTURES_REQUIRED names mobilegl-tcp, or the entry is labelled exactly integration-tcp - and do
+    FIXTURES_REQUIRED names mobilegl-tcp, or the entry is labeled exactly integration-tcp - and do
     not hold RESOURCE_LOCK mobilegl-tcp. Sorted names; empty when the registration is sound."""
     bad = []
     for test in document.get('tests', []):
@@ -112,7 +121,7 @@ def require_entries_passed(path, names):
 
     `TcpLane.SupervisorProtocolControls` is registered with SKIP_RETURN_CODE 77 because the
     script it runs needs flatc, which is deliberately not in the build graph. That is the right
-    behaviour for a developer who has not built one; it is the wrong behaviour for CI, where the
+    behavior for a developer who has not built one; it is the wrong behavior for CI, where the
     lane's whole job is to run the supervisor's protocol controls and "skipped" is
     indistinguishable from the three commits the entry did not exist. The workflow builds flatc
     and then names the entry here, so a CI run in which the tool went missing reds by name
@@ -133,6 +142,30 @@ def require_entries_passed(path, names):
         state = seen.get(name, 'absent')
         if state != 'passed':
             raise ValueError(f'{name}: required to pass, was {state}')
+
+
+class SelectionError(ValueError):
+    """The JUnit does not hold each selected name exactly once."""
+
+
+def write_selected(path, discovery, out):
+    """Write the testcases of `path` whose names a ctest --show-only=json-v1 document lists, each
+    exactly once, as a JUnit of their own: the run of one label carved out of a run of a wider one."""
+    wanted = [test['name'] for test in json.loads(Path(discovery).read_text()).get('tests', [])]
+    if not wanted or len(wanted) != len(set(wanted)):
+        raise SelectionError(f'{discovery}: the selection is empty or names an entry twice')
+    by_name = {}
+    for case in ET.parse(path).getroot().iter('testcase'):
+        by_name.setdefault(case.get('name'), []).append(case)
+    missing = [name for name in wanted if len(by_name.get(name, [])) == 0]
+    twice = [name for name in wanted if len(by_name.get(name, [])) > 1]
+    if missing or twice:
+        raise SelectionError(f'{len(missing)} selected name(s) missing from {path} (e.g. {missing[:3]}), '
+                             f'{len(twice)} reported more than once (e.g. {twice[:3]})')
+    suite = ET.Element('testsuite', name=Path(out).stem, tests=str(len(wanted)))
+    for name in wanted:
+        suite.append(by_name[name][0])
+    ET.ElementTree(suite).write(out, encoding='UTF-8', xml_declaration=True)
 
 
 def tally(path, prefix=None):
@@ -162,7 +195,24 @@ def main():
                         help='Additionally prove actual run-ahead, without fallback or demotion, on each TCP case')
     parser.add_argument('--require-entry-passed', action='append', default=[], metavar='NAME',
                         help='This ctest entry must be present and passed; a SKIP fails (repeatable)')
+    parser.add_argument('--select-from', metavar='JSON',
+                        help='ctest --show-only=json-v1 output; with --write-selected, keep only its entries')
+    parser.add_argument('--write-selected', metavar='XML',
+                        help='write the selected testcases as their own JUnit and tally that; exit 3 when '
+                             'a selected name is missing or reported twice')
     args = parser.parse_args()
+    if bool(args.select_from) != bool(args.write_selected):
+        parser.error('--select-from and --write-selected go together')
+    if args.write_selected:
+        try:
+            write_selected(args.junit, args.select_from, args.write_selected)
+        except SelectionError as exc:
+            print(f'junit_tally: {exc}', file=sys.stderr)
+            return 3
+        except Exception as exc:  # a malformed file is not "zero of everything"
+            print(f"junit_tally: cannot prove {args.junit}: {exc}", file=sys.stderr)
+            return 1
+        args.junit = args.write_selected
     if args.prefix in ('DirectGLES.Tcp.', 'DirectGLES.TcpDevice.') and not args.discovery:
         parser.error('TCP arm proof requires --discovery to locate each private role log')
     if args.require_run_ahead and args.prefix not in ('DirectGLES.Tcp.', 'DirectGLES.TcpDevice.'):

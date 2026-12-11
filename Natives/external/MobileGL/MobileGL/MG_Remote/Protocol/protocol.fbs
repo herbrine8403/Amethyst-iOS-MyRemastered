@@ -17,7 +17,7 @@
 //   - the hot path -> FlatBuffers *structs* (fixed layout, no vtable, no
 //     offset indirection) written straight into the SEG_CMD ring. Those
 //     records are generated from MG_Pipe/PipeCalls.def and are deliberately
-//     NOT in this schema yet: the call catalogue is a separate P0 deliverable
+//     NOT in this schema yet: the call catalog is a separate P0 deliverable
 //     and record numbering must never churn.
 //
 // Regeneration: scripts/gen_protocol.py (flatc is NOT part of the default
@@ -69,6 +69,15 @@ table LinkTerms {
   cmdWindowBytes: ulong;
   stageWindowBytes: ulong;
   eventWindowBytes: ulong;
+  // P11 B2 (MG_Remote/CONTRACT-P11.md B2), appended. In the Hello: the persistent-map adoption
+  // tier the client ASKS for - 0 = T0 (it allocates each adopted store as an AHardwareBuffer and
+  // hands it over the aux socket), 0x80 = T0 by DEFAULT (the client's knob is unset: the same T0,
+  // but the server names a refusal only at debug level), 2 = T2 (emulate: shadow + push). 1 (T1)
+  // is closed and never sent; a stream plane always asks 2. In the Welcome: the server's echo of the ask it
+  // recorded. It is not the tier: T0 needs the server's POST self-test, which runs at the first
+  // native bind (the GPU context does not exist yet), and is published as kCapAdoptT0 in the
+  // CapsSnapshot that bind republishes. Absent (an older peer) reads 2.
+  adoptTier: ubyte = 2;
 }
 
 enum RefuseCode : uint {
@@ -142,6 +151,19 @@ table DataBind {
   nonce: [ubyte];
 }
 
+// P11 PAIR. The FIRST frame on each of the two connections a socket client opens with
+// SocketTransport::ConnectTo - control, then aux (the SCM_RIGHTS socket; the data connection on a
+// tcp:// ConnectTo) - and on control the only frame before the Hello. `nonce` is 128 bits from the
+// client's CSPRNG, the same on both; `aux` says which of the two this connection is. The server
+// holds every accepted connection until it has presented this and pairs the two halves by the
+// nonce, never by arrival order (Server/PairAcceptor.h): a stray connection, or a second client
+// connecting at the same moment, cannot become half of this client's session. A control connection
+// whose first frame is a Hello is a peer from before this message and is refused by name.
+table PairBind {
+  nonce: [ubyte];
+  aux: bool;
+}
+
 // ---------------------------------------------------------------------------
 // Capabilities
 // ---------------------------------------------------------------------------
@@ -159,7 +181,7 @@ table DataBind {
 //   tableSlotMask - GLFunctionsTable has SIXTY-NINE function-pointer slots
 //     (BackendObject.h:117-292) and a ulong is 64 bits, so the field could never
 //     address the table its own comment named; and ARCHITECTURE.md:114 already
-//     retired "is this table slot null" as the capability probe in favour of
+//     retired "is this table slot null" as the capability probe in favor of
 //     CallMask, so keeping it would re-introduce exactly what replaced it.
 //   prefersCpuXfbPrimitiveAccounting - answered by kCapCpuXfbPrimitiveAccounting
 //     in `callMask` below.
@@ -234,6 +256,25 @@ enum SurfaceOpKind : ubyte {
   // (Client/BackendObject_Remote.cpp). Without the tag the codec refused it by
   // name and every spawned eglMakeCurrent failed with InprocOnlyOpOnTheWire.
   InitCapabilities = 11,
+  // P14 S1 (docs/Disaggregated/design/11-state-ownership.md). THE EGL CONTEXT LIFECYCLE, as two
+  // more ops on the same frame the nine surface ops ride - the shape §"wire changes" 2 prescribes,
+  // and deliberately NOT two new CtrlMsg tables: a context is created, destroyed and made current
+  // by the SAME caller on the SAME thread as a surface, through the same blocking frame channel,
+  // and a second channel would only be a second place for the two orderings to disagree.
+  //
+  //   CreateContext  `context` is the clientContextToken EGLState minted, `shareGroupToken` the
+  //                  group it was derived into (the sharing context's group, or a fresh one),
+  //                  `contextFlags` the frame's reserved extension word (0 today). `display` and
+  //                  `surface` are 0: a context is display-scoped in EGL but the server's display
+  //                  is the session's own, so nothing is named.
+  //   DestroyContext `context` is the token to drop. The server forgets it and, if it was the
+  //                  bound one, unbinds it.
+  //
+  // Both are answered by the ordinary SurfaceReply (ok, plus the refusal enum) - S1 creates a
+  // PLACEHOLDER runtime (token, share group, flags) and no native context, so there is nothing
+  // for the reply to carry that a Bool does not say already.
+  CreateContext = 12,
+  DestroyContext = 13,
 }
 
 enum WindowKind : ubyte {
@@ -281,6 +322,12 @@ table SurfaceOp {
   // ("no surface" / "no context") for every other op and for a ReleaseCurrent.
   readSurface: ulong;
   context: ulong;
+  // P14 S1, appended (a FlatBuffers table field's id IS its vtable slot - append only). The two
+  // values CreateContext carries beyond the token itself: the share group the new context was
+  // derived into, and a reserved flags word so a later context attribute (a profile, a robustness
+  // ask) has a slot to land in without moving the fields beside it. 0 on every other op.
+  shareGroupToken: ulong;
+  contextFlags: uint;
 }
 
 table SurfaceReply {
@@ -401,6 +448,7 @@ union CtrlMsg {
   LogFlush,
   DataBind,
   SurfaceProgress,
+  PairBind,
 }
 
 table CtrlEnvelope {

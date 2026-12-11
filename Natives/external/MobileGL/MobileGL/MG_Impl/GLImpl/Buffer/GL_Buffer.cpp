@@ -13,6 +13,7 @@
 #include <MG_Util/Converters/GLToMG/TextureEnumConverter.h>
 #include <MG_Util/Metrics/TextureMetrics.h>
 #include <Config.h>
+#include <MG_Backend/BackendObject.h>
 #include <MG_State/GLState/Core.h>
 #include <MG_State/GLState/ErrorState/Error.h>
 #include <MG_Util/Converters/GLToStr/GLEnumConverter.h>
@@ -138,15 +139,14 @@ namespace MobileGL::MG_Impl::GLImpl {
                 return 0;
             }
 
-            const TextureInternalFormat internal =
-                MG_Util::ConvertGLEnumToTextureInternalFormat(internalformat);
+            const TextureInternalFormat internal = MG_Util::ConvertGLEnumToTextureInternalFormat(internalformat);
             const SizeT elementSize = MG_Util::GetSizedInternalFormatSizeInBytes(internal);
             if (elementSize == 0) {
                 MG_State::pGLContext->RecordError(
                     ErrorCode::InvalidEnum,
-                    MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", GetBufferOpName(op),
-                                                 std::format("internalformat 0x{:X} has no known element size.",
-                                                             internalformat)));
+                    MakeUnique<GenericErrorInfo>(
+                        "MG_Impl/GLImpl", GetBufferOpName(op),
+                        std::format("internalformat 0x{:X} has no known element size.", internalformat)));
                 return 0;
             }
 
@@ -157,9 +157,8 @@ namespace MobileGL::MG_Impl::GLImpl {
                                       GLsizeiptr size, SizeT patternSize, BufferOp op) {
             if (offset < 0 || size < 0) {
                 MG_State::pGLContext->RecordError(
-                    ErrorCode::InvalidValue,
-                    MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", GetBufferOpName(op),
-                                                 "Offset and size must be non-negative."));
+                    ErrorCode::InvalidValue, MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", GetBufferOpName(op),
+                                                                          "Offset and size must be non-negative."));
                 return false;
             }
 
@@ -173,26 +172,30 @@ namespace MobileGL::MG_Impl::GLImpl {
             }
 
             if (static_cast<SizeT>(offset) + static_cast<SizeT>(size) > bufferObject->GetSize()) {
-                MG_State::pGLContext->RecordError(
-                    ErrorCode::InvalidValue,
-                    MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", GetBufferOpName(op),
-                                                 "Offset and size exceed buffer size."));
+                MG_State::pGLContext->RecordError(ErrorCode::InvalidValue,
+                                                  MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", GetBufferOpName(op),
+                                                                               "Offset and size exceed buffer size."));
                 return false;
             }
 
-            if (bufferObject->IsMapped() && !(bufferObject->GetMappingAccess() & BufferMappingAccessBit::Persistent)) {
+            const SizeT clearStart = static_cast<SizeT>(offset);
+            const SizeT clearSize = static_cast<SizeT>(size);
+            const Range1D mappedRange = bufferObject->GetMappedRange();
+            if (clearSize != 0 && bufferObject->IsMapped() &&
+                !(bufferObject->GetMappingAccess() & BufferMappingAccessBit::Persistent) &&
+                clearStart < mappedRange.end && clearStart + clearSize > mappedRange.start) {
                 MG_State::pGLContext->RecordError(
                     ErrorCode::InvalidOperation,
                     MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", GetBufferOpName(op),
-                                                 "Cannot clear a non-persistently mapped buffer object."));
+                                                 "Clear range overlaps a non-persistently mapped range."));
                 return false;
             }
 
             return true;
         }
 
-        Bool BuildClearPattern(GLenum internalformat, GLenum format, GLenum type, const void* data,
-                               SizeT patternSize, BufferOp op, Vector<Uint8>& pattern) {
+        Bool BuildClearPattern(GLenum internalformat, GLenum format, GLenum type, const void* data, SizeT patternSize,
+                               BufferOp op, Vector<Uint8>& pattern) {
             const TextureInternalFormat internal = MG_Util::ConvertGLEnumToTextureInternalFormat(internalformat);
             const TextureInputFormat inputFormat = MG_Util::ConvertGLEnumToTextureInputFormat(format);
             const TexturePixelDataType inputType = MG_Util::ConvertGLEnumToTexturePixelDataType(type);
@@ -212,8 +215,8 @@ namespace MobileGL::MG_Impl::GLImpl {
                 inputPixel = zeroInput.data();
             }
 
-            if (!MG_Util::PixelStoreProcessor::ConvertOnePixelToInternal(
-                    internal, inputFormat, inputType, inputPixel, pattern)) {
+            if (!MG_Util::PixelStoreProcessor::ConvertOnePixelToInternal(internal, inputFormat, inputType, inputPixel,
+                                                                         pattern)) {
                 MG_State::pGLContext->RecordError(
                     ErrorCode::InvalidValue,
                     MakeUnique<GenericErrorInfo>(
@@ -233,8 +236,8 @@ namespace MobileGL::MG_Impl::GLImpl {
         }
 
         void ClearBufferRange_State(const SharedPtr<MG_State::GLState::BufferObject>& bufferObject,
-                                    GLenum internalformat, GLintptr offset, GLsizeiptr size,
-                                    GLenum format, GLenum type, const void* data, BufferOp op) {
+                                    GLenum internalformat, GLintptr offset, GLsizeiptr size, GLenum format, GLenum type,
+                                    const void* data, BufferOp op) {
             const SizeT patternSize = GetClearPatternSize(internalformat, format, type, op);
             if (patternSize == 0) return;
             if (!ValidateBufferClearRange(bufferObject, offset, size, patternSize, op)) return;
@@ -270,11 +273,7 @@ namespace MobileGL::MG_Impl::GLImpl {
         }
 
         SharedPtr<MG_State::GLState::BufferObject> GetNamedBufferObject(GLuint buffer, BufferOp op) {
-            if (!BufferImpl::ValidateBufferName(buffer, false)) return nullptr;
-            if (!MG_State::pGLContext->ValidateBufferObject(buffer)) {
-                MG_State::pGLContext->CreateBufferObject(buffer);
-            }
-            auto& bufferObject = MG_State::pGLContext->GetBufferObject(buffer);
+            const auto& bufferObject = MG_State::pGLContext->GetBufferObject(buffer);
             if (!bufferObject) {
                 MG_State::pGLContext->RecordError(
                     ErrorCode::InvalidOperation,
@@ -298,8 +297,8 @@ namespace MobileGL::MG_Impl::GLImpl {
             if (!MG_Config::Features.CoherentAsFlush) return accessBits;
             if (!(accessBits & BufferMappingAccessBit::FlushExplicit)) return accessBits;
             if (!(accessBits & BufferMappingAccessBit::Persistent)) return accessBits;
-            accessBits = Flags<BufferMappingAccessBit>(
-                accessBits.GetRaw() & ~static_cast<Uint>(BufferMappingAccessBit::FlushExplicit));
+            accessBits = Flags<BufferMappingAccessBit>(accessBits.GetRaw() &
+                                                       ~static_cast<Uint>(BufferMappingAccessBit::FlushExplicit));
             accessBits |= BufferMappingAccessBit::Coherent;
             return accessBits;
         }
@@ -318,8 +317,9 @@ namespace MobileGL::MG_Impl::GLImpl {
             if ((flags & GL_MAP_PERSISTENT_BIT) && !(flags & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT))) {
                 MG_State::pGLContext->RecordError(
                     ErrorCode::InvalidValue,
-                    MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", GetBufferOpName(op),
-                                                 "GL_MAP_PERSISTENT_BIT requires GL_MAP_READ_BIT or GL_MAP_WRITE_BIT."));
+                    MakeUnique<GenericErrorInfo>(
+                        "MG_Impl/GLImpl", GetBufferOpName(op),
+                        "GL_MAP_PERSISTENT_BIT requires GL_MAP_READ_BIT or GL_MAP_WRITE_BIT."));
                 return false;
             }
 
@@ -382,9 +382,9 @@ namespace MobileGL::MG_Impl::GLImpl {
         void GetBufferParameteriv_Object(const SharedPtr<MG_State::GLState::BufferObject>& bufferObject, GLenum pname,
                                          GLint* params, BufferOp op) {
             if (!params) {
-                MG_State::pGLContext->RecordError(
-                    ErrorCode::InvalidValue, MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", GetBufferOpName(op),
-                                                                          "Params pointer cannot be null."));
+                MG_State::pGLContext->RecordError(ErrorCode::InvalidValue,
+                                                  MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", GetBufferOpName(op),
+                                                                               "Params pointer cannot be null."));
                 return;
             }
 
@@ -414,11 +414,10 @@ namespace MobileGL::MG_Impl::GLImpl {
                 break;
             case GL_BUFFER_ACCESS_FLAGS:
                 // The MapBufferRange flags verbatim; glMapBuffer's access enum has already been
-                // normalised into the same bits. Zero while the buffer is not mapped.
-                *params = bufferObject->IsMapped()
-                    ? static_cast<GLint>(
-                          MG_Util::ConvertBufferMappingAccessToGLEnum(bufferObject->GetMappingAccess()))
-                    : 0;
+                // normalized into the same bits. Zero while the buffer is not mapped.
+                *params = bufferObject->IsMapped() ? static_cast<GLint>(MG_Util::ConvertBufferMappingAccessToGLEnum(
+                                                         bufferObject->GetMappingAccess()))
+                                                   : 0;
                 break;
             case GL_BUFFER_MAPPED:
                 *params = bufferObject->IsMapped() ? GL_TRUE : GL_FALSE;
@@ -437,8 +436,9 @@ namespace MobileGL::MG_Impl::GLImpl {
                 break;
             default:
                 MG_State::pGLContext->RecordError(
-                    ErrorCode::InvalidEnum, MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", GetBufferOpName(op),
-                                                                         std::format("Invalid pname enum: 0x{:X}", pname)));
+                    ErrorCode::InvalidEnum,
+                    MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", GetBufferOpName(op),
+                                                 std::format("Invalid pname enum: 0x{:X}", pname)));
                 break;
             }
         }
@@ -446,9 +446,9 @@ namespace MobileGL::MG_Impl::GLImpl {
         void GetBufferParameteri64v_Object(const SharedPtr<MG_State::GLState::BufferObject>& bufferObject, GLenum pname,
                                            GLint64* params, BufferOp op) {
             if (!params) {
-                MG_State::pGLContext->RecordError(
-                    ErrorCode::InvalidValue, MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", GetBufferOpName(op),
-                                                                          "Params pointer cannot be null."));
+                MG_State::pGLContext->RecordError(ErrorCode::InvalidValue,
+                                                  MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", GetBufferOpName(op),
+                                                                               "Params pointer cannot be null."));
                 return;
             }
 
@@ -460,7 +460,8 @@ namespace MobileGL::MG_Impl::GLImpl {
                 *params = static_cast<GLint64>(bufferObject->GetMappedRange().start);
                 break;
             case GL_BUFFER_MAP_LENGTH:
-                *params = static_cast<GLint64>(bufferObject->GetMappedRange().end - bufferObject->GetMappedRange().start);
+                *params =
+                    static_cast<GLint64>(bufferObject->GetMappedRange().end - bufferObject->GetMappedRange().start);
                 break;
             default: {
                 GLint value = 0;
@@ -474,15 +475,16 @@ namespace MobileGL::MG_Impl::GLImpl {
         void GetBufferPointerv_Object(const SharedPtr<MG_State::GLState::BufferObject>& bufferObject, GLenum pname,
                                       void** params, BufferOp op) {
             if (!params) {
-                MG_State::pGLContext->RecordError(
-                    ErrorCode::InvalidValue, MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", GetBufferOpName(op),
-                                                                          "Params pointer cannot be null."));
+                MG_State::pGLContext->RecordError(ErrorCode::InvalidValue,
+                                                  MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", GetBufferOpName(op),
+                                                                               "Params pointer cannot be null."));
                 return;
             }
             if (pname != GL_BUFFER_MAP_POINTER) {
                 MG_State::pGLContext->RecordError(
-                    ErrorCode::InvalidEnum, MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", GetBufferOpName(op),
-                                                                         std::format("Invalid pname enum: 0x{:X}", pname)));
+                    ErrorCode::InvalidEnum,
+                    MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", GetBufferOpName(op),
+                                                 std::format("Invalid pname enum: 0x{:X}", pname)));
                 return;
             }
             *params = bufferObject->GetMappedPointer();
@@ -577,8 +579,7 @@ namespace MobileGL::MG_Impl::GLImpl {
             // time (leaving Persistent|Coherent), so honor the app's flush on such a map as
             // a no-op: its writes reach the backend without explicit flushes. Other maps
             // keep the spec error.
-            if (MG_Config::Features.CoherentAsFlush &&
-                (mappingAccess & BufferMappingAccessBit::Persistent) &&
+            if (MG_Config::Features.CoherentAsFlush && (mappingAccess & BufferMappingAccessBit::Persistent) &&
                 (mappingAccess & BufferMappingAccessBit::Coherent)) {
                 return;
             }
@@ -616,8 +617,7 @@ namespace MobileGL::MG_Impl::GLImpl {
             return GL_FALSE;
         }
 
-        bufferObject->ReleaseMemory();
-        return GL_TRUE;
+        return bufferObject->ReleaseMemory() ? GL_TRUE : GL_FALSE;
     }
 
     void* MapBufferRange_State(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access) {
@@ -690,7 +690,8 @@ namespace MobileGL::MG_Impl::GLImpl {
             }
         }
 
-        if ((accessBits & BufferMappingAccessBit::Persistent) && !(accessBits & (BufferMappingAccessBit::Read | BufferMappingAccessBit::Write))) {
+        if ((accessBits & BufferMappingAccessBit::Persistent) &&
+            !(accessBits & (BufferMappingAccessBit::Read | BufferMappingAccessBit::Write))) {
             MG_State::pGLContext->RecordError(
                 ErrorCode::InvalidOperation,
                 MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "MapBufferRange_State",
@@ -709,16 +710,11 @@ namespace MobileGL::MG_Impl::GLImpl {
         if (!ValidateImmutableMapAccess(bufferObject, accessBits, BufferOp::MapBufferRange)) return nullptr;
 
         if (bufferObject->IsMapped()) {
-            const auto invalidateFlags =
-                BufferMappingAccessBit::InvalidateRange | BufferMappingAccessBit::InvalidateBuffer;
-
-            if (!(accessBits & invalidateFlags)) {
-                MG_State::pGLContext->RecordError(
-                    ErrorCode::InvalidOperation,
-                    MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "MapBufferRange_State",
-                                                 "Cannot map a buffer object that is already mapped."));
-                return nullptr;
-            }
+            MG_State::pGLContext->RecordError(
+                ErrorCode::InvalidOperation,
+                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "MapBufferRange_State",
+                                             "Cannot map a buffer object that is already mapped."));
+            return nullptr;
         }
 
         void* result = bufferObject->AcquireMemoryRange(
@@ -882,10 +878,9 @@ namespace MobileGL::MG_Impl::GLImpl {
 
         SizeT bufferSize = bufferObject->GetSize();
         if (static_cast<SizeT>(offset) + static_cast<SizeT>(size) > bufferSize) {
-            MG_State::pGLContext->RecordError(
-                ErrorCode::InvalidValue,
-                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "BufferSubData_State",
-                                             "Offset and size exceed buffer size."));
+            MG_State::pGLContext->RecordError(ErrorCode::InvalidValue,
+                                              MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "BufferSubData_State",
+                                                                           "Offset and size exceed buffer size."));
             return;
         }
 
@@ -899,9 +894,8 @@ namespace MobileGL::MG_Impl::GLImpl {
             (offset < mappedRange.end) && (offset + size > mappedRange.start)) {
             MG_State::pGLContext->RecordError(
                 ErrorCode::InvalidOperation,
-                MakeUnique<GenericErrorInfo>(
-                    "MG_Impl/GLImpl", "BufferSubData_State",
-                    "Cannot modify a non-persistently mapped buffer object."));
+                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "BufferSubData_State",
+                                             "Cannot modify a non-persistently mapped buffer object."));
             return;
         }
 
@@ -938,15 +932,13 @@ namespace MobileGL::MG_Impl::GLImpl {
 
         SizeT bufferSize = bufferObject->GetSize();
         if (static_cast<SizeT>(offset) + static_cast<SizeT>(size) > bufferSize) {
-            MG_State::pGLContext->RecordError(
-                ErrorCode::InvalidValue,
-                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "GetBufferSubData_State",
-                                             "Offset and size exceed buffer size."));
+            MG_State::pGLContext->RecordError(ErrorCode::InvalidValue,
+                                              MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "GetBufferSubData_State",
+                                                                           "Offset and size exceed buffer size."));
             return;
         }
 
-        if (bufferObject->IsMapped() &&
-            !(bufferObject->GetMappingAccess() & BufferMappingAccessBit::Persistent)) {
+        if (bufferObject->IsMapped() && !(bufferObject->GetMappingAccess() & BufferMappingAccessBit::Persistent)) {
             MG_State::pGLContext->RecordError(
                 ErrorCode::InvalidOperation,
                 MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "GetBufferSubData_State",
@@ -966,9 +958,8 @@ namespace MobileGL::MG_Impl::GLImpl {
 
         if (size < 0 || offset < 0) {
             MG_State::pGLContext->RecordError(
-                ErrorCode::InvalidValue,
-                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "GetNamedBufferSubData_State",
-                                             "Offset and size must be non-negative."));
+                ErrorCode::InvalidValue, MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "GetNamedBufferSubData_State",
+                                                                      "Offset and size must be non-negative."));
             return;
         }
 
@@ -977,14 +968,12 @@ namespace MobileGL::MG_Impl::GLImpl {
 
         if (static_cast<SizeT>(offset) + static_cast<SizeT>(size) > bufferObject->GetSize()) {
             MG_State::pGLContext->RecordError(
-                ErrorCode::InvalidValue,
-                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "GetNamedBufferSubData_State",
-                                             "Offset and size exceed buffer size."));
+                ErrorCode::InvalidValue, MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "GetNamedBufferSubData_State",
+                                                                      "Offset and size exceed buffer size."));
             return;
         }
 
-        if (bufferObject->IsMapped() &&
-            !(bufferObject->GetMappingAccess() & BufferMappingAccessBit::Persistent)) {
+        if (bufferObject->IsMapped() && !(bufferObject->GetMappingAccess() & BufferMappingAccessBit::Persistent)) {
             MG_State::pGLContext->RecordError(
                 ErrorCode::InvalidOperation,
                 MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "GetNamedBufferSubData_State",
@@ -1049,10 +1038,9 @@ namespace MobileGL::MG_Impl::GLImpl {
         if (!ValidateStorageFlags(flags, BufferOp::BufferStorage)) return;
 
         if (bufferObject->IsImmutableStorage()) {
-            MG_State::pGLContext->RecordError(
-                ErrorCode::InvalidOperation,
-                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "BufferStorage_State",
-                                             "Buffer already has immutable storage."));
+            MG_State::pGLContext->RecordError(ErrorCode::InvalidOperation,
+                                              MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "BufferStorage_State",
+                                                                           "Buffer already has immutable storage."));
             return;
         }
         bufferObject->AllocateImmutableStorage(static_cast<SizeT>(size), data, flags);
@@ -1066,10 +1054,9 @@ namespace MobileGL::MG_Impl::GLImpl {
             return;
         }
         if (n > 0 && !buffers) {
-            MG_State::pGLContext->RecordError(
-                ErrorCode::InvalidValue,
-                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "CreateBuffers_State",
-                                             "Buffer output pointer cannot be null."));
+            MG_State::pGLContext->RecordError(ErrorCode::InvalidValue,
+                                              MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "CreateBuffers_State",
+                                                                           "Buffer output pointer cannot be null."));
             return;
         }
 
@@ -1095,10 +1082,9 @@ namespace MobileGL::MG_Impl::GLImpl {
         if (!ValidateStorageFlags(flags, BufferOp::NamedBufferStorage)) return;
 
         if (bufferObject->IsImmutableStorage()) {
-            MG_State::pGLContext->RecordError(
-                ErrorCode::InvalidOperation,
-                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "NamedBufferStorage_State",
-                                             "Buffer already has immutable storage."));
+            MG_State::pGLContext->RecordError(ErrorCode::InvalidOperation,
+                                              MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "NamedBufferStorage_State",
+                                                                           "Buffer already has immutable storage."));
             return;
         }
         bufferObject->AllocateImmutableStorage(static_cast<SizeT>(size), data, flags);
@@ -1132,17 +1118,15 @@ namespace MobileGL::MG_Impl::GLImpl {
 
     void NamedBufferSubData_State(GLuint buffer, GLintptr offset, GLsizeiptr size, const void* data) {
         if (!data) {
-            MG_State::pGLContext->RecordError(
-                ErrorCode::NoError,
-                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "NamedBufferSubData_State",
-                                             "Data pointer cannot be null."));
+            MG_State::pGLContext->RecordError(ErrorCode::NoError,
+                                              MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "NamedBufferSubData_State",
+                                                                           "Data pointer cannot be null."));
             return;
         }
         if (size < 0 || offset < 0) {
-            MG_State::pGLContext->RecordError(
-                ErrorCode::InvalidValue,
-                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "NamedBufferSubData_State",
-                                             "Offset and size must be non-negative."));
+            MG_State::pGLContext->RecordError(ErrorCode::InvalidValue,
+                                              MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "NamedBufferSubData_State",
+                                                                           "Offset and size must be non-negative."));
             return;
         }
 
@@ -1157,10 +1141,9 @@ namespace MobileGL::MG_Impl::GLImpl {
             return;
         }
         if (static_cast<SizeT>(offset) + static_cast<SizeT>(size) > bufferObject->GetSize()) {
-            MG_State::pGLContext->RecordError(
-                ErrorCode::InvalidValue,
-                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "NamedBufferSubData_State",
-                                             "Offset and size exceed buffer size."));
+            MG_State::pGLContext->RecordError(ErrorCode::InvalidValue,
+                                              MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "NamedBufferSubData_State",
+                                                                           "Offset and size exceed buffer size."));
             return;
         }
         const auto mappingAccess = bufferObject->GetMappingAccess();
@@ -1181,9 +1164,8 @@ namespace MobileGL::MG_Impl::GLImpl {
                                       GLsizeiptr size) {
         if (size < 0 || readOffset < 0 || writeOffset < 0) {
             MG_State::pGLContext->RecordError(
-                ErrorCode::InvalidValue,
-                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "CopyNamedBufferSubData_State",
-                                             "Offset and size must be non-negative."));
+                ErrorCode::InvalidValue, MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "CopyNamedBufferSubData_State",
+                                                                      "Offset and size must be non-negative."));
             return;
         }
 
@@ -1229,23 +1211,24 @@ namespace MobileGL::MG_Impl::GLImpl {
     void ClearBufferData_State(GLenum target, GLenum internalformat, GLenum format, GLenum type, const void* data) {
         auto bufferObject = GetBoundBufferObject(target, BufferOp::ClearBufferData);
         if (!bufferObject) return;
-        ClearBufferRange_State(bufferObject, internalformat, 0, static_cast<GLsizeiptr>(bufferObject->GetSize()), format,
-                               type, data, BufferOp::ClearBufferData);
+        ClearBufferRange_State(bufferObject, internalformat, 0, static_cast<GLsizeiptr>(bufferObject->GetSize()),
+                               format, type, data, BufferOp::ClearBufferData);
     }
 
-    void ClearBufferSubData_State(GLenum target, GLenum internalformat, GLintptr offset, GLsizeiptr size,
-                                  GLenum format, GLenum type, const void* data) {
+    void ClearBufferSubData_State(GLenum target, GLenum internalformat, GLintptr offset, GLsizeiptr size, GLenum format,
+                                  GLenum type, const void* data) {
         auto bufferObject = GetBoundBufferObject(target, BufferOp::ClearBufferSubData);
         if (!bufferObject) return;
         ClearBufferRange_State(bufferObject, internalformat, offset, size, format, type, data,
                                BufferOp::ClearBufferSubData);
     }
 
-    void ClearNamedBufferData_State(GLuint buffer, GLenum internalformat, GLenum format, GLenum type, const void* data) {
+    void ClearNamedBufferData_State(GLuint buffer, GLenum internalformat, GLenum format, GLenum type,
+                                    const void* data) {
         auto bufferObject = GetNamedBufferObject(buffer, BufferOp::ClearNamedBufferData);
         if (!bufferObject) return;
-        ClearBufferRange_State(bufferObject, internalformat, 0, static_cast<GLsizeiptr>(bufferObject->GetSize()), format,
-                               type, data, BufferOp::ClearNamedBufferData);
+        ClearBufferRange_State(bufferObject, internalformat, 0, static_cast<GLsizeiptr>(bufferObject->GetSize()),
+                               format, type, data, BufferOp::ClearNamedBufferData);
     }
 
     void ClearNamedBufferSubData_State(GLuint buffer, GLenum internalformat, GLintptr offset, GLsizeiptr size,
@@ -1291,23 +1274,20 @@ namespace MobileGL::MG_Impl::GLImpl {
 
         if (length < 0 || offset < 0) {
             MG_State::pGLContext->RecordError(
-                ErrorCode::InvalidValue,
-                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "MapNamedBufferRange_State",
-                                             "Offset and length must be non-negative."));
+                ErrorCode::InvalidValue, MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "MapNamedBufferRange_State",
+                                                                      "Offset and length must be non-negative."));
             return nullptr;
         }
         if (length == 0) {
             MG_State::pGLContext->RecordError(
-                ErrorCode::InvalidOperation,
-                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "MapNamedBufferRange_State",
-                                             "Length must be greater than zero."));
+                ErrorCode::InvalidOperation, MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "MapNamedBufferRange_State",
+                                                                          "Length must be greater than zero."));
             return nullptr;
         }
         if (static_cast<SizeT>(offset) + static_cast<SizeT>(length) > bufferObject->GetSize()) {
             MG_State::pGLContext->RecordError(
-                ErrorCode::InvalidValue,
-                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "MapNamedBufferRange_State",
-                                             "Offset and length exceed buffer size."));
+                ErrorCode::InvalidValue, MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "MapNamedBufferRange_State",
+                                                                      "Offset and length exceed buffer size."));
             return nullptr;
         }
 
@@ -1326,8 +1306,9 @@ namespace MobileGL::MG_Impl::GLImpl {
             if (accessBits & invalidFlags) {
                 MG_State::pGLContext->RecordError(
                     ErrorCode::InvalidOperation,
-                    MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "MapNamedBufferRange_State",
-                                                 "GL_MAP_READ_BIT cannot be combined with invalidation or unsynchronized flags."));
+                    MakeUnique<GenericErrorInfo>(
+                        "MG_Impl/GLImpl", "MapNamedBufferRange_State",
+                        "GL_MAP_READ_BIT cannot be combined with invalidation or unsynchronized flags."));
                 return nullptr;
             }
         }
@@ -1338,7 +1319,8 @@ namespace MobileGL::MG_Impl::GLImpl {
                                              "GL_MAP_FLUSH_EXPLICIT_BIT requires GL_MAP_WRITE_BIT."));
             return nullptr;
         }
-        if ((accessBits & BufferMappingAccessBit::Persistent) && !(accessBits & (BufferMappingAccessBit::Read | BufferMappingAccessBit::Write))) {
+        if ((accessBits & BufferMappingAccessBit::Persistent) &&
+            !(accessBits & (BufferMappingAccessBit::Read | BufferMappingAccessBit::Write))) {
             MG_State::pGLContext->RecordError(
                 ErrorCode::InvalidOperation,
                 MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "MapNamedBufferRange_State",
@@ -1355,15 +1337,11 @@ namespace MobileGL::MG_Impl::GLImpl {
         if (!ValidateImmutableMapAccess(bufferObject, accessBits, BufferOp::MapNamedBufferRange)) return nullptr;
 
         if (bufferObject->IsMapped()) {
-            const auto invalidateFlags =
-                BufferMappingAccessBit::InvalidateRange | BufferMappingAccessBit::InvalidateBuffer;
-            if (!(accessBits & invalidateFlags)) {
-                MG_State::pGLContext->RecordError(
-                    ErrorCode::InvalidOperation,
-                    MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "MapNamedBufferRange_State",
-                                                 "Cannot map a buffer object that is already mapped."));
-                return nullptr;
-            }
+            MG_State::pGLContext->RecordError(
+                ErrorCode::InvalidOperation,
+                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "MapNamedBufferRange_State",
+                                             "Cannot map a buffer object that is already mapped."));
+            return nullptr;
         }
 
         return bufferObject->AcquireMemoryRange({static_cast<SizeT>(offset), static_cast<SizeT>(offset + length)},
@@ -1380,18 +1358,17 @@ namespace MobileGL::MG_Impl::GLImpl {
                                              "Cannot unmap a buffer object that is not mapped."));
             return GL_FALSE;
         }
-        bufferObject->ReleaseMemory();
-        return GL_TRUE;
+        return bufferObject->ReleaseMemory() ? GL_TRUE : GL_FALSE;
     }
 
     void FlushMappedNamedBufferRange_State(GLuint buffer, GLintptr offset, GLsizeiptr length) {
         auto bufferObject = GetNamedBufferObject(buffer, BufferOp::FlushMappedNamedBufferRange);
         if (!bufferObject) return;
         if (length < 0 || offset < 0) {
-            MG_State::pGLContext->RecordError(
-                ErrorCode::InvalidValue,
-                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "FlushMappedNamedBufferRange_State",
-                                             "Offset and length must be non-negative."));
+            MG_State::pGLContext->RecordError(ErrorCode::InvalidValue,
+                                              MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl",
+                                                                           "FlushMappedNamedBufferRange_State",
+                                                                           "Offset and length must be non-negative."));
             return;
         }
         if (!bufferObject->IsMapped()) {
@@ -1403,25 +1380,25 @@ namespace MobileGL::MG_Impl::GLImpl {
         }
         const auto mappedRange = bufferObject->GetMappedRange();
         if (static_cast<SizeT>(offset) + static_cast<SizeT>(length) > mappedRange.end - mappedRange.start) {
-            MG_State::pGLContext->RecordError(
-                ErrorCode::InvalidValue,
-                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "FlushMappedNamedBufferRange_State",
-                                             "Offset and length exceed mapped range."));
+            MG_State::pGLContext->RecordError(ErrorCode::InvalidValue,
+                                              MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl",
+                                                                           "FlushMappedNamedBufferRange_State",
+                                                                           "Offset and length exceed mapped range."));
             return;
         }
         const auto namedMappingAccess = bufferObject->GetMappingAccess();
         if (!(namedMappingAccess & BufferMappingAccessBit::FlushExplicit)) {
             // See FlushMappedBufferRange_State: rewritten coherent-as-flush persistent maps
             // tolerate app flushes as no-ops.
-            if (MG_Config::Features.CoherentAsFlush &&
-                (namedMappingAccess & BufferMappingAccessBit::Persistent) &&
+            if (MG_Config::Features.CoherentAsFlush && (namedMappingAccess & BufferMappingAccessBit::Persistent) &&
                 (namedMappingAccess & BufferMappingAccessBit::Coherent)) {
                 return;
             }
             MG_State::pGLContext->RecordError(
                 ErrorCode::InvalidOperation,
-                MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", "FlushMappedNamedBufferRange_State",
-                                             "Cannot flush a buffer object that is not mapped with GL_MAP_FLUSH_EXPLICIT_BIT."));
+                MakeUnique<GenericErrorInfo>(
+                    "MG_Impl/GLImpl", "FlushMappedNamedBufferRange_State",
+                    "Cannot flush a buffer object that is not mapped with GL_MAP_FLUSH_EXPLICIT_BIT."));
             return;
         }
         bufferObject->FlushMemoryRange(static_cast<SizeT>(offset), static_cast<SizeT>(length));
@@ -1450,19 +1427,14 @@ namespace MobileGL::MG_Impl::GLImpl {
         BufferTarget bufferTarget = MG_Util::ConvertGLEnumToBufferTarget(target);
         if (!BufferImpl::ValidateBufferTarget(bufferTarget)) return;
 
-        SharedPtr<MG_State::GLState::BufferObject> bufferObject;
-        if (buffer != 0) {
-            Bool doesBufferObjectCreated = MG_State::pGLContext->ValidateBufferObject(buffer);
-            if (!doesBufferObjectCreated) {
-                MG_State::pGLContext->CreateBufferObject(buffer);
-            }
-            bufferObject = MG_State::pGLContext->GetBufferObject(buffer);
-        }
-
         auto& bindingSlot = GetBufferBindingSlot(bufferTarget);
-        bindingSlot.Bind(bufferObject);
-        MGLOG_D("%s: bind buffer object %d -> %s", __func__, bufferObject ? bufferObject->GetExternalIndex() : 0,
-                MG_Util::ConvertGLEnumToString(target).c_str());
+        if (buffer == 0) {
+            bindingSlot.Bind(nullptr);
+        } else {
+            // One find-or-create lookup: binding a generated name with no object yet creates it.
+            bindingSlot.Bind(MG_State::pGLContext->CreateBufferObject(buffer));
+        }
+        MGLOG_D("%s: bind buffer object %d -> %s", __func__, buffer, MG_Util::ConvertGLEnumToString(target).c_str());
     }
 
     void GenBuffers_State(GLsizei n, GLuint* buffers) {
@@ -1497,7 +1469,6 @@ namespace MobileGL::MG_Impl::GLImpl {
             return;
         }
         MG_State::pGLContext->TouchBufferBindingPoint(bufferTarget, pointIndex);
-#if MOBILEGL_PIPE_PUSH
         // P5e (sb, CONTRACT-P5E.md §5.6). THE BIND-POINT GENERATION, and it is bumped HERE -
         // before the writes below and after every refusal above - rather than inside
         // BindingSlotRange1D, for two reasons. The slot has no back-pointer to the state
@@ -1510,10 +1481,8 @@ namespace MobileGL::MG_Impl::GLImpl {
         // The dirty bits this feeds are 15/16/17 (Tracker.h); before P5e they shuttered on the
         // buffer CONTENT aggregate, which no bind has ever moved.
         MG_State::pGLContext->NoteBufferBindPointChanged(bufferTarget);
-#endif
 
         auto& point = MG_State::pGLContext->GetBufferBindingPoint(bufferTarget, pointIndex);
-        SharedPtr<MG_State::GLState::BufferObject> bufferObject;
         if (buffer == 0) {
             point.Bind(nullptr);
             point.SetRange(Range1D(0, 0));
@@ -1523,11 +1492,8 @@ namespace MobileGL::MG_Impl::GLImpl {
 
         if (!BufferImpl::ValidateBufferName(buffer, true)) return;
 
-        Bool doesBufferObjectCreated = MG_State::pGLContext->ValidateBufferObject(buffer);
-        if (!doesBufferObjectCreated) {
-            MG_State::pGLContext->CreateBufferObject(buffer);
-        }
-        bufferObject = MG_State::pGLContext->GetBufferObject(buffer);
+        // One find-or-create lookup: binding a generated name with no object yet creates it.
+        const auto& bufferObject = MG_State::pGLContext->CreateBufferObject(buffer);
 
         point.Bind(bufferObject);
         if (bufferObject) {
@@ -1550,8 +1516,8 @@ namespace MobileGL::MG_Impl::GLImpl {
     // They apply only to a non-zero buffer: buffer 0 detaches the binding point and ignores
     // offset and size, which is also how glBindBuffersRange spells "reset this element"
     // (a NULL buffers array, or a zero entry inside one).
-    static Bool ValidateBufferRangeOffsetAndSize(GLenum target, GLintptr offset, GLsizeiptr size,
-                                                 const char* funcName, Bool hasBuffer = true) {
+    static Bool ValidateBufferRangeOffsetAndSize(GLenum target, GLintptr offset, GLsizeiptr size, const char* funcName,
+                                                 Bool hasBuffer = true) {
         if (hasBuffer && size <= 0) {
             MG_State::pGLContext->RecordError(
                 ErrorCode::InvalidValue,
@@ -1567,23 +1533,24 @@ namespace MobileGL::MG_Impl::GLImpl {
             return false;
         }
         // GL_UNIFORM_BUFFER and GL_SHADER_STORAGE_BUFFER each constrain the offset to their own
-        // implementation-defined alignment, which glGetIntegerv already answers.
+        // implementation-defined alignment: the limits glGetIntegerv answers with, read directly.
         GLenum alignmentQuery = GL_NONE;
-        if (target == GL_SHADER_STORAGE_BUFFER) {
+        GLint alignment = 0;
+        if (const auto& backend = MG_Backend::pActiveBackendObject; backend && target == GL_SHADER_STORAGE_BUFFER) {
             alignmentQuery = GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT;
-        } else if (target == GL_UNIFORM_BUFFER) {
+            alignment = static_cast<GLint>(backend->GetDynamicParameters().ShaderStorageBufferOffsetAlignment);
+        } else if (backend && target == GL_UNIFORM_BUFFER) {
             alignmentQuery = GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT;
+            alignment = static_cast<GLint>(backend->GetDynamicParameters().UniformBufferOffsetAlignment);
         }
         if (alignmentQuery != GL_NONE) {
-            GLint alignment = 0;
-            GetIntegerv(alignmentQuery, &alignment);
             if (alignment > 0 && (offset % static_cast<GLintptr>(alignment)) != 0) {
                 MG_State::pGLContext->RecordError(
                     ErrorCode::InvalidValue,
-                    MakeUnique<GenericErrorInfo>(
-                        "MG_Impl/GLImpl", funcName,
-                        std::format("offset ({}) must be a multiple of {} ({}).", offset,
-                                    MG_Util::ConvertGLEnumToString(alignmentQuery), alignment)));
+                    MakeUnique<GenericErrorInfo>("MG_Impl/GLImpl", funcName,
+                                                 std::format("offset ({}) must be a multiple of {} ({}).", offset,
+                                                             MG_Util::ConvertGLEnumToString(alignmentQuery),
+                                                             alignment)));
                 return false;
             }
         }
@@ -1634,16 +1601,13 @@ namespace MobileGL::MG_Impl::GLImpl {
             return;
         }
         MG_State::pGLContext->TouchBufferBindingPoint(bufferTarget, index);
-#if MOBILEGL_PIPE_PUSH
         // P5e (sb): the other half of BindBufferBase_State's bump - same generation, same
         // placement, same reason. A glBindBufferRange moves the point's EXTENT as well as what
         // is bound to it, and the record carries the resolved Offset/Size, so a range change
         // with no object change still has to reach the emitter.
         MG_State::pGLContext->NoteBufferBindPointChanged(bufferTarget);
-#endif
 
         auto& point = MG_State::pGLContext->GetBufferBindingPoint(bufferTarget, index);
-        SharedPtr<MG_State::GLState::BufferObject> bufferObject;
         if (buffer == 0) {
             point.Bind(nullptr);
             point.SetRange(Range1D(0, 0));
@@ -1653,11 +1617,8 @@ namespace MobileGL::MG_Impl::GLImpl {
 
         if (!BufferImpl::ValidateBufferName(buffer, true)) return;
 
-        Bool doesBufferObjectCreated = MG_State::pGLContext->ValidateBufferObject(buffer);
-        if (!doesBufferObjectCreated) {
-            MG_State::pGLContext->CreateBufferObject(buffer);
-        }
-        bufferObject = MG_State::pGLContext->GetBufferObject(buffer);
+        // One find-or-create lookup: binding a generated name with no object yet creates it.
+        const auto& bufferObject = MG_State::pGLContext->CreateBufferObject(buffer);
 
         point.Bind(bufferObject);
         if (bufferObject) {

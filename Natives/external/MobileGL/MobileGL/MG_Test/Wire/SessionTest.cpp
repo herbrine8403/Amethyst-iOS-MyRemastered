@@ -92,10 +92,10 @@ namespace {
             // shape spawn has, and the reason the fixture does not share one pointer.
             RingControl* clientControl = clientSegments.CmdControl();
             RingControl* serverControl = serverSegments.CmdControl();
-            cmdProducer = RingProducer(clientControl, clientSegments.CmdRingBase(),
-                                       clientSegments.CmdRingCapacity(), RingCursorSet::Cmd);
-            cmdConsumer = RingConsumer(serverControl, serverSegments.CmdRingBase(),
-                                       serverSegments.CmdRingCapacity(), RingCursorSet::Cmd);
+            cmdProducer = RingProducer(clientControl, clientSegments.CmdRingBase(), clientSegments.CmdRingCapacity(),
+                                       RingCursorSet::Cmd);
+            cmdConsumer = RingConsumer(serverControl, serverSegments.CmdRingBase(), serverSegments.CmdRingCapacity(),
+                                       RingCursorSet::Cmd);
             if (!cmdProducer.Valid() || !cmdConsumer.Valid()) {
                 return false;
             }
@@ -105,16 +105,13 @@ namespace {
                             &clientTransport->SelfDoorbell(), kDefaultSpinUs);
             consumer.Attach(serverControl, &cmdConsumer, &serverTransport->PeerDoorbell(),
                             &serverTransport->SelfDoorbell(), kDefaultSpinUs);
-            replies = ReplySlotPool(serverSegments.ReplyBase(), serverSegments.ReplyBytes(),
-                                    serverSegments.ReplySlotCount());
+            replies =
+                ReplySlotPool(serverSegments.ReplyBase(), serverSegments.ReplyBytes(), serverSegments.ReplySlotCount());
             replies.Clear();
-            eventOut = EventRingProducer(serverSegments.EventControl(), serverControl,
-                                         serverSegments.EventRingBase(),
+            eventOut = EventRingProducer(serverSegments.EventControl(), serverControl, serverSegments.EventRingBase(),
                                          serverSegments.EventRingCapacity());
-            eventIn = EventRingConsumer(clientSegments.EventControl(), clientControl,
-                                        clientSegments.EventRingBase(),
-                                        clientSegments.EventRingCapacity(),
-                                        clientSegments.EventSegmentBase());
+            eventIn = EventRingConsumer(clientSegments.EventControl(), clientControl, clientSegments.EventRingBase(),
+                                        clientSegments.EventRingCapacity(), clientSegments.EventSegmentBase());
             return replies.Valid() && eventOut.Valid() && eventIn.Valid();
         }
 
@@ -140,7 +137,7 @@ TEST(SessionTest, SessionSegmentsAreRealSharedMemoryAndNotAHeapAllocation) {
     EXPECT_GE(segments.DescriptorFor(SessionSegmentSlot::Reply), 0);
     EXPECT_GE(segments.DescriptorFor(SessionSegmentSlot::Event), 0);
 #endif
-    // Both control pages start initialised, with the two generations at 1 and every watermark
+    // Both control pages start initialized, with the two generations at 1 and every watermark
     // at 0 - the two conventions are opposite on purpose (Ring.h).
     ASSERT_NE(segments.CmdControl(), nullptr);
     ASSERT_NE(segments.EventControl(), nullptr);
@@ -202,14 +199,12 @@ TEST(SessionTest, TheDefaultGeometryIsTheFourContractRingSizes) {
     EXPECT_EQ(segments.ReplyBytes(), 16ull * 1024 * 1024);
     EXPECT_EQ(segments.EventRingCapacity(), 256ull * 1024);
 
-    EXPECT_EQ(segments.AnnouncedSize(SessionSegmentSlot::Cmd),
-              8ull * 1024 * 1024 + sizeof(RingControl));
+    EXPECT_EQ(segments.AnnouncedSize(SessionSegmentSlot::Cmd), 8ull * 1024 * 1024 + sizeof(RingControl));
     // SEG_STAGE is not a ring at all - no control page, no cursor triple, no power-of-two
     // rounding - and neither is SEG_REPLY, so both announce exactly what was asked for.
     EXPECT_EQ(segments.AnnouncedSize(SessionSegmentSlot::Stage), 32ull * 1024 * 1024);
     EXPECT_EQ(segments.AnnouncedSize(SessionSegmentSlot::Reply), 16ull * 1024 * 1024);
-    EXPECT_EQ(segments.AnnouncedSize(SessionSegmentSlot::Event),
-              256ull * 1024 + sizeof(RingControl));
+    EXPECT_EQ(segments.AnnouncedSize(SessionSegmentSlot::Event), 256ull * 1024 + sizeof(RingControl));
     segments.Close();
 }
 
@@ -305,8 +300,7 @@ TEST(SessionTest, TheLedgersPeakIsItsOwnRunningMaxAndNeverTheKernelsHighWaterMar
 
     // The CI shape: the kernel says peak 100, current 200.
     RoleMemorySample sample = SampleRoleMemoryInto(runningPeak, MemoryRole::Client, 100, 200);
-    EXPECT_EQ(sample.PeakRssBytes, 200u)
-        << "the kernel's peak was reported verbatim although its current exceeded it";
+    EXPECT_EQ(sample.PeakRssBytes, 200u) << "the kernel's peak was reported verbatim although its current exceeded it";
     EXPECT_GE(sample.PeakRssBytes, sample.CurrentRssBytes);
     EXPECT_EQ(sample.CurrentRssBytes, 200u);
     EXPECT_EQ(runningPeak.load(), 200u);
@@ -390,9 +384,8 @@ TEST(SessionTest, TwoThreadsMoveTwentyThousandRecordsAndAgreeOnEveryOne) {
     std::uint64_t emitted = 0;
     for (std::uint32_t index = 0; index < kRecords && ok.load(); ++index) {
         void* payload = nullptr;
-        while ((payload = session.cmdProducer.Reserve(1, kRecNone, sizeof(std::uint32_t))) ==
-               nullptr) {
-            // Never "wait" on a nullptr with enough free bytes - Ring.h:226-233 says that can
+        while ((payload = session.cmdProducer.Reserve(1, kRecNone, sizeof(std::uint32_t))) == nullptr) {
+            // Never "wait" on a nullptr with enough free bytes - RingProducer::Reserve (Ring.h) says that can
             // only mean "too big, chunk", and a producer that waited there would stall for ever.
             ASSERT_LT(session.cmdProducer.FreeBytes(), 16u);
             if (session.producer.WaitForCmdSpace(16, 5000) != SessionWait::Reached) {
@@ -417,8 +410,7 @@ TEST(SessionTest, TwoThreadsMoveTwentyThousandRecordsAndAgreeOnEveryOne) {
     // fillers. A side that counted a kRecPad would land here off by the number of wraps.
     EXPECT_EQ(session.Control().Progress.appliedSeq.load(), static_cast<std::uint64_t>(kRecords));
     EXPECT_EQ(session.consumer.AppliedSeq(), static_cast<std::uint64_t>(kRecords));
-    EXPECT_TRUE(RingCursorsValid(session.Control(), RingCursorSet::Cmd,
-                                 session.serverSegments.CmdRingCapacity()));
+    EXPECT_TRUE(RingCursorsValid(session.Control(), RingCursorSet::Cmd, session.serverSegments.CmdRingCapacity()));
 }
 
 // ---------------------------------------------------------------------------
@@ -461,13 +453,36 @@ TEST(SessionTest, AppliedSeqAdvancesExactlyOncePerRecordAndIsNeverBatched) {
     session.producer.PublishAndNotify(kRecords);
 
     std::uint64_t applied = 0;
-    while (session.consumer.ApplyOne([&](const RingRecordView&) { ++applied; })) {
+    EXPECT_EQ(session.consumer.ProducingSeq(), 0u);
+    while (session.consumer.ApplyOne([&](const RingRecordView&) {
+        // A reverse event posted by this apply is stamped with THIS record's seq.
+        EXPECT_EQ(session.consumer.ProducingSeq(), applied + 1);
+        ++applied;
+    })) {
         EXPECT_EQ(session.Control().Progress.appliedSeq.load(), applied)
             << "appliedSeq did not move with the record; a barrier waiter would be blocked on "
                "work that already ran";
         EXPECT_EQ(session.consumer.AppliedSeq(), applied);
+        EXPECT_EQ(session.consumer.ProducingSeq(), applied) << "between records: the last one applied";
     }
     EXPECT_EQ(applied, kRecords);
+}
+
+TEST(SessionTest, TerminalApplyRejectionDoesNotAcknowledgeTheRecord) {
+    SessionFixture session;
+    ASSERT_TRUE(session.Build(TestSizes()));
+    ASSERT_NE(session.cmdProducer.Reserve(1, kRecNone, 8), nullptr);
+    ASSERT_NE(session.cmdProducer.Reserve(1, kRecNone, 8), nullptr);
+    session.producer.PublishAndNotify(2);
+    ASSERT_TRUE(session.consumer.ApplyOne([](const RingRecordView&) { return true; }));
+    bool checked = false;
+    EXPECT_FALSE(session.consumer.ApplyOne([&](const RingRecordView&) {
+        checked = true;
+        return false;
+    }));
+    EXPECT_TRUE(checked);
+    EXPECT_EQ(session.consumer.AppliedSeq(), 1u);
+    EXPECT_EQ(session.Control().Progress.appliedSeq.load(), 1u);
 }
 
 // retiredSeq: advanced once the SEG_STAGE bytes a record referenced are finished with, and the
@@ -481,8 +496,7 @@ TEST(SessionTest, RetiredSeqMayTrailTheApplyButCanNeverOvertakeIt) {
         ASSERT_NE(session.cmdProducer.Reserve(1, kRecNone, 8), nullptr);
     }
     session.producer.PublishAndNotify(3);
-    while (session.consumer.ApplyOne([](const RingRecordView&) {})) {
-    }
+    while (session.consumer.ApplyOne([](const RingRecordView&) {})) {}
     ASSERT_EQ(session.Control().Progress.appliedSeq.load(), 3u);
 
     // Trailing is legal and is what "late" means.
@@ -495,7 +509,7 @@ TEST(SessionTest, RetiredSeqMayTrailTheApplyButCanNeverOvertakeIt) {
 }
 
 // completedFrameSerial: the SERVER's, advanced when a present completes. It trails appliedSeq
-// by the GPU's own depth and must never be conflated with it - recycling and ageing wait on
+// by the GPU's own depth and must never be conflated with it - recycling and aging wait on
 // this one and would free a resource the GPU is still reading if they waited on the other.
 TEST(SessionTest, CompletedFrameSerialIsTheServersAndIsIndependentOfAppliedSeq) {
     SessionFixture session;
@@ -505,8 +519,7 @@ TEST(SessionTest, CompletedFrameSerialIsTheServersAndIsIndependentOfAppliedSeq) 
         ASSERT_NE(session.cmdProducer.Reserve(1, kRecNone, 8), nullptr);
     }
     session.producer.PublishAndNotify(5);
-    while (session.consumer.ApplyOne([](const RingRecordView&) {})) {
-    }
+    while (session.consumer.ApplyOne([](const RingRecordView&) {})) {}
     EXPECT_EQ(session.Control().Progress.appliedSeq.load(), 5u);
     // Five records applied, no frame completed: the two are not the same number and nothing
     // may derive one from the other.
@@ -551,7 +564,7 @@ TEST(SessionTest, PresentAckSerialIsWaitedOnWithGreaterOrEqualAndWakesThroughThe
 }
 
 // ---------------------------------------------------------------------------
-// P5e (ra) - SEG_EVENT flow control (MG_Remote/CONTRACT-P5E.md §2.6)
+// P5e (ra) - SEG_EVENT flow control (§2.6)
 // ---------------------------------------------------------------------------
 //
 // THE DEADLOCK THE CONTRACT ARGUES AWAY HAS TWO HALVES AND THIS IS THE FIRST. A run-ahead
@@ -666,6 +679,43 @@ TEST(SessionTest, DrainingAFullEventRingClearsTheLatchAndRingsTheServer) {
     EXPECT_EQ(serverBell.rings.load(), 1u);
 }
 
+// P15: a client parked for the present credit is rung by the credit (or a full event ring) and
+// by nothing else. Every drain batch the server retires while the GL thread waits for the
+// previous present used to ring it: a futile wake-up of the GL thread and a futex syscall on the
+// apply thread per batch (FCL inproc: 0.056 ms/frame).
+//
+// Red-once: drop the ScopedWakeTarget from WaitForPresentAckOrEventBacklog and the retire below
+// rings (rings == 1 before the credit).
+TEST(SessionTest, AClientParkedOnThePresentCreditIsRungOnlyByTheCreditOrABacklog) {
+    auto session = std::make_shared<SessionFixture>();
+    ASSERT_TRUE(session->Build(TestSizes()));
+    CountingBell clientBell;
+    RingControl* serverControl = session->serverSegments.CmdControl();
+    session->consumer.Attach(serverControl, &session->cmdConsumer, &clientBell,
+                             &session->serverTransport->SelfDoorbell(), kDefaultSpinUs);
+
+    std::atomic<bool> released{false};
+    std::thread parked([session, &released] {
+        (void)session->producer.WaitForPresentAckOrEventBacklog(2, 5000);
+        released.store(true, std::memory_order_release);
+    });
+    while (session->Control().producerParked.load() == 0 && !released.load()) {
+        std::this_thread::yield();
+    }
+
+    session->consumer.RetireThrough(0);
+    session->consumer.CompleteFrame(1);
+    EXPECT_EQ(clientBell.rings.load(), 0u) << "progress the parked client does not wait for rang it";
+
+    session->consumer.ReturnPresentCredit(2);
+    EXPECT_EQ(clientBell.rings.load(), 1u);
+
+    // The counting bell wakes nobody; release the waiter through the real one.
+    session->serverTransport->PeerDoorbell().Notify();
+    parked.join();
+    EXPECT_TRUE(released.load());
+}
+
 // ---------------------------------------------------------------------------
 // kRecPad (R-9's last sentence, and the one with no other detector)
 // ---------------------------------------------------------------------------
@@ -704,8 +754,7 @@ TEST(SessionTest, AWrapFillerDoesNotAdvanceTheSessionsAppliedSeq) {
                 EXPECT_EQ(view.flags & kRecPad, 0u) << "a wrap filler reached the record counter";
                 EXPECT_NE(view.kind, kRingPadRecordKind);
                 ++applied;
-            })) {
-            }
+            })) {}
             session.consumer.RetireThrough(session.consumer.AppliedSeq());
             continue;
         }
@@ -720,8 +769,7 @@ TEST(SessionTest, AWrapFillerDoesNotAdvanceTheSessionsAppliedSeq) {
     while (session.consumer.ApplyOne([&](const RingRecordView& view) {
         EXPECT_EQ(view.flags & kRecPad, 0u) << "a wrap filler reached the record counter";
         ++applied;
-    })) {
-    }
+    })) {}
 
     EXPECT_GT(fillerBytes, 0u) << "the ring never wrapped, so this case proved nothing";
     EXPECT_EQ(applied, emitted);
@@ -739,8 +787,7 @@ TEST(SessionTest, AReplyIsAddressedBySeqAndCarriesItsSeqBackForSelfCheck) {
     ASSERT_TRUE(session.Build(TestSizes()));
     ASSERT_EQ(session.replies.SlotCount(), 8u);
     EXPECT_EQ(session.replies.SlotBytes(), 64ull * 1024 / 8);
-    EXPECT_EQ(session.replies.MaxReplyBytes(),
-              session.replies.SlotBytes() - sizeof(ReplySlotHeader));
+    EXPECT_EQ(session.replies.MaxReplyBytes(), session.replies.SlotBytes() - sizeof(ReplySlotHeader));
 
     const std::uint32_t pixels[4] = {1, 2, 3, 4};
     session.replies.Post(5, kReplyStatusOk, pixels, sizeof(pixels));
@@ -869,8 +916,8 @@ TEST(SessionTest, TheEventRingCarriesTheThreeReverseCallbacks) {
     // pointer (R-2's rule B).
     const std::uint8_t written[8] = {9, 8, 7, 6, 5, 4, 3, 2};
     {
-        void* slot = session.eventOut.Reserve(kEventBufferWriteback,
-                                              sizeof(EventBufferWritebackHead) + sizeof(written));
+        void* slot =
+            session.eventOut.Reserve(kEventBufferWriteback, sizeof(EventBufferWritebackHead) + sizeof(written));
         ASSERT_NE(slot, nullptr);
         EventBufferWritebackHead head{};
         head.Resource = EventHandle{7, 1};
@@ -881,8 +928,7 @@ TEST(SessionTest, TheEventRingCarriesTheThreeReverseCallbacks) {
     }
     // OnGpuWritten: a count and a tail of ranges.
     {
-        void* slot = session.eventOut.Reserve(kEventGpuWritten,
-                                              sizeof(EventGpuWrittenHead) + 2 * sizeof(EventRange));
+        void* slot = session.eventOut.Reserve(kEventGpuWritten, sizeof(EventGpuWrittenHead) + 2 * sizeof(EventRange));
         ASSERT_NE(slot, nullptr);
         EventGpuWrittenHead head{};
         head.Resource = EventHandle{9, 2};
@@ -901,8 +947,7 @@ TEST(SessionTest, TheEventRingCarriesTheThreeReverseCallbacks) {
         head.IsDefault = 1;
         std::memcpy(slot, &head, sizeof(head));
     }
-    session.eventOut.PublishAndNotify(session.clientTransport->SelfDoorbell(),
-                                      session.Control().producerParked);
+    session.eventOut.PublishAndNotify(session.clientTransport->SelfDoorbell(), session.Control().producerParked);
 
     RingRecordView view{};
     ASSERT_TRUE(session.eventIn.Pop(view));
@@ -950,8 +995,7 @@ TEST(SessionTest, TheEventRingCarriesAGlError) {
     const std::uint32_t messageBytes = static_cast<std::uint32_t>(sizeof(message)); // NUL included
     ASSERT_LT(messageBytes, kEventGlErrorMaxMessageBytes);
     {
-        void* slot = session.eventOut.Reserve(kEventGlError,
-                                              sizeof(EventGlErrorHead) + messageBytes);
+        void* slot = session.eventOut.Reserve(kEventGlError, sizeof(EventGlErrorHead) + messageBytes);
         ASSERT_NE(slot, nullptr);
         EventGlErrorHead head{};
         head.Code = 4; // ErrorCode::InvalidOperation, widened
@@ -959,8 +1003,7 @@ TEST(SessionTest, TheEventRingCarriesAGlError) {
         std::memcpy(slot, &head, sizeof(head));
         std::memcpy(static_cast<std::uint8_t*>(slot) + sizeof(head), message, messageBytes);
     }
-    session.eventOut.PublishAndNotify(session.clientTransport->SelfDoorbell(),
-                                      session.Control().producerParked);
+    session.eventOut.PublishAndNotify(session.clientTransport->SelfDoorbell(), session.Control().producerParked);
 
     RingRecordView view{};
     ASSERT_TRUE(session.eventIn.Pop(view));
@@ -1003,8 +1046,7 @@ TEST(SessionTest, AFullEventRingLatchesTheFlagRatherThanDecidingWhatToDoAboutIt)
     session.eventOut.CountDrop();
     EXPECT_EQ(session.eventIn.DroppedEvents(), 1u);
 
-    session.eventOut.PublishAndNotify(session.clientTransport->SelfDoorbell(),
-                                      session.Control().producerParked);
+    session.eventOut.PublishAndNotify(session.clientTransport->SelfDoorbell(), session.Control().producerParked);
     RingRecordView view{};
     std::uint64_t drained = 0;
     while (session.eventIn.Pop(view)) {
@@ -1045,8 +1087,7 @@ TEST(SessionTest, ShutdownUnparksTheApplyThreadAndTheJoinIsBounded) {
         shared->returned.store(true, std::memory_order_release);
     });
 
-    while (shared->session.Control().consumerParked.load() == 0 &&
-           !shared->returned.load(std::memory_order_acquire)) {
+    while (shared->session.Control().consumerParked.load() == 0 && !shared->returned.load(std::memory_order_acquire)) {
         std::this_thread::yield();
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -1056,8 +1097,7 @@ TEST(SessionTest, ShutdownUnparksTheApplyThreadAndTheJoinIsBounded) {
     shared->session.clientTransport->Shutdown();
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (!shared->returned.load(std::memory_order_acquire) &&
-           std::chrono::steady_clock::now() < deadline) {
+    while (!shared->returned.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     if (!shared->returned.load(std::memory_order_acquire)) {
@@ -1075,9 +1115,7 @@ TEST(SessionTest, ShutdownUnparksTheApplyThreadAndTheJoinIsBounded) {
     // late thread cannot hang either.
     const auto start = std::chrono::steady_clock::now();
     EXPECT_EQ(shared->session.consumer.WaitForWork(kWaitForever), SessionWait::ShutDown);
-    EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(
-                  std::chrono::steady_clock::now() - start)
-                  .count(),
+    EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(),
               1000);
     // And so does a producer blocked in the verb barrier: without this, a client waiting for
     // appliedSeq when the server died would sit in the barrier for ever.
@@ -1133,16 +1171,14 @@ TEST(SessionTest, TheInprocPeerGetsItsOwnMappingOfTheSameSharedMemory) {
 
 #if !defined(_WIN32)
     // Different descriptors, different virtual addresses...
-    EXPECT_NE(peer.DescriptorFor(SessionSegmentSlot::Cmd),
-              owner.DescriptorFor(SessionSegmentSlot::Cmd));
+    EXPECT_NE(peer.DescriptorFor(SessionSegmentSlot::Cmd), owner.DescriptorFor(SessionSegmentSlot::Cmd));
     EXPECT_GE(peer.DescriptorFor(SessionSegmentSlot::Cmd), 0);
     EXPECT_NE(static_cast<void*>(peer.CmdControl()), static_cast<void*>(owner.CmdControl()));
     EXPECT_NE(peer.CmdRingBase(), owner.CmdRingBase());
 #endif
     // ... over the SAME physical page, which is the whole point: a store through one mapping is
     // visible through the other, exactly as it is across two processes under spawn.
-    EXPECT_EQ(peer.AnnouncedSize(SessionSegmentSlot::Cmd),
-              owner.AnnouncedSize(SessionSegmentSlot::Cmd));
+    EXPECT_EQ(peer.AnnouncedSize(SessionSegmentSlot::Cmd), owner.AnnouncedSize(SessionSegmentSlot::Cmd));
     owner.CmdControl()->Progress.appliedSeq.store(4242, std::memory_order_release);
     EXPECT_EQ(peer.CmdControl()->Progress.appliedSeq.load(std::memory_order_acquire), 4242u);
     peer.CmdControl()->Progress.presentAckSerial.store(77, std::memory_order_release);
@@ -1159,7 +1195,7 @@ TEST(SessionTest, TheInprocPeerGetsItsOwnMappingOfTheSameSharedMemory) {
 // M-5. RetireThrough must NOT hand back a slot borrowed into the GPU timeline. The first
 // version called RingConsumer::PublishRetired(), which stores the local tail into BOTH tails
 // and therefore frees every popped byte regardless of kRecBorrowSlot - defeating the reason the
-// ring carries two tails at all (Ring.h:24-27) and letting the producer overwrite a slot the
+// ring carries two tails at all (Ring.h's header comment) and letting the producer overwrite a slot the
 // GPU is still reading. Nothing sets kRecBorrowSlot yet; this is the case that has to be true
 // on the day something does.
 TEST(SessionTest, ABorrowedSlotIsNotHandedBackUntilItIsReleased) {
@@ -1184,8 +1220,7 @@ TEST(SessionTest, ABorrowedSlotIsNotHandedBackUntilItIsReleased) {
             sawBorrow = true;
         }
         ++seen;
-    })) {
-    }
+    })) {}
     ASSERT_EQ(seen, 3);
     ASSERT_TRUE(sawBorrow) << "the producer dropped kRecBorrowSlot, so this case proved nothing";
 
@@ -1198,22 +1233,19 @@ TEST(SessionTest, ABorrowedSlotIsNotHandedBackUntilItIsReleased) {
     EXPECT_EQ(session.Control().cmdRetiredTail.load(), firstRecordEnd);
     EXPECT_LT(session.Control().cmdRetiredTail.load(), session.Control().cmdAppliedTail.load())
         << "a borrowed slot was handed back to the producer while the GPU may still read it";
-    EXPECT_TRUE(RingCursorsValid(session.Control(), RingCursorSet::Cmd,
-                                 session.serverSegments.CmdRingCapacity()));
+    EXPECT_TRUE(RingCursorsValid(session.Control(), RingCursorSet::Cmd, session.serverSegments.CmdRingCapacity()));
 
     // completedFrameSerial passed it: now the rest comes back.
     session.consumer.RetireBorrowedUpTo(session.cmdConsumer.LocalTail());
     EXPECT_EQ(session.Control().cmdRetiredTail.load(), session.Control().cmdAppliedTail.load());
-    EXPECT_TRUE(RingCursorsValid(session.Control(), RingCursorSet::Cmd,
-                                 session.serverSegments.CmdRingCapacity()));
+    EXPECT_TRUE(RingCursorsValid(session.Control(), RingCursorSet::Cmd, session.serverSegments.CmdRingCapacity()));
 }
 
 // q-1. Teardown's drain keys on the PRODUCER's own last-published seq, not on
-// RingControl::submittedSeq: Ring.h:72-77 permits that watermark to be published lazily, so a
+// RingControl::submittedSeq: Ring.h's header comment permits that watermark to be published lazily, so a
 // drain that trusted it would under-wait and free an emitter-owned var-tail while a record
-// still names it. With the verb barrier armed the two are equal; under
-// MOBILEGL_IPC_VERB_BARRIER=0 - R-1's negative control, which the phase must run once - they
-// are not.
+// still names it. Run-ahead and the batched waits publish without waiting, so at teardown the
+// two may differ.
 TEST(SessionTest, TheProducerRemembersWhatItPublishedEvenIfTheWatermarkLags) {
     SessionFixture session;
     ASSERT_TRUE(session.Build(TestSizes()));
@@ -1256,8 +1288,7 @@ TEST(SessionTest, TheProducersParkLedgerCountsItsOwnWaitsAndNotTheBellsOtherWait
     // A SECOND SUBSYSTEM waits on the same bell, exactly as the encoder does. spinUs 0 and a
     // condition that never flips, so it goes straight to the blocking park.
     std::atomic<std::uint32_t> parked{0};
-    EXPECT_FALSE(session.clientTransport->SelfDoorbell().Wait(
-        parked, [] { return false; }, 0, 20));
+    EXPECT_FALSE(session.clientTransport->SelfDoorbell().Wait(parked, [] { return false; }, 0, 20));
     EXPECT_EQ(session.producer.Waits(), waitsBefore)
         << "a foreign wait on the shared bell moved the producer's wait count";
     EXPECT_EQ(session.producer.Parks(), parksBefore)
@@ -1288,8 +1319,8 @@ TEST(SessionTest, TheProducersParkLedgerCountsItsOwnWaitsAndNotTheBellsOtherWait
 // simplified away"; it did not, and s1-v3.md says so.
 TEST(SessionTest, ANullUnionFrameVerifiesWhichIsThePremiseOfBothHandshakeGuards) {
     ::flatbuffers::FlatBufferBuilder builder(256);
-    auto envelope = ::MobileGL::Wire::CreateCtrlEnvelope(builder, ::MobileGL::Wire::CtrlMsg::Hello,
-                                                         ::flatbuffers::Offset<void>());
+    auto envelope =
+        ::MobileGL::Wire::CreateCtrlEnvelope(builder, ::MobileGL::Wire::CtrlMsg::Hello, ::flatbuffers::Offset<void>());
     ::MobileGL::Wire::FinishCtrlEnvelopeBuffer(builder, envelope);
 
     ::flatbuffers::Verifier verifier(builder.GetBufferPointer(), builder.GetSize());
@@ -1297,8 +1328,7 @@ TEST(SessionTest, ANullUnionFrameVerifiesWhichIsThePremiseOfBothHandshakeGuards)
         << "if this ever starts failing, the guard in both handshakes may be relaxed";
     ASSERT_TRUE(::MobileGL::Wire::CtrlEnvelopeBufferHasIdentifier(builder.GetBufferPointer()));
 
-    const ::MobileGL::Wire::CtrlEnvelope* parsed =
-        ::MobileGL::Wire::GetCtrlEnvelope(builder.GetBufferPointer());
+    const ::MobileGL::Wire::CtrlEnvelope* parsed = ::MobileGL::Wire::GetCtrlEnvelope(builder.GetBufferPointer());
     ASSERT_NE(parsed, nullptr);
     EXPECT_EQ(parsed->msg_type(), ::MobileGL::Wire::CtrlMsg::Hello);
     // The whole finding, in one line: the tag says Hello and there is no Hello.
@@ -1359,15 +1389,13 @@ TEST(SessionTest, TheStageCursorTripleStaysDeadAcrossAWholeSession) {
     for (int index = 0; index < kRecords; ++index) {
         void* payload = nullptr;
         while ((payload = session.cmdProducer.Reserve(1, kRecNone, 32)) == nullptr) {
-            while (session.consumer.ApplyOne([&](const RingRecordView&) { ++applied; })) {
-            }
+            while (session.consumer.ApplyOne([&](const RingRecordView&) { ++applied; })) {}
             session.consumer.RetireThrough(session.consumer.AppliedSeq());
         }
         std::memset(payload, index & 0xFF, 32);
         session.producer.PublishAndNotify(static_cast<std::uint64_t>(index + 1));
     }
-    while (session.consumer.ApplyOne([&](const RingRecordView&) { ++applied; })) {
-    }
+    while (session.consumer.ApplyOne([&](const RingRecordView&) { ++applied; })) {}
     session.consumer.RetireThrough(session.consumer.AppliedSeq());
     ASSERT_EQ(applied, kRecords);
 
@@ -1424,8 +1452,7 @@ TEST(SessionTest, ARecordWearingThePadBitIsDeliveredRatherThanEatenAsAFiller) {
         seenKind = view.kind;
         seenFlags = view.flags;
         ++seen;
-    })) {
-    }
+    })) {}
     EXPECT_EQ(seen, 1) << "the record was skipped as a wrap filler because it wore bit 2 - Pop's "
                           "kind check (a filler is kRecPad AND kind == kRingPadRecordKind) is the "
                           "only thing between a stamped header and a silently deleted record";
@@ -1444,8 +1471,7 @@ TEST(SessionTest, ARecordWearingThePadBitIsDeliveredRatherThanEatenAsAFiller) {
     stamped.flags = static_cast<std::uint16_t>(stamped.flags | kRecPad);
     std::memcpy(headerBytes, &stamped, sizeof(stamped));
     session.producer.PublishAndNotify(2);
-    while (session.consumer.ApplyOne([&](const RingRecordView&) { ++seen; })) {
-    }
+    while (session.consumer.ApplyOne([&](const RingRecordView&) { ++seen; })) {}
     EXPECT_EQ(seen, 1) << "a genuine filler was delivered as a record: Pop's skip was removed, "
                           "not narrowed";
     EXPECT_EQ(session.Control().Progress.appliedSeq.load(), 1u) << "a filler advanced appliedSeq (R-9)";
@@ -1462,8 +1488,7 @@ TEST(SessionTest, ABorrowSlotSightingIsCountedRatherThanJustActedOn) {
 
     ASSERT_NE(session.cmdProducer.Reserve(3, kRecBorrowSlot, 16), nullptr);
     session.producer.PublishAndNotify(1);
-    while (session.consumer.ApplyOne([](const RingRecordView&) {})) {
-    }
+    while (session.consumer.ApplyOne([](const RingRecordView&) {})) {}
     EXPECT_EQ(session.consumer.BorrowedRecordsSeen(), 1u)
         << "a kRecBorrowSlot record went by unnamed; in P5 that bit can only be kHostSpan";
 }

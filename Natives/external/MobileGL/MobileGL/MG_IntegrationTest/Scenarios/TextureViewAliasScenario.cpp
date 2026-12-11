@@ -6,8 +6,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 //
-// Scenario - THE OWNER-KEYED EMISSION CURSOR (P3b/P4b, wave 2-D; ROADMAP's "dirty 归属反转 -
-// 按存储属主键控的发射游标"). THE VERIFICATION HALF.
+// Scenario - THE OWNER-KEYED EMISSION CURSOR (P3b/P4b, wave 2-D; ROADMAP's "dirty ownership inversion -
+// an emission cursor keyed on the storage owner"). THE VERIFICATION HALF.
 //
 // THE CODE HALF ALREADY LANDED and this file is the gate it never had:
 //
@@ -30,8 +30,8 @@
 // That is exactly the shape SSIM and every ordinary pixel case go green over.
 //
 // SO THE CLAIM IS ASSERTED ON BOTH CHANNELS AT ONCE, and neither alone is the gate
-// (notes/recovered/wf2/final/part3.md 7.3, "门：新增场景，通过 view 上传、经属主采样（以及反
-// 向），跨 draw 边界各一次"):
+// (7.3, "gate: a new scenario that uploads through a view, samples through the owner
+// (and the reverse), once each across a draw boundary"):
 //
 //   PIXELS     an upload through one name must be visible through the other name, in the SAME
 //              frame it was issued - and the layers the view does not address must not move.
@@ -51,7 +51,7 @@
 // MarkStorageDirtyRegion call PipeNoteLevelDirty on ITSELF instead of forwarding to the owner -
 // i.e. build the two-cursor shape the design rejects. Case (a) then goes red on stale OWNER
 // texels AND on a SubDataCount that did not move, which is the pair this file exists to make
-// simultaneous. Recorded in docs/Disaggregated/notes/p34b/espryt-d2.md.
+// simultaneous. Recorded in the phase notes.
 //
 // VIEWS ARE OPT-IN ON ESPRYT. DirectGLES withholds GL_ARB_texture_view unless
 // MOBILEGL_ESPRYT_ENABLE_TEXTURE_VIEW=1 (ConfigLoader.cpp:213, Config.h:72), so every lane that
@@ -119,8 +119,8 @@ void main() { oColor = texture(uTex, vec3(vUv, float(uLayer))); }
         };
 
         std::string Describe(const Rgba8& c) {
-            return "rgba(" + std::to_string(c.r) + "," + std::to_string(c.g) + "," + std::to_string(c.b) +
-                   "," + std::to_string(c.a) + ")";
+            return "rgba(" + std::to_string(c.r) + "," + std::to_string(c.g) + "," + std::to_string(c.b) + "," +
+                   std::to_string(c.a) + ")";
         }
 
         class TextureViewAliasScenario : public ScenarioTest {
@@ -184,8 +184,7 @@ void main() { oColor = texture(uTex, vec3(vUv, float(uLayer))); }
                 glBindTexture(GL_TEXTURE_2D, 0);
                 GLuint view = 0;
                 glGenTextures(1, &view);
-                while (glGetError() != GL_NO_ERROR) {
-                }
+                while (glGetError() != GL_NO_ERROR) {}
                 glTextureView(view, GL_TEXTURE_2D, storage, GL_RGBA8, 0, 1, 0, 1);
                 const bool usable = glGetError() == GL_NO_ERROR;
                 glDeleteTextures(1, &view);
@@ -221,47 +220,45 @@ void main() { oColor = texture(uTex, vec3(vUv, float(uLayer))); }
             }
 
             static Rgba8 LayerSeed(int layer) {
-                return Rgba8{static_cast<std::uint8_t>(10 + layer * 20),
-                             static_cast<std::uint8_t>(200 - layer * 20), 30, 255};
+                return Rgba8{static_cast<std::uint8_t>(10 + layer * 20), static_cast<std::uint8_t>(200 - layer * 20),
+                             30, 255};
             }
 
-            static std::vector<std::uint8_t> Fill(Rgba8 colour) {
+            static std::vector<std::uint8_t> Fill(Rgba8 color) {
                 std::vector<std::uint8_t> texels(static_cast<std::size_t>(kSize) * kSize * 4);
                 for (std::size_t i = 0; i < texels.size(); i += 4) {
-                    texels[i + 0] = colour.r;
-                    texels[i + 1] = colour.g;
-                    texels[i + 2] = colour.b;
-                    texels[i + 3] = colour.a;
+                    texels[i + 0] = color.r;
+                    texels[i + 1] = color.g;
+                    texels[i + 2] = color.b;
+                    texels[i + 3] = color.a;
                 }
                 return texels;
             }
 
-            void UploadLayerThroughOwner(GLuint owner, int layer, Rgba8 colour) {
-                const std::vector<std::uint8_t> texels = Fill(colour);
+            void UploadLayerThroughOwner(GLuint owner, int layer, Rgba8 color) {
+                const std::vector<std::uint8_t> texels = Fill(color);
                 glBindTexture(GL_TEXTURE_2D_ARRAY, owner);
                 glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-                glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, layer, kSize, kSize, 1, GL_RGBA,
-                                GL_UNSIGNED_BYTE, texels.data());
+                glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, layer, kSize, kSize, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                                texels.data());
                 glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
             }
 
             // THE VIEW-SIDE WRITE. A single-layer GL_TEXTURE_2D view of the array: its own level 0
             // is the owner's level <minLevel>, and its own layer 0 is the owner's layer
             // kViewLayer. glTexSubImage2D here is what ToOwnerRegionOffset has to move.
-            void UploadThroughView(GLuint view, Rgba8 colour) {
-                const std::vector<std::uint8_t> texels = Fill(colour);
+            void UploadThroughView(GLuint view, Rgba8 color) {
+                const std::vector<std::uint8_t> texels = Fill(color);
                 glBindTexture(GL_TEXTURE_2D, view);
                 glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kSize, kSize, GL_RGBA, GL_UNSIGNED_BYTE,
-                                texels.data());
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kSize, kSize, GL_RGBA, GL_UNSIGNED_BYTE, texels.data());
                 glBindTexture(GL_TEXTURE_2D, 0);
             }
 
             GLuint MakeLayerView(GLuint owner) {
                 const GLuint view = MakeTexture();
                 glTextureView(view, GL_TEXTURE_2D, owner, GL_RGBA8, 0, 1, kViewLayer, 1);
-                EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR))
-                    << "2D_ARRAY -> 2D is a legal view pair";
+                EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR)) << "2D_ARRAY -> 2D is a legal view pair";
                 glBindTexture(GL_TEXTURE_2D, view);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -298,7 +295,7 @@ void main() { oColor = texture(uTex, vec3(vUv, float(uLayer))); }
             }
 
             // Whole-region rather than a spot check, for the reason HeadlessGL.h gives: three of
-            // four vertices carrying stale data still paints a correct centre pixel.
+            // four vertices carrying stale data still paints a correct center pixel.
             void ExpectWholeSurface(const Image& image, Rgba8 expected, const char* what) {
                 int offenders = 0;
                 Rgba8 firstOffender{};
@@ -326,9 +323,8 @@ void main() { oColor = texture(uTex, vec3(vUv, float(uLayer))); }
                     }
                 }
                 EXPECT_EQ(offenders, 0) << what << ": " << offenders << " of " << total
-                                        << " pixels disagree; first at (" << firstX << ", " << firstY
-                                        << ") is " << Describe(firstOffender) << ", expected "
-                                        << Describe(expected) << " +/- 2";
+                                        << " pixels disagree; first at (" << firstX << ", " << firstY << ") is "
+                                        << Describe(firstOffender) << ", expected " << Describe(expected) << " +/- 2";
             }
 
             // ---- the emitter half -------------------------------------------------------------
@@ -350,8 +346,7 @@ void main() { oColor = texture(uTex, vec3(vUv, float(uLayer))); }
                     return after.RefusedSubDataCount - before.RefusedSubDataCount;
                 }
                 unsigned long long DescribedDelta() const {
-                    return (after.CreateCount - before.CreateCount) +
-                           (after.RespecifyCount - before.RespecifyCount);
+                    return (after.CreateCount - before.CreateCount) + (after.RespecifyCount - before.RespecifyCount);
                 }
             };
 
@@ -388,8 +383,7 @@ void main() { oColor = texture(uTex, vec3(vUv, float(uLayer))); }
                     return;
                 }
                 EXPECT_GT(window.SubDataDelta(), 0u)
-                    << what << ": the client texture emitter described "
-                    << window.DescribedDelta()
+                    << what << ": the client texture emitter described " << window.DescribedDelta()
                     << " texture(s) across this draw and put NO resource_subdata on the wire. A "
                        "drain that runs and emits nothing is exactly what a per-NAME emission "
                        "cursor produces when a view and its owner each hold one: whichever cursor "

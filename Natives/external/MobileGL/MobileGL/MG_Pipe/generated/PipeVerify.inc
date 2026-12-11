@@ -83,7 +83,6 @@ inline Bool MGPipeVerify(const MGPAttribValue& a, const MGPAttribValue& b, const
 inline Bool MGPipeVerify(const MGPVertexAttribDefaults& a, const MGPVertexAttribDefaults& b, const char** outField);
 inline Bool MGPipeVerify(const MGPPixelPackState& a, const MGPPixelPackState& b, const char** outField);
 inline Bool MGPipeVerify(const MGPPatchState& a, const MGPPatchState& b, const char** outField);
-inline Bool MGPipeVerify(const ResidualValueBlock& a, const ResidualValueBlock& b, const char** outField);
 inline Bool MGPipeVerify(const MGPResidualValueState& a, const MGPResidualValueState& b, const char** outField);
 inline Bool MGPipeVerify(const MGPSubRegion& a, const MGPSubRegion& b, const char** outField);
 inline Bool MGPipeVerify(const MGPSubData& a, const MGPSubData& b, const char** outField);
@@ -95,6 +94,7 @@ inline Bool MGPipeVerify(const MGPBlit& a, const MGPBlit& b, const char** outFie
 inline Bool MGPipeVerify(const MGPClear& a, const MGPClear& b, const char** outField);
 inline Bool MGPipeVerify(const MGPMipPlan& a, const MGPMipPlan& b, const char** outField);
 inline Bool MGPipeVerify(const MGPReadbackInfo& a, const MGPReadbackInfo& b, const char** outField);
+inline Bool MGPipeVerify(const MGPReadbackToBuffer& a, const MGPReadbackToBuffer& b, const char** outField);
 inline Bool MGPipeVerify(const MGPDrawInfo& a, const MGPDrawInfo& b, const char** outField);
 inline Bool MGPipeVerify(const MGPDrawRange& a, const MGPDrawRange& b, const char** outField);
 inline Bool MGPipeVerify(const MGPDrawIndirect& a, const MGPDrawIndirect& b, const char** outField);
@@ -113,6 +113,8 @@ inline Bool MGPipeVerify(const MGPStreamOutputBind& a, const MGPStreamOutputBind
 inline Bool MGPipeVerify(const MGPStorageBlockBinding& a, const MGPStorageBlockBinding& b, const char** outField);
 inline Bool MGPipeVerify(const MGPCopyFromFramebuffer& a, const MGPCopyFromFramebuffer& b, const char** outField);
 inline Bool MGPipeVerify(const MGPApplierReset& a, const MGPApplierReset& b, const char** outField);
+inline Bool MGPipeVerify(const MGPBindContext& a, const MGPBindContext& b, const char** outField);
+inline Bool MGPipeVerify(const MGPSharedImageOp& a, const MGPSharedImageOp& b, const char** outField);
 inline Bool MGPipeVerify(const MGPContextValues& a, const MGPContextValues& b, const char** outField);
 inline Bool MGPipeVerify(const MGPProgramBindings& a, const MGPProgramBindings& b, const char** outField);
 inline Bool MGPipeVerify(const MGPProgramSamplerUnit& a, const MGPProgramSamplerUnit& b, const char** outField);
@@ -206,8 +208,6 @@ struct MGPipeHasFieldVerifier<MGPPixelPackState> : std::true_type {};
 template <>
 struct MGPipeHasFieldVerifier<MGPPatchState> : std::true_type {};
 template <>
-struct MGPipeHasFieldVerifier<ResidualValueBlock> : std::true_type {};
-template <>
 struct MGPipeHasFieldVerifier<MGPResidualValueState> : std::true_type {};
 template <>
 struct MGPipeHasFieldVerifier<MGPSubRegion> : std::true_type {};
@@ -229,6 +229,8 @@ template <>
 struct MGPipeHasFieldVerifier<MGPMipPlan> : std::true_type {};
 template <>
 struct MGPipeHasFieldVerifier<MGPReadbackInfo> : std::true_type {};
+template <>
+struct MGPipeHasFieldVerifier<MGPReadbackToBuffer> : std::true_type {};
 template <>
 struct MGPipeHasFieldVerifier<MGPDrawInfo> : std::true_type {};
 template <>
@@ -265,6 +267,10 @@ template <>
 struct MGPipeHasFieldVerifier<MGPCopyFromFramebuffer> : std::true_type {};
 template <>
 struct MGPipeHasFieldVerifier<MGPApplierReset> : std::true_type {};
+template <>
+struct MGPipeHasFieldVerifier<MGPBindContext> : std::true_type {};
+template <>
+struct MGPipeHasFieldVerifier<MGPSharedImageOp> : std::true_type {};
 template <>
 struct MGPipeHasFieldVerifier<MGPContextValues> : std::true_type {};
 template <>
@@ -532,11 +538,6 @@ inline Bool MGPipeVerify(const MGPPatchState& a, const MGPPatchState& b, const c
     return true;
 }
 
-inline Bool MGPipeVerify(const ResidualValueBlock& a, const ResidualValueBlock& b, const char** outField) {
-    MGP_FIELDS_ResidualValueBlock(MGP_VERIFY_FIELD)
-    return true;
-}
-
 inline Bool MGPipeVerify(const MGPResidualValueState& a, const MGPResidualValueState& b, const char** outField) {
     MGP_FIELDS_MGPResidualValueState(MGP_VERIFY_FIELD)
     return true;
@@ -589,6 +590,11 @@ inline Bool MGPipeVerify(const MGPMipPlan& a, const MGPMipPlan& b, const char** 
 
 inline Bool MGPipeVerify(const MGPReadbackInfo& a, const MGPReadbackInfo& b, const char** outField) {
     MGP_FIELDS_MGPReadbackInfo(MGP_VERIFY_FIELD)
+    return true;
+}
+
+inline Bool MGPipeVerify(const MGPReadbackToBuffer& a, const MGPReadbackToBuffer& b, const char** outField) {
+    MGP_FIELDS_MGPReadbackToBuffer(MGP_VERIFY_FIELD)
     return true;
 }
 
@@ -682,6 +688,16 @@ inline Bool MGPipeVerify(const MGPApplierReset& a, const MGPApplierReset& b, con
     return true;
 }
 
+inline Bool MGPipeVerify(const MGPBindContext& a, const MGPBindContext& b, const char** outField) {
+    MGP_FIELDS_MGPBindContext(MGP_VERIFY_FIELD)
+    return true;
+}
+
+inline Bool MGPipeVerify(const MGPSharedImageOp& a, const MGPSharedImageOp& b, const char** outField) {
+    MGP_FIELDS_MGPSharedImageOp(MGP_VERIFY_FIELD)
+    return true;
+}
+
 inline Bool MGPipeVerify(const MGPContextValues& a, const MGPContextValues& b, const char** outField) {
     MGP_FIELDS_MGPContextValues(MGP_VERIFY_FIELD)
     return true;
@@ -749,4 +765,4 @@ inline Bool MGPipeVerify(const MGPVertexBindingPointWire& a, const MGPVertexBind
 
 #undef MGP_VERIFY_FIELD
 
-inline constexpr SizeT kMGPipeVerifiedPayloadCount = 82;
+inline constexpr SizeT kMGPipeVerifiedPayloadCount = 84;

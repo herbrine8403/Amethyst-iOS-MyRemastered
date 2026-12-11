@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+# MobileGL - scripts/ci/ph_latch_sites.py
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Licensed under the GNU Lesser General Public License v3.0:
+#   https://www.gnu.org/licenses/gpl-3.0.txt
+#   https://www.gnu.org/licenses/lgpl-3.0.txt
+# SPDX-License-Identifier: LGPL-3.0-only
+# End of Source File Header
+
 """PH-1 (3) / Ph fuzz arm 2: the site -> raw-peer control map, checked (P7 package F2 latch).
 
 WHAT IT CHECKS. PH-1 (3) (ID-P7-1) converts the named faults whose input bytes the PEER wrote into a
@@ -38,12 +46,14 @@ TEST = ROOT / "MobileGL" / "MG_Test" / "Wire" / "PeerLatchTest.cpp"
 FILES = {
     "PipeWireCodec.cpp": ROOT / "MobileGL" / "MG_Remote" / "Wire" / "PipeWireCodec.cpp",
     "PipeApplier.cpp": ROOT / "MobileGL" / "MG_Remote" / "Server" / "PipeApplier.cpp",
+    # P13 W5: the record verbs ServerVerbSink applied moved to their own consumer, with their latches.
+    "RecordVerbSink.cpp": ROOT / "MobileGL" / "MG_Backend" / "Record" / "RecordVerbSink.cpp",
     "ServerLoop.cpp": ROOT / "MobileGL" / "MG_Remote" / "Server" / "ServerLoop.cpp",
     "SurfaceOpCodec.cpp": ROOT / "MobileGL" / "MG_Remote" / "Protocol" / "SurfaceOpCodec.cpp",
 }
 
 # (file, a substring of the site's line) -> why no peer byte reaches it. The site is converted
-# anyway - it is on the decode path and returns like its neighbours - and the reason names the
+# anyway - it is on the decode path and returns like its neighbors - and the reason names the
 # earlier check that refuses the same bytes first.
 UNREACHABLE = [
     ("PipeWireCodec.cpp", '"segment-resolve"',
@@ -73,6 +83,11 @@ UNREACHABLE = [
     ("ServerLoop.cpp", '"surfaceDestroyed"',
      "raised by the server's own display (surfaceDestroyed -> ServerDisplay::Detach), never by the "
      "peer's bytes; ServerLoopTest's lost-window case is its negative control"),
+    # P9 (CONTRACT-P9.md §1): the pack-buffer read's decline. The reply form's twin answers
+    # DECLINED for the same case and has no row either.
+    ("RecordVerbSink.cpp", 'Fatal{ReadbackDeclined, "ReadPixelsToBuffer"}',
+     "both server backends install GL.ReadPixels; no record bytes can take the slot away, so the "
+     "arm exists only for a backend that never had one"),
 ]
 
 REMOTE = ROOT / "MobileGL" / "MG_Remote"
@@ -92,7 +107,7 @@ MECHANICS = [
     # pattern may not leave DrainRing's body (`\n    }\n` closes a member function in ServerLoop.cpp).
     (REMOTE / "Server" / "ServerLoop.cpp",
      "DrainRing: no record is popped once the session latched (checked immediately before every pop)",
-     r"Uint64 ServerLoop::DrainRing\(\) \{(?:(?!\n    \}\n).)*?for \(;;\) \{\s*if \(SessionLatched\(\)\) break;",
+     r"Uint64 ServerLoop::DrainRing\([^)]*\) \{(?:(?!\n    \}\n).)*?for \(;;\) \{\s*if \(SessionLatched\(\)\) break;",
      [("ServerLoopTest.cpp", "ALatchedRecordEndsItsBatchAndTheApplyThreadLeavesWithoutAStop"),
       ("PeerLatchTest.cpp", "ALatchedRecordIsTheLastRecordItsBatchApplies"),
       ("ServerLoopTest.cpp", "ALatchFromAnotherThreadBetweenTwoRecordsStopsTheNextPop")]),
@@ -112,8 +127,11 @@ MECHANICS = [
     (REMOTE / "Server" / "PipeApplier.cpp", "ApplyOne: the pre-gate runs before the verb stamp and the barrier read",
      r"if \(!m_decoder\.AdmitOrDecline\(record\)\) return false;\s*const Bool wireSaysBarriered",
      [("ServerLoopTest.cpp", "ARecordShorterThanItsTypeIsLatchedBeforeTheApplierStampsIt")]),
+    # P14 S2: the latch is the CALLING THREAD'S DOMAIN now (FatalFunnel.h), so the unarmed arm
+    # reads the domain's own word instead of the process's - the mechanism and every case below
+    # are unchanged, and a session's domain being unarmed is still SessionFail byte for byte.
     (REMOTE / "FatalFunnel.cpp", "SessionLatch: first fault wins, every fault counted, one SessionFault; unarmed it dies",
-     r"if \(!g_latchArmed\.load\(std::memory_order_acquire\)\) \{\s*SessionFail\(",
+     r"if \(!latch\.armed\.load\(std::memory_order_acquire\)\) \{\s*SessionFail\(",
      [("ServerLoopTest.cpp", "AnArmedSessionLatchKeepsTheFirstFaultCountsEveryOneAndPublishesOnce"),
       ("ServerLoopTest.cpp", "AnUnarmedSessionLatchDiesWithItsLineLikeSessionFail")]),
 ]
@@ -146,7 +164,8 @@ def print_mechanics():
               ", ".join(f"`{case_suite(f, c)}.{c}` ({f})" for f, c in cases) + " |")
 
 
-LATCH_CALL = re.compile(r"(?<![A-Za-z0-9_])(SessionLatch|WireProtocolLatchAt|WireProtocolLatch)\s*\(")
+# P13 W5: MGPipeRecordLatch is SessionLatch through the record arm's seam (MG_Pipe/PipeSessionFail.h).
+LATCH_CALL = re.compile(r"(?<![A-Za-z0-9_])(SessionLatch|MGPipeRecordLatch|WireProtocolLatchAt|WireProtocolLatch)\s*\(")
 STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
 CONVERSION = re.compile(r"%[-+ #0-9.]*(?:hh|h|ll|l|z|j|t)?[diouxXcsp]")
 
@@ -274,7 +293,7 @@ def latch_sites():
                 if re.search(r"\bBool\s+WireProtocolLatch(At)?\s*\(", previous):
                     continue  # the SessionLatch inside the helper: its callers are the sites
                 args = string_args(call_text(lines, index, match.start()))
-                if match.group(1) == "SessionLatch":
+                if match.group(1) in ("SessionLatch", "MGPipeRecordLatch"):
                     fmt = next((a for a in args[1:] if a is not None), None)
                 elif match.group(1) == "WireProtocolLatch":
                     fmt = None if args[0] is None else (

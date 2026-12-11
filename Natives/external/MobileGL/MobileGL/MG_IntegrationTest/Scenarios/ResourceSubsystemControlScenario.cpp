@@ -11,8 +11,8 @@
 // P3a migrates two subsystems: kMGPipeSubsystemResources (bit 7, the resource_* family) and
 // kMGPipeSubsystemVertexInput (bit 8, vertex elements / buffers / index). The push build's default
 // mask becomes kMGPipeSubsystemsMigratedAtP3a = 0x1ff, and P2's 0x7f survives as the control that
-// clears exactly those two bits - MGPipe.h:79's rule that every phase's constant keeps meaning what
-// it meant, so an operator's recorded mask is still readable a phase later.
+// clears exactly those two bits - the rule in MGPipe.h's MOBILEGL_PIPE_PUSH bitmask section that every
+// phase's constant keeps meaning what it meant, so an operator's recorded mask is still readable a phase later.
 //
 // That A/B is what every "push vs pull" number in MEASUREMENTS.md is taken against, and it has one
 // characteristic failure mode: the bits stop steering anything, both arms run the same code, and
@@ -33,8 +33,8 @@
 //       fails: with bit 7 ignored, this arm would report the same non-zero count as the other one.
 //
 //   both arms
-//       THE PIXELS MUST NOT MOVE. The arena is filled with one solid-colour quad and drawn, and
-//       both arms must read back that colour. "The counters moved and the picture did not" is the
+//       THE PIXELS MUST NOT MOVE. The arena is filled with one solid-color quad and drawn, and
+//       both arms must read back that color. "The counters moved and the picture did not" is the
 //       whole claim - a switch that changed what is drawn would not be an A/B, it would be a bug.
 //
 // WHY IT CAN SKIP. The counter is emitted by the client-side resource tracker (P3a package B), and
@@ -101,8 +101,8 @@ namespace MGITest {
         // path because the fix was not yet in this branch's history and the workload reproduced
         // as a hard SIGSEGV in the vertex fetch; that detour is what ID-9 supersedes.
         //
-        // The COUNT is unaffected by the change: two storage definitions either way, which is
-        // what ARCHITECTURE.md:474 prices.
+        // The COUNT is unaffected by the change: two storage definitions either way, and an
+        // adopted store costs one map_persistent round trip per storage definition.
         constexpr int kDefinitionsInTheWindow = 2;
         constexpr int kDrawsPerDefinition = 3;
         constexpr int kInset = 2;
@@ -227,8 +227,8 @@ void main() { oColor = vec4(vColor, 1.0); }
                 glBindBuffer(GL_ARRAY_BUFFER, m_arena);
                 glBufferData(GL_ARRAY_BUFFER, kArenaBytes, nullptr, GL_DYNAMIC_DRAW);
                 const std::vector<Vertex> vertices = Quad(r, g, b);
-                glBufferSubData(GL_ARRAY_BUFFER, kVertexOffset,
-                                GLsizeiptr(vertices.size() * sizeof(Vertex)), vertices.data());
+                glBufferSubData(GL_ARRAY_BUFFER, kVertexOffset, GLsizeiptr(vertices.size() * sizeof(Vertex)),
+                                vertices.data());
                 if (index == 0) {
                     glBindVertexArray(m_vao);
                     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex),
@@ -284,15 +284,15 @@ void main() { oColor = vec4(vColor, 1.0); }
             RecordProperty("stats_line", window.line.c_str());
 
             const long long roundtrips = PipeStatsWindow::CounterOrAbsent(window, "mpr");
-            ASSERT_GE(roundtrips, 0)
-                << "the summary line carries no mpr= field, so this build's PipeStats has no "
-                   "map-persistent-roundtrips counter to read: "
-                << window.line;
+            ASSERT_GE(roundtrips, 0) << "the summary line carries no mpr= field, so this build's PipeStats has no "
+                                        "map-persistent-roundtrips counter to read: "
+                                     << window.line;
 
             if (m_lane == kLaneOn) {
                 EXPECT_EQ(roundtrips, static_cast<long long>(kDefinitionsInTheWindow))
                     << "with bits 7|8 SET the resource family is the path a store definition takes, so "
-                       "each of the " << kDefinitionsInTheWindow
+                       "each of the "
+                    << kDefinitionsInTheWindow
                     << " definitions in this window is one map_persistent emission (mint or decline - "
                        "both need an answer from the resource owner, D-B2). "
                     << (kDefinitionsInTheWindow * kDrawsPerDefinition)
@@ -310,15 +310,14 @@ void main() { oColor = vec4(vColor, 1.0); }
                     << window.line;
             } else {
                 FAIL() << "unknown " << kLaneMarker << " value '" << m_lane
-                       << "': the arms are on / off. Reading an unrecognised name as either would make "
+                       << "': the arms are on / off. Reading an unrecognized name as either would make "
                           "this lane assert the other arm's expectation while claiming to test this one.";
             }
 
             // ... and the picture is the same whichever arm ran. The arena is drawn with one solid
-            // colour, so both arms must read back exactly that.
-            EXPECT_TRUE(RegionIsMostly(image, kInset, image.Width() - kInset, kInset,
-                                       image.Height() - kInset, "green", 0.0,
-                                       "the arena draw [" + m_lane + "]"))
+            // color, so both arms must read back exactly that.
+            EXPECT_TRUE(RegionIsMostly(image, kInset, image.Width() - kInset, kInset, image.Height() - kInset, "green",
+                                       0.0, "the arena draw [" + m_lane + "]"))
                 << "the subsystem bits changed what is DRAWN, which is not an A/B - the handle path and "
                    "the legacy path must produce the same pixels from the same arena.";
         }

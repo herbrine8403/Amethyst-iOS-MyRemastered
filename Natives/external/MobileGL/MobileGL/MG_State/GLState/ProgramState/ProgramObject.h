@@ -42,19 +42,17 @@ namespace MobileGL::MG_State::GLState {
         // (P0.5). Re-exported here so every existing spelling (ProgramObject::LinkArtifacts,
         // ProgramObject::TypeFacts, ...) compiles unchanged. Fully qualified on the right-hand
         // side on purpose: an unqualified `TypeFacts` would name the alias being declared.
-        using TypeFacts            = MobileGL::MG_State::GLState::TypeFacts;
-        using ResourceReflection   = MobileGL::MG_State::GLState::ResourceReflection;
-        using UniformReflection    = ResourceReflection;
-        using BlockReflection      = ResourceReflection;
-        using PipeInputReflection  = ResourceReflection;
+        using TypeFacts = MobileGL::MG_State::GLState::TypeFacts;
+        using ResourceReflection = MobileGL::MG_State::GLState::ResourceReflection;
+        using UniformReflection = ResourceReflection;
+        using BlockReflection = ResourceReflection;
+        using PipeInputReflection = ResourceReflection;
         using PipeOutputReflection = ResourceReflection;
-#if MOBILEGL_BUILD_DISAGGREGATED
         // P7 OQ-8: DirectVulkan's storage-block index space, carried in LinkArtifacts.
         using StorageBlockReflection = MobileGL::MG_State::GLState::StorageBlockReflection;
-#endif
-        using XfbVarying           = MobileGL::MG_State::GLState::XfbVarying;
-        using LinkArtifacts        = MobileGL::MG_State::GLState::LinkArtifacts;
-        using SpirvArtifacts       = MobileGL::MG_State::GLState::SpirvArtifacts;
+        using XfbVarying = MobileGL::MG_State::GLState::XfbVarying;
+        using LinkArtifacts = MobileGL::MG_State::GLState::LinkArtifacts;
+        using SpirvArtifacts = MobileGL::MG_State::GLState::SpirvArtifacts;
 
         ProgramObject(Uint externalIndex) : m_externalIndex(externalIndex), m_lifetimeId(AllocateLifetimeId()) {}
         // Cancel-not-join, exactly like ~ShaderObject: the link job owns its inputs, so an
@@ -73,6 +71,10 @@ namespace MobileGL::MG_State::GLState {
             if (std::none_of(m_shaders.begin(), m_shaders.end(), matches)) return false;
             return std::none_of(m_detachedShaders.begin(), m_detachedShaders.end(), matches);
         }
+        // The attach list as GL sees it: the attach list minus the shaders pending detach. What
+        // glGetAttachedShaders and GL_ATTACHED_SHADERS answer from - the raw list keeps a detached
+        // shader until the next link consumes the detach.
+        Vector<SharedPtr<ShaderObject>> GetGLVisibleAttachedShaders() const;
         bool AttachShader(const SharedPtr<ShaderObject>& shader);
         SizeT DetachShader(const SharedPtr<ShaderObject>& shader);
         SizeT RemoveShader(const SharedPtr<ShaderObject>& shader);
@@ -83,9 +85,7 @@ namespace MobileGL::MG_State::GLState {
         void SetExplicitFragmentOutLocation(Uint index, const char* name);
         // Dual-source blend color index (glBindFragDataLocationIndexed). Takes effect on next link.
         void SetExplicitFragmentOutIndex(Uint colorIndex, const char* name);
-        void SetMaxFragmentOutputColorNumber(Int maxDrawBuffers) {
-            m_maxFragmentOutputColorNumber = maxDrawBuffers;
-        }
+        void SetMaxFragmentOutputColorNumber(Int maxDrawBuffers) { m_maxFragmentOutputColorNumber = maxDrawBuffers; }
         Int GetFragmentDataLocation(const char* name);
         // Bound color index for an active fragment output (0 by default), or -1 if name is not one.
         Int GetFragmentDataIndex(const char* name);
@@ -117,10 +117,19 @@ namespace MobileGL::MG_State::GLState {
         // draws GL requires to execute, against an executable that does not carry the stage at
         // all - and stays wrong until the application happens to relink.
         Bool HasLinkedShaderStage(ShaderStage stage) const {
-            return std::any_of(m_linkedShaderSnapshot.begin(), m_linkedShaderSnapshot.end(),
-                               [stage](const LinkedShaderRef& ref) {
-                                   return ref.shader && ref.shader->GetShaderStage() == stage;
-                               });
+            return std::any_of(
+                m_linkedShaderSnapshot.begin(), m_linkedShaderSnapshot.end(),
+                [stage](const LinkedShaderRef& ref) { return ref.shader && ref.shader->GetShaderStage() == stage; });
+        }
+        // HasLinkedShaderStage without the default fragment shader Link() adds to a vertex-only
+        // program on a backend that cannot run one (AddDefaultFragmentShaderIfMissing; its shader
+        // object has no name). That stage is MobileGL's, not the application's, so it is not one
+        // the GL rules about "the stages present when the program was linked" may count.
+        Bool HasApplicationLinkedShaderStage(ShaderStage stage) const {
+            return std::any_of(
+                m_linkedShaderSnapshot.begin(), m_linkedShaderSnapshot.end(), [stage](const LinkedShaderRef& ref) {
+                    return ref.shader && ref.shader->GetShaderStage() == stage && ref.shader->GetExternalIndex() != 0;
+                });
         }
         // The stage of each module of GetGeneratedSpirv(), at the SAME index and with the same
         // size: phase B emits exactly one module per entry of the snapshot above, in that order
@@ -225,9 +234,7 @@ namespace MobileGL::MG_State::GLState {
         // MGL_GLOBAL_UBO, and that block itself. DoReflection builds filtered GL-facing
         // index spaces; every public "index"-taking getter translates through them, so
         // GL and backend consumers keep seeing exactly the pre-P0a surface.
-        Int TProgramUniformIndex(Uint glIndex) const {
-            return Artifacts().glUniformIndexToTProgram[glIndex];
-        }
+        Int TProgramUniformIndex(Uint glIndex) const { return Artifacts().glUniformIndexToTProgram[glIndex]; }
         Int GlUniformIndexFromTProgram(Int tIndex) const {
             if (tIndex < 0 || tIndex >= static_cast<Int>(Artifacts().tProgramUniformIndexToGl.size())) return -1;
             return Artifacts().tProgramUniformIndexToGl[tIndex];
@@ -237,11 +244,12 @@ namespace MobileGL::MG_State::GLState {
         // properties glslang exposes but no typed getter here does.
         Int TProgramBlockIndex(Uint blockIndex) const {
             return blockIndex < Artifacts().glBlockIndexToTProgram.size()
-                ? Artifacts().glBlockIndexToTProgram[blockIndex]
-                : -1;
+                       ? Artifacts().glBlockIndexToTProgram[blockIndex]
+                       : -1;
         }
         Int GlBlockIndexFromTProgram(Int tBlockIndex) const {
-            if (tBlockIndex < 0 || tBlockIndex >= static_cast<Int>(Artifacts().tProgramBlockIndexToGl.size())) return -1;
+            if (tBlockIndex < 0 || tBlockIndex >= static_cast<Int>(Artifacts().tProgramBlockIndexToGl.size()))
+                return -1;
             return Artifacts().tProgramBlockIndexToGl[tBlockIndex];
         }
 
@@ -252,16 +260,14 @@ namespace MobileGL::MG_State::GLState {
         // glUniformBlockBinding entry point speaks THIS space and translates into the block
         // space before touching any of the block-keyed tables; the backends keep speaking the
         // block space directly. See LinkArtifacts::glUniformBlockIndexToBlock.
-        Int GetGlUniformBlockCount() const {
-            return static_cast<Int>(Artifacts().glUniformBlockIndexToBlock.size());
-        }
+        Int GetGlUniformBlockCount() const { return static_cast<Int>(Artifacts().glUniformBlockIndexToBlock.size()); }
         Bool IsActiveGlUniformBlock(Uint glUniformBlockIndex) const {
             return glUniformBlockIndex < Artifacts().glUniformBlockIndexToBlock.size();
         }
         Int BlockIndexFromGlUniformBlock(Uint glUniformBlockIndex) const {
             return glUniformBlockIndex < Artifacts().glUniformBlockIndexToBlock.size()
-                ? Artifacts().glUniformBlockIndexToBlock[glUniformBlockIndex]
-                : -1;
+                       ? Artifacts().glUniformBlockIndexToBlock[glUniformBlockIndex]
+                       : -1;
         }
         Int GlUniformBlockIndexFromBlock(Int blockIndex) const {
             if (blockIndex < 0 || blockIndex >= static_cast<Int>(Artifacts().blockIndexToGlUniformBlock.size())) {
@@ -320,9 +326,7 @@ namespace MobileGL::MG_State::GLState {
         // a block array member it reports 1, so take the count from the TType, which is authoritative
         // for both. GL 3.3 core uniforms are always sized. Takes a TProgram uniform index (the space
         // the artifacts' uniformIndexInTProgram stores).
-        GLint GetUniformArraySizeByTIndex(Int tIndex) const {
-            return GetUniformArraySizeByTIndex(Artifacts(), tIndex);
-        }
+        GLint GetUniformArraySizeByTIndex(Int tIndex) const { return GetUniformArraySizeByTIndex(Artifacts(), tIndex); }
 
         GLint GetActiveUniformArraySize(Uint index) const {
             return GetUniformArraySizeByTIndex(TProgramUniformIndex(index));
@@ -492,17 +496,15 @@ namespace MobileGL::MG_State::GLState {
             return UniformAt(Artifacts().uniformIndexInTProgram[location]).name;
         }
 
-        const String& GetActiveUniformName(Uint index) const {
-            return UniformAt(TProgramUniformIndex(index)).name;
-        }
+        const String& GetActiveUniformName(Uint index) const { return UniformAt(TProgramUniformIndex(index)).name; }
         // Sentinel for a uniform location without global-UBO backing storage (should not
         // survive linking: GenerateBinary falls back to tail-allocated scratch storage).
         static constexpr Uint kInvalidUniformOffset = MobileGL::MG_State::GLState::kInvalidUniformOffset;
         // PHASE B (joins the SPIR-V job; see EnsureSpirvJoined).
         //
         // BOUNDS-CHECKED, and that is not defensive padding - it is the load-bearing half of
-        // the "linked but not drawable" contract. A phase B that settles CANCELLED rather than
-        // Complete (its body threw, the pool failed to enqueue it, or teardown cancelled it
+        // the "linked but not drawable" contract. A phase B that settles CANCELED rather than
+        // Complete (its body threw, the pool failed to enqueue it, or teardown canceled it
         // while phase A had already published) publishes nothing, so the shadow is a
         // default-constructed SpirvArtifacts with an EMPTY uniformOffsets - while LINK_STATUS
         // stays GL_TRUE, because GL gives no way to retract one, and IsValidUniformLocation()
@@ -514,8 +516,7 @@ namespace MobileGL::MG_State::GLState {
         // same value the routing pass itself uses for a uniform the optimizer deleted.
         Uint GetUniformOffset(Uint location) const {
             const SpirvArtifacts& spirv = Spirv();
-            return location < spirv.uniformOffsets.size() ? spirv.uniformOffsets[location]
-                                                          : kInvalidUniformOffset;
+            return location < spirv.uniformOffsets.size() ? spirv.uniformOffsets[location] : kInvalidUniformOffset;
         }
         Uint GetUniformSizesInBytes(Uint location) const { return MG_Util::GetGLTypeSize(GetUniformType(location)); }
         // std140 column stride of a matrix uniform in the global UBO: every column is padded out
@@ -650,8 +651,7 @@ namespace MobileGL::MG_State::GLState {
         Bool IsUniformWrittenAtLocation(Uint location) const {
             const auto& bits = Artifacts().writtenUniformLocationBits;
             const SizeT locationWord = location / 64u;
-            return locationWord < bits.size() &&
-                   (bits[locationWord] & (Uint64{1} << (location % 64u))) != 0;
+            return locationWord < bits.size() && (bits[locationWord] & (Uint64{1} << (location % 64u))) != 0;
         }
 
         // GL active-uniform indices owning at least one written location. Empty for every
@@ -661,8 +661,15 @@ namespace MobileGL::MG_State::GLState {
 
         Int GetAttributeLocation(const String& name) {
             const auto it = std::find(Artifacts().attribs.begin(), Artifacts().attribs.end(), name);
-            return (it == Artifacts().attribs.end()) ? -1 : (Int)std::distance(Artifacts().attribs.begin(), it);
+            return (it == Artifacts().attribs.end()) ? GetAttributeArrayElementLocation(name)
+                                                     : (Int)std::distance(Artifacts().attribs.begin(), it);
         }
+        // An attribute ARRAY by its plain name or as "name[N]" (GL 4.6 core 7.3.1.1 / 11.1.1).
+        // Reflection records the array as "name[0]", so the plain name answers element 0, and
+        // "name[N]" answers the array's base location plus N times the locations one element
+        // occupies (a matrix takes one per column). -1 past the end, for a subscript on a
+        // non-array, and for a subscript the resource-name grammar rejects ("a[01]", "a[ 1]").
+        Int GetAttributeArrayElementLocation(const String& name);
         Uint32 GetActiveAttributeLocationMask() const {
             Uint32 mask = 0;
             const SizeT count = std::min<SizeT>(Artifacts().attribs.size(), 32);
@@ -688,9 +695,7 @@ namespace MobileGL::MG_State::GLState {
             }
             return mask;
         }
-        Int GetActiveFragmentOutputCount() const {
-            return static_cast<Int>(Artifacts().pipeOutputReflection.size());
-        }
+        Int GetActiveFragmentOutputCount() const { return static_cast<Int>(Artifacts().pipeOutputReflection.size()); }
         const String& GetActiveFragmentOutputName(Uint index) const {
             MOBILEGL_ASSERT(index < static_cast<Uint>(Artifacts().pipeOutputReflection.size()),
                             "ProgramObject::GetActiveFragmentOutputName: index=%u out of range", index);
@@ -698,8 +703,7 @@ namespace MobileGL::MG_State::GLState {
         }
         Int GetFragmentOutputLocation(Uint index) const {
             MOBILEGL_ASSERT(index < static_cast<Uint>(Artifacts().pipeOutputReflection.size()),
-                            "ProgramObject::GetFragmentOutputLocation: index=%u out of range",
-                            index);
+                            "ProgramObject::GetFragmentOutputLocation: index=%u out of range", index);
             return Artifacts().pipeOutputReflection[index].location;
         }
         GLint GetActiveFragmentOutputArraySize(Uint index) const {
@@ -709,8 +713,7 @@ namespace MobileGL::MG_State::GLState {
         }
         GLenum GetFragmentOutputType(Uint index) const {
             MOBILEGL_ASSERT(index < static_cast<Uint>(Artifacts().pipeOutputReflection.size()),
-                            "ProgramObject::GetFragmentOutputType: index=%u out of range",
-                            index);
+                            "ProgramObject::GetFragmentOutputType: index=%u out of range", index);
             return Artifacts().pipeOutputReflection[index].glDefineType;
         }
         GLenum GetAttribType(Uint index) const { return Artifacts().attribTypes[index]; }
@@ -732,7 +735,7 @@ namespace MobileGL::MG_State::GLState {
         }
         // PHASE B, all three (see EnsureSpirvJoined): the shadow buffer's layout is decided
         // by the OPTIMIZED SPIR-V, so it does not exist until the SPIR-V job has settled - and
-        // never exists at all for a program whose SPIR-V job settled cancelled. These three
+        // never exists at all for a program whose SPIR-V job settled canceled. These three
         // degrade to nullptr/nullptr/0 in that case, which is exactly the "no backing storage"
         // shape every caller already tests for (see GetUniformOffset's note).
         void* MapUBO() { return Spirv().globalUboScratch.data(); }
@@ -742,8 +745,31 @@ namespace MobileGL::MG_State::GLState {
         // can skip re-uploading an unchanged UBO on every draw. ~0u is reserved as the
         // backends' "never uploaded" sentinel, so skip over it on wrap.
         Uint32 GetUBOContentVersion() const { return m_uboContentVersion; }
+        // A write whose extent is not known marks the whole shadow.
         void MarkUBOContentDirty() const {
             if (++m_uboContentVersion == ~0u) m_uboContentVersion = 0;
+            m_uboDirtyBegin = 0;
+            m_uboDirtyEnd = ~Uint32{0};
+        }
+        void MarkUBOContentDirtyRange(Uint offset, Uint size) const {
+            if (++m_uboContentVersion == ~0u) m_uboContentVersion = 0;
+            m_uboDirtyBegin = std::min<Uint32>(m_uboDirtyBegin, offset);
+            m_uboDirtyEnd = std::max<Uint32>(m_uboDirtyEnd, offset + size);
+        }
+        // The byte range of the shadow written since the last take, cleared by taking it. The
+        // pipe's program emitter is its one taker: it sends this range as a span to a server
+        // that already holds the image as of its previous take. End is NOT clamped (a whole-
+        // shadow mark reads ~0u), and Begin >= End means nothing was written. A new object
+        // starts as wholly written.
+        struct UBODirtyRange {
+            Uint32 Begin;
+            Uint32 End;
+        };
+        UBODirtyRange TakeUBODirtyRange() const {
+            const UBODirtyRange range{m_uboDirtyBegin, m_uboDirtyEnd};
+            m_uboDirtyBegin = ~Uint32{0};
+            m_uboDirtyEnd = 0;
+            return range;
         }
 
         // ---- the reserved gl_NumSamples stand-in (ShaderTranspiler::NUM_SAMPLES_UNIFORM_NAME) ----
@@ -751,9 +777,10 @@ namespace MobileGL::MG_State::GLState {
         // PHASE A: answerable without joining the SPIR-V job, which is what lets the draw path ask
         // every program this question and pay nothing for the overwhelming majority that say no.
         Bool UsesReservedNumSamples() const { return Artifacts().usesReservedNumSamples; }
+        Bool IsEsOrigin() const { return Artifacts().esOrigin; }
 
         // Publishes `samples` into the global-UBO shadow. Returns false when there is nowhere to
-        // put it - no shim in this program, no SPIR-V (a cancelled phase B), or the optimizer
+        // put it - no shim in this program, no SPIR-V (a canceled phase B), or the optimizer
         // dropped the member because nothing read it after all - all of which are ordinary states,
         // not errors. A value-identical write is dropped without bumping the content version, so a
         // steady stream of draws into one framebuffer does not force a re-upload per draw.
@@ -769,9 +796,30 @@ namespace MobileGL::MG_State::GLState {
             Memcpy(&current, slot, sizeof(Int));
             if (current == samples) return true;
             Memcpy(slot, &samples, sizeof(Int));
-            MarkUBOContentDirty();
+            MarkUBOContentDirtyRange(offset, static_cast<Uint>(sizeof(Int)));
             return true;
         }
+        // ---- the reserved clip-distance enables (ShaderTranspiler::CLIP_DISTANCE_ENABLES_UNIFORM_NAME) ----
+        //
+        // Same contract as the gl_NumSamples pair above: phase-A gate, value-identical writes
+        // dropped without a content-version bump, false when there is nowhere to put it.
+        Bool UsesReservedClipDistanceEnables() const { return Artifacts().usesReservedClipDistanceEnables; }
+        Bool WriteReservedClipDistanceEnables(Uint32 enables) {
+            if (!UsesReservedClipDistanceEnables()) return false;
+            SpirvArtifacts& spirv = Spirv();
+            const Uint offset = spirv.reservedClipDistanceEnablesOffset;
+            if (offset == kInvalidUniformOffset) return false;
+            if (static_cast<SizeT>(offset) + sizeof(Uint32) > spirv.globalUboScratch.size()) return false;
+
+            Uint8* const slot = spirv.globalUboScratch.data() + offset;
+            Uint32 current = 0;
+            Memcpy(&current, slot, sizeof(Uint32));
+            if (current == enables) return true;
+            Memcpy(slot, &enables, sizeof(Uint32));
+            MarkUBOContentDirtyRange(offset, static_cast<Uint>(sizeof(Uint32)));
+            return true;
+        }
+        Bool ClipDistanceEmulated() const { return Spirv().clipDistanceEmulated; }
         // ---- glUniform* inside the phase-A -> phase-B window ----
         //
         // True while the program is fully linked and fully queryable but its uniform shadow's
@@ -811,7 +859,8 @@ namespace MobileGL::MG_State::GLState {
         }
         void SetBackendHashMemo(Uint flags, Uint64 hash) const {
             if (m_backendHashMemoVersion != m_backendStateVersion) {
-                for (auto& slot : m_backendHashMemoSlots) slot.valid = false;
+                for (auto& slot : m_backendHashMemoSlots)
+                    slot.valid = false;
                 m_backendHashMemoVersion = m_backendStateVersion;
                 m_backendHashMemoNextSlot = 0;
             }
@@ -842,10 +891,10 @@ namespace MobileGL::MG_State::GLState {
             ++m_backendStateVersion;
             // IMAGE units get their own generation, and it is not redundant with the one
             // above. A sampler unit is re-issued to the driver per draw as a plain
-            // glUniform1i, so a backend can honour a change without rebuilding anything; an
+            // glUniform1i, so a backend can honor a change without rebuilding anything; an
             // image unit cannot be, because ES forbids glUniform1i on image uniforms - Espryt
             // has to BAKE it into the ESSL it generates (RebindImageUniformsToFrontendUnits),
-            // which means the change is only honoured by regenerating the program. That
+            // which means the change is only honored by regenerating the program. That
             // regeneration is gated on link-shaped versions, so without a counter that moves
             // here the new unit would never reach the driver.
             if (GetUniformTypeFacts(location).isImage) {
@@ -860,6 +909,16 @@ namespace MobileGL::MG_State::GLState {
 
         Int GetUniformSamplerOrImageUnitIndex(Uint location) const {
             return Artifacts().uniformSamplerOrImageUnitIndex[location];
+        }
+
+        // True when |location| indexes the per-location tables. GetMaxUniformLocation() alone
+        // cannot say so: a link that fails clears the tables and leaves it at 0, which reads
+        // the same as "one location", while the program's previous executable - and its
+        // pipe handle - stays in use (GL 4.6 core 7.3).
+        Bool HasUniformLocationTables(Uint location) const {
+            const auto& artifacts = Artifacts();
+            return location < artifacts.uniformIndexInTProgram.size() &&
+                   location < artifacts.uniformSamplerOrImageUnitIndex.size();
         }
 
         Bool GetDeleteStatus() const { return m_deleteStatus; }
@@ -881,6 +940,11 @@ namespace MobileGL::MG_State::GLState {
         // assert. The live flag stays available as GetSeparable() for glGetProgramiv's sibling
         // state and for the next link to latch.
         Bool GetLinkedSeparable() const { return m_linkedSeparable; }
+        // Whether the last link consumed SPIR-V modules (ARB_gl_spirv; mixing them with GLSL
+        // shaders fails the link). Such a program carries no name reflection - OpName is
+        // optional debug information, and the names the translation invents are not the
+        // application's - so GL 4.6 core 7.13's name-length queries answer one for it.
+        Bool GetLinkedFromSpirv() const { return m_linkedFromSpirv; }
         void SetSeparable(Bool separable) {
             m_separable = separable;
             // ---- arming the uniform-write tracking latch ----
@@ -931,17 +995,13 @@ namespace MobileGL::MG_State::GLState {
         // SIGSEGV inside glslang::TProgram::getNumPipeInputs - KHR-GL30.api.coverage does exactly
         // this after a failed glGetAttribLocation, and reached it as soon as the CopyTexImage2D
         // throw ahead of it stopped killing the run first.
-        Int GetActiveAttributesCount() const {
-            return static_cast<Int>(Artifacts().pipeInputReflection.size());
-        }
+        Int GetActiveAttributesCount() const { return static_cast<Int>(Artifacts().pipeInputReflection.size()); }
         // Size of the BLOCK index space - every block the relaxed parse produced except the
         // synthesized MGL_GLOBAL_UBO, which DoReflection filters out. NOT the answer to
         // glGetProgramiv(GL_ACTIVE_UNIFORM_BLOCKS): storage blocks and atomic counter blocks
         // live in here too, and GetGlUniformBlockCount() is the one that excludes them.
         Int GetActiveUniformBlocksCount() const { return static_cast<Int>(Artifacts().glBlockIndexToTProgram.size()); }
-        GLuint GetComputeLocalSize(Uint dim) const {
-            return dim < 3u ? Artifacts().computeLocalSize[dim] : 0u;
-        }
+        GLuint GetComputeLocalSize(Uint dim) const { return dim < 3u ? Artifacts().computeLocalSize[dim] : 0u; }
         Int GetActiveAttributesMaxLength() const { return Artifacts().attribInNameMaxLength; }
         Int GetActiveUniformBlocksMaxNameLength() const { return Artifacts().uniformBlockNameMaxLength; }
         // Answers in the BLOCK space, so it resolves storage and atomic counter blocks too -
@@ -1022,7 +1082,8 @@ namespace MobileGL::MG_State::GLState {
         // uniformBlocksWithoutBinding. Either way an untouched program already reports what GL
         // says it should.
         void SetUniformBlockBinding(Uint index, Uint binding) {
-            if (index >= Artifacts().uniformBlockBinding.size() || Artifacts().uniformBlockBinding[index] == static_cast<Int>(binding)) {
+            if (index >= Artifacts().uniformBlockBinding.size() ||
+                Artifacts().uniformBlockBinding[index] == static_cast<Int>(binding)) {
                 return;
             }
             Artifacts().uniformBlockBinding[index] = static_cast<Int>(binding);
@@ -1070,7 +1131,7 @@ namespace MobileGL::MG_State::GLState {
         }
 
         // PHASE B (see EnsureSpirvJoined). Empty for a program whose SPIR-V job was
-        // cancelled; GetSpirvStatus() below is how a backend tells that apart from a program
+        // canceled; GetSpirvStatus() below is how a backend tells that apart from a program
         // that never linked.
         Vector<Vector<unsigned>>& GetGeneratedSpirv() { return Spirv().generatedSpirv; }
         const Vector<Vector<unsigned>>& GetGeneratedSpirv() const { return Spirv().generatedSpirv; }
@@ -1115,10 +1176,9 @@ namespace MobileGL::MG_State::GLState {
             return Artifacts();
         }
 
-#if MOBILEGL_PIPE_PUSH
         // The phase-B twin of GetLinkReflection, and it exists for exactly one caller:
         // create_shader_state publishes the WHOLE SpirvArtifacts beside the whole
-        // LinkArtifacts, because the archive the far side deserialises into is those two
+        // LinkArtifacts, because the archive the far side deserializes into is those two
         // structs and nothing else. The granular getters above (GetGeneratedSpirv,
         // GetSpirvStatus, UsesNativeFloat64, PointSizeDemoted, GetSpirvValidationEnabled,
         // GetUBOSize) cover what the GL layer needs and deliberately do not reach
@@ -1127,17 +1187,13 @@ namespace MobileGL::MG_State::GLState {
         // PUSH-ONLY, so a pull build's symbol set and this class's layout are byte-for-byte
         // what they were: an inline const-ref accessor adds nothing to a pull build that is
         // never compiled into one. It joins both phases, like every other Spirv() reader.
-        const SpirvArtifacts& GetSpirvReflection() const {
-            return Spirv();
-        }
-#endif
+        const SpirvArtifacts& GetSpirvReflection() const { return Spirv(); }
 
         static Bool IsValidUniformLocation(const LinkArtifacts& artifacts, Int location) {
             if (location < 0 || location > static_cast<Int>(artifacts.maxUniformLocation)) return false;
             if (static_cast<SizeT>(location) >= artifacts.uniformIndexInTProgram.size()) return false;
             const Int uniformIndexInProgram = artifacts.uniformIndexInTProgram[location];
-            return uniformIndexInProgram != glslang::TQualifier::layoutLocationEnd &&
-                   uniformIndexInProgram >= 0 &&
+            return uniformIndexInProgram != glslang::TQualifier::layoutLocationEnd && uniformIndexInProgram >= 0 &&
                    uniformIndexInProgram < static_cast<Int>(artifacts.tProgramUniformIndexToGl.size());
         }
 
@@ -1193,7 +1249,7 @@ namespace MobileGL::MG_State::GLState {
         // glProgramParameteri) NOR by glAttachShader/glDetachShader. Every one of those is
         // defined by GL to leave the CURRENT link result alone, and the pending link already
         // snapshotted its own inputs at enqueue, so it is computing exactly the answer GL
-        // requires. Cancelling on any of them would make
+        // requires. Canceling on any of them would make
         //   glLinkProgram(p); <setter>; glGetProgramiv(p, GL_LINK_STATUS)
         // report FALSE for a link that succeeded - and for the attach/detach pair it would
         // additionally break glCreateShaderProgramv, which detaches immediately after linking.
@@ -1264,6 +1320,9 @@ namespace MobileGL::MG_State::GLState {
         GLenum GetGeometryOutputType() const { return Artifacts().gsOutputPrimitive; }
         Int GetGeometryVerticesOut() const { return Artifacts().gsMaxVertices; }
         Int GetGeometryShaderInvocations() const { return Artifacts().gsInvocations; }
+        // GL_OVR_multiview: how many views a draw with this program renders - its vertex stage's
+        // num_views, or 1 without the qualifier.
+        Int GetMultiviewViewCount() const { return std::max<Int>(Artifacts().vsNumViews, 1); }
         // GL_TESS_CONTROL_OUTPUT_VERTICES of the linked tessellation control stage, or 0 when
         // the program has no such stage. Never greater than GL_MAX_PATCH_VERTICES: a program
         // that declared more does not link at all (GL 4.6 core 11.2.1.1).
@@ -1281,6 +1340,9 @@ namespace MobileGL::MG_State::GLState {
         // the next glCreateProgram, this distinguishes a deleted-and-recreated program from the
         // original, so an identity cache can't false-hit on name recycling.
         Uint64 GetLifetimeId() const { return m_lifetimeId; }
+        // P15: the pipe client's last ShaderCso handle for this program (MGPipeSlotAllocator::
+        // FindByLifetimeIdHinted). Only a hint: it is checked against the allocator on every use.
+        Uint64& PipeHandleHint() const { return m_pipeHandleHint; }
 
     private:
         // ---- The one and only join gate for link output (P1 invariant I5) ----
@@ -1372,6 +1434,7 @@ namespace MobileGL::MG_State::GLState {
         // writes them.
         const Uint m_externalIndex = 0;
         const Uint64 m_lifetimeId = 0;
+        mutable Uint64 m_pipeHandleHint = 0;
         // The attach lists are mutated only in Link()'s GL-thread prologue, which is why
         // glGetAttachedShaders / GL_ATTACHED_SHADERS / the orphan-shader sweep need no join.
         Vector<SharedPtr<ShaderObject>> m_shaders;
@@ -1404,6 +1467,8 @@ namespace MobileGL::MG_State::GLState {
         // not a result the worker computes - and because a FAILED link still latches it, exactly
         // as a successful one does.
         Bool m_linkedSeparable = false;
+        // See GetLinkedFromSpirv; latched by Link() alongside m_linkedSeparable.
+        Bool m_linkedFromSpirv = false;
         // Monotone "this program may ever be a pipeline stage" latch; see SetSeparable for why
         // it is a latch and not just m_separable. Outside LinkArtifacts on purpose: a relink
         // clears the write SET, but a program that was separable is still separable after it.
@@ -1436,6 +1501,8 @@ namespace MobileGL::MG_State::GLState {
         mutable SizeT m_backendHashMemoNextSlot = 0;
         mutable Uint32 m_backendHashMemoVersion = ~0u;
         mutable Uint32 m_uboContentVersion = 0;
+        mutable Uint32 m_uboDirtyBegin = 0;
+        mutable Uint32 m_uboDirtyEnd = ~Uint32{0};
         mutable Uint32 m_linkVersion = 0;
 
         // ---- Link OUTPUT ----

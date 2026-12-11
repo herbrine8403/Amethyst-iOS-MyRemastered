@@ -19,7 +19,7 @@
 // Each assertion exists because something would otherwise pass silently:
 //
 //   the image links          - a6 found mobilegl_server_main existed NOWHERE in
-//                              the tree, only in ARCHITECTURE.md:488-496. A
+//                              the tree, only in ARCHITECTURE.md §15. A
 //                              target that failed to link would make every case
 //                              below read as "did not run".
 //   the bytes crossed a      - the echo carries the SERVER's own getpid(), so a
@@ -35,6 +35,7 @@
 
 #include <Config.h>
 #include <MG_Remote/Client/ClientSession.h>
+#include <MG_Remote/Client/EmitTables.h>
 #include <MG_Remote/FatalFunnel.h>
 #include <MG_Remote/Server/ServerLoop.h>
 #include <MG_Remote/Server/ServerSpawn.h>
@@ -58,13 +59,19 @@
 #include <iterator>
 #include <csignal>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
 #if !defined(_WIN32)
+#include <MG_Remote/Transport/Framing.h>
+#include <MG_Remote/Transport/PairBind.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 #endif
 
@@ -93,8 +100,10 @@ namespace {
             ::setenv(key, value.c_str(), 1);
         }
         ~ScopedEnvironment() {
-            if (hadOldValue) ::setenv(name.c_str(), oldValue.c_str(), 1);
-            else ::unsetenv(name.c_str());
+            if (hadOldValue)
+                ::setenv(name.c_str(), oldValue.c_str(), 1);
+            else
+                ::unsetenv(name.c_str());
         }
     };
 
@@ -103,16 +112,13 @@ namespace {
     // valid; selected payload fields bypass the encoder's client-side checks.
     template <class Payload, class Mutator>
     bool EncodeThenMutateHeaderAndPublish(Client::ClientSession& session, MobileGL::MG_Pipe::MGPWireOp op,
-                                           const Payload& payload, Mutator&& mutate,
-                                           std::uint64_t* outSeq = nullptr,
-                                           const Wire::WireTail* tails = nullptr,
-                                           MobileGL::Uint32 tailCount = 0) {
+                                          const Payload& payload, Mutator&& mutate, std::uint64_t* outSeq = nullptr,
+                                          const Wire::WireTail* tails = nullptr, MobileGL::Uint32 tailCount = 0) {
         if (outSeq != nullptr) *outSeq = Wire::kInvalidSeq;
         auto* link = session.DataLink();
         if (link == nullptr || !link->Attached()) return false;
         Wire::WireRecordLayout layout{};
-        if (!Wire::MGPipeWireRecordLayout(op, &payload, layout) ||
-            layout.PayloadBytes != sizeof(payload)) return false;
+        if (!Wire::MGPipeWireRecordLayout(op, &payload, layout) || layout.PayloadBytes != sizeof(payload)) return false;
         auto& encoder = session.Encoder();
         const std::uint64_t seq = tailCount == 0
                                       ? encoder.EncodeRecord(op, &payload, sizeof(payload))
@@ -121,13 +127,12 @@ namespace {
         auto& commands = link->CommandsOut();
         const auto* arena = link->RecordArena();
         const std::uint64_t head = commands.LocalHead();
-        if (arena == nullptr || arena->Base == nullptr || arena->Capacity == 0 ||
-            head < layout.TotalBytes) return false;
+        if (arena == nullptr || arena->Base == nullptr || arena->Capacity == 0 || head < layout.TotalBytes)
+            return false;
         const std::uint64_t start = head - layout.TotalBytes;
         auto* bytes = static_cast<std::uint8_t*>(arena->Base) + (start & arena->Mask);
         auto* header = reinterpret_cast<Transport::RingRecordHeader*>(bytes);
-        if (header->kind != static_cast<std::uint16_t>(op) || header->size != layout.TotalBytes)
-            return false;
+        if (header->kind != static_cast<std::uint16_t>(op) || header->size != layout.TotalBytes) return false;
         mutate(*header, bytes + sizeof(Transport::RingRecordHeader));
         // Use the real session publisher after mutation so both the ring head
         // and the producer-owned submittedSeq stay monotone and teardown knows
@@ -150,27 +155,24 @@ namespace {
         return session.WaitForApplied(seq, 5000) == Transport::SessionWait::Reached;
     }
 
-    MobileGL::MG_Pipe::MGPFramebufferState RawColorAttachmentFramebuffer(
-        MobileGL::MG_Pipe::MGPipeHandle fbo, MobileGL::MG_Pipe::MGPipeHandle texture,
-        MobileGL::Uint64 contentHash) {
+    MobileGL::MG_Pipe::MGPFramebufferState RawColorAttachmentFramebuffer(MobileGL::MG_Pipe::MGPipeHandle fbo,
+                                                                         MobileGL::MG_Pipe::MGPipeHandle texture,
+                                                                         MobileGL::Uint64 contentHash) {
         MobileGL::MG_Pipe::MGPFramebufferState state{};
         state.Fbo = fbo;
-        state.Target = static_cast<MobileGL::Uint8>(
-            MobileGL::MG_Pipe::MGPipeFramebufferTarget::Both);
+        state.Target = static_cast<MobileGL::Uint8>(MobileGL::MG_Pipe::MGPipeFramebufferTarget::Both);
         state.IsDefault = 0;
         state.Complete = 1;
         state.Width = state.Height = state.Layers = state.Samples = 1;
         state.FixedSampleLocations = 1;
-        for (auto& drawBuffer : state.DrawBuffers) drawBuffer = -1;
+        for (auto& drawBuffer : state.DrawBuffers)
+            drawBuffer = -1;
         state.DrawBuffers[0] = 0;
         state.Color[0].Res = texture;
-        state.Color[0].InternalFormat =
-            static_cast<MobileGL::Uint32>(MobileGL::TextureInternalFormat::RGBA8);
+        state.Color[0].InternalFormat = static_cast<MobileGL::Uint32>(MobileGL::TextureInternalFormat::RGBA8);
         state.Color[0].Kind = MobileGL::MG_Pipe::kMGPipeSurfaceKindTexture;
-        state.Color[0].UploadTarget =
-            static_cast<MobileGL::Uint16>(MobileGL::TextureUploadTarget::Texture2D);
-        state.Color[0].TextureTarget =
-            static_cast<MobileGL::Uint16>(MobileGL::TextureTarget::Texture2D);
+        state.Color[0].UploadTarget = static_cast<MobileGL::Uint16>(MobileGL::TextureUploadTarget::Texture2D);
+        state.Color[0].TextureTarget = static_cast<MobileGL::Uint16>(MobileGL::TextureTarget::Texture2D);
         state.ContentHash = contentHash;
         return state;
     }
@@ -213,6 +215,19 @@ namespace {
         }
     };
 
+    // P11 PAIR: one bare connection to a filesystem endpoint and nothing written on it - what the
+    // server app's readiness probe opens. -1 while nobody listens there yet.
+    int BareConnect(const std::string& path) {
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) return -1;
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        std::strncpy(address.sun_path, path.c_str(), sizeof(address.sun_path) - 1);
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0) return fd;
+        ::close(fd);
+        return -1;
+    }
+
     // The two halves a real deployment does separately: start a process, then
     // connect to it. The bounded connect retry is the CLIENT's, not the
     // launcher's - a launcher that waited for the server to be ready would be
@@ -242,10 +257,8 @@ namespace {
         return Client::ClientSessionInstance().StartOverSocket(std::move(session.client));
     }
 
-    std::string Exchange(Transport::ITransport& transport, const std::string& message,
-                         std::uint32_t timeoutMs = 4000) {
-        const MobileGLResult sent =
-            transport.SendFrame(MobileGLByteSpan{message.data(), message.size()});
+    std::string Exchange(Transport::ITransport& transport, const std::string& message, std::uint32_t timeoutMs = 4000) {
+        const MobileGLResult sent = transport.SendFrame(MobileGLByteSpan{message.data(), message.size()});
         if (sent != MOBILEGL_OK) {
             return "<send-failed>";
         }
@@ -256,8 +269,7 @@ namespace {
         if (got != MOBILEGL_OK) {
             return std::string("<result=") + std::to_string(static_cast<int>(got)) + ">";
         }
-        return std::string(reinterpret_cast<const char*>(buffer.data()),
-                           static_cast<std::size_t>(size));
+        return std::string(reinterpret_cast<const char*>(buffer.data()), static_cast<std::size_t>(size));
     }
 
 } // namespace
@@ -302,8 +314,7 @@ TEST(ServerSpawnTest, ARawPeerMutatesARecordAfterTheClientEncoderAcceptedIt) {
     const std::string log = MobileGL::MG_Util::Debug::ReadRoleLogs(logBase.c_str());
     EXPECT_NE(log.find("Fatal{ProtocolCorruption, \"opcode\"} got=65535"), std::string::npos)
         << "the server process exited without the named opcode fault";
-    EXPECT_NE(log.find("SessionLatch{ProtocolCorruption}"), std::string::npos)
-        << "the fault was not latched";
+    EXPECT_NE(log.find("SessionLatch{ProtocolCorruption}"), std::string::npos) << "the fault was not latched";
     EXPECT_EQ(log.find("protocol corruption applying"), std::string::npos)
         << "the record reached the generated gate's unnamed death";
     client.Stop();
@@ -331,7 +342,8 @@ TEST(ServerSpawnTest, RawPeerOutOfRangeRenderStateCsoSlotGetsNamedProtocolCorrup
         [](Transport::RingRecordHeader&, std::uint8_t* payloadBytes) {
             auto* wireDesc = reinterpret_cast<MobileGL::MG_Pipe::MGPRenderStateDesc*>(payloadBytes);
             wireDesc->Cso.Slot = MobileGL::MG_Pipe::kMGPipeMaxRenderStateCsoSlots;
-        })) << "the test peer failed to mutate and publish the encoder-accepted record bytes";
+        }))
+        << "the test peer failed to mutate and publish the encoder-accepted record bytes";
     EXPECT_LT(encoderAcceptedSlot, MobileGL::MG_Pipe::kMGPipeMaxRenderStateCsoSlots);
 
     int exitCode = -1;
@@ -346,8 +358,7 @@ TEST(ServerSpawnTest, RawPeerOutOfRangeRenderStateCsoSlotGetsNamedProtocolCorrup
     ASSERT_EQ(reaped, MOBILEGL_OK) << "server did not reject the mutated record promptly";
     EXPECT_EQ(exitCode, -SIGABRT) << "the malformed CSO slot did not reach the server applier";
     const std::string log = MobileGL::MG_Util::Debug::ReadRoleLogs(logBase.c_str());
-    EXPECT_NE(log.find("Fatal{ProtocolCorruption, \"CreateRenderState.Cso.Slot\"}"),
-              std::string::npos)
+    EXPECT_NE(log.find("Fatal{ProtocolCorruption, \"CreateRenderState.Cso.Slot\"}"), std::string::npos)
         << "the server process exited without the named protocol corruption diagnostic";
     client.Stop();
 }
@@ -380,7 +391,9 @@ TEST(ServerSpawnTest, RawPeerOversizedReadbackGetsErrorAndSessionContinues) {
             wireInfo->Box.W = width;
             wireInfo->Box.H = 1;
             wireInfo->DstSize = static_cast<std::uint64_t>(width) * 4;
-        }, &readSeq)) << "the peer failed to mutate and publish the encoder-accepted readback";
+        },
+        &readSeq))
+        << "the peer failed to mutate and publish the encoder-accepted readback";
     ASSERT_NE(readSeq, Wire::kInvalidSeq);
     ASSERT_EQ(client.WaitForApplied(readSeq, 5000), Transport::SessionWait::Reached);
 
@@ -394,9 +407,8 @@ TEST(ServerSpawnTest, RawPeerOversizedReadbackGetsErrorAndSessionContinues) {
     // server session or stranding the command consumer.
     MobileGL::MG_Pipe::MGPMemoryBarrier barrier{};
     barrier.Bits = 0x2000u;
-    const auto followupSeq = client.EmitAndWait(
-        MobileGL::MG_Pipe::MGPWireOp::MemoryBarrier, &barrier, sizeof(barrier),
-        nullptr, 0, nullptr, 0, nullptr);
+    const auto followupSeq = client.EmitAndWait(MobileGL::MG_Pipe::MGPWireOp::MemoryBarrier, &barrier, sizeof(barrier),
+                                                nullptr, 0, nullptr, 0, nullptr);
     ASSERT_NE(followupSeq, Wire::kInvalidSeq);
     EXPECT_EQ(client.WaitForApplied(followupSeq, 5000), Transport::SessionWait::Reached);
     Client::ClientSessionInstance().Stop();
@@ -428,8 +440,8 @@ TEST(ServerSpawnTest, RawPeerTextureRunPastDeclaredLevelBoundIsNamedProtocolCorr
     desc.Samples = 1;
 
     MobileGL::Int32 status = Wire::ReplySink::kStatusError;
-    auto seq = client.EmitAndWait(MobileGL::MG_Pipe::MGPWireOp::ResourceCreate, &desc, sizeof(desc),
-                                  nullptr, 0, nullptr, 0, &status);
+    auto seq = client.EmitAndWait(MobileGL::MG_Pipe::MGPWireOp::ResourceCreate, &desc, sizeof(desc), nullptr, 0,
+                                  nullptr, 0, &status);
     ASSERT_NE(seq, Wire::kInvalidSeq);
     ASSERT_EQ(status, Wire::ReplySink::kStatusOk);
     ASSERT_EQ(client.WaitForApplied(seq, 5000), Transport::SessionWait::Reached);
@@ -437,12 +449,13 @@ TEST(ServerSpawnTest, RawPeerTextureRunPastDeclaredLevelBoundIsNamedProtocolCorr
     MobileGL::MG_Pipe::MGPResourceDesc respecify = desc;
     respecify.HasDefinedContent = 1;
     MobileGL::MG_Pipe::MGPipeSetRespecifiedLevel(
-        respecify, MobileGL::MG_Pipe::MGPipePackSubDataTarget(
-                       static_cast<MobileGL::Uint32>(respecify.Target),
-                       static_cast<MobileGL::Uint32>(MobileGL::TextureUploadTarget::Texture2D)),
+        respecify,
+        MobileGL::MG_Pipe::MGPipePackSubDataTarget(
+            static_cast<MobileGL::Uint32>(respecify.Target),
+            static_cast<MobileGL::Uint32>(MobileGL::TextureUploadTarget::Texture2D)),
         0, 4, 4, 1);
-    seq = client.EmitAndWait(MobileGL::MG_Pipe::MGPWireOp::ResourceRespecify, &respecify,
-                             sizeof(respecify), nullptr, 0, nullptr, 0, &status);
+    seq = client.EmitAndWait(MobileGL::MG_Pipe::MGPWireOp::ResourceRespecify, &respecify, sizeof(respecify), nullptr, 0,
+                             nullptr, 0, &status);
     ASSERT_NE(seq, Wire::kInvalidSeq);
     ASSERT_EQ(status, Wire::ReplySink::kStatusOk);
     ASSERT_EQ(client.WaitForApplied(seq, 5000), Transport::SessionWait::Reached);
@@ -482,7 +495,8 @@ TEST(ServerSpawnTest, RawPeerTextureRunPastDeclaredLevelBoundIsNamedProtocolCorr
                 payloadBytes + sizeof(MobileGL::MG_Pipe::MGPSubData));
             wireRegion->SrcRowStride = 32;
             wireRegion->SrcSliceStride = 96;
-        }, &uploadSeq, &tail, 1))
+        },
+        &uploadSeq, &tail, 1))
         << "the peer failed to publish the encoder-accepted texture run";
     ASSERT_NE(uploadSeq, Wire::kInvalidSeq);
 
@@ -500,10 +514,8 @@ TEST(ServerSpawnTest, RawPeerTextureRunPastDeclaredLevelBoundIsNamedProtocolCorr
     const std::string log = MobileGL::MG_Util::Debug::ReadRoleLogs(logBase.c_str());
     const auto firstProtocolFatal = log.find("Fatal{ProtocolCorruption");
     const auto boundFatal = log.find("Fatal{ProtocolCorruption, \"StagedTextureStore.CopyRunInto\"}");
-    EXPECT_NE(boundFatal, std::string::npos)
-        << "the server did not reject the run at the declared level byte bound";
-    EXPECT_EQ(firstProtocolFatal, boundFatal)
-        << "the run was refused before it reached the staged-level byte bound";
+    EXPECT_NE(boundFatal, std::string::npos) << "the server did not reject the run at the declared level byte bound";
+    EXPECT_EQ(firstProtocolFatal, boundFatal) << "the run was refused before it reached the staged-level byte bound";
     client.Stop();
 }
 
@@ -529,8 +541,8 @@ TEST(ServerSpawnTest, RawPeerTextureSubDataMustMatchTheAcceptedMutableLevelExten
     desc.Levels = 1;
     desc.Samples = 1;
     MobileGL::Int32 status = Wire::ReplySink::kStatusError;
-    auto seq = client.EmitAndWait(MobileGL::MG_Pipe::MGPWireOp::ResourceCreate, &desc, sizeof(desc),
-                                  nullptr, 0, nullptr, 0, &status);
+    auto seq = client.EmitAndWait(MobileGL::MG_Pipe::MGPWireOp::ResourceCreate, &desc, sizeof(desc), nullptr, 0,
+                                  nullptr, 0, &status);
     ASSERT_NE(seq, Wire::kInvalidSeq);
     ASSERT_EQ(status, Wire::ReplySink::kStatusOk);
     ASSERT_EQ(client.WaitForApplied(seq, 5000), Transport::SessionWait::Reached);
@@ -538,12 +550,13 @@ TEST(ServerSpawnTest, RawPeerTextureSubDataMustMatchTheAcceptedMutableLevelExten
     MobileGL::MG_Pipe::MGPResourceDesc respecify = desc;
     respecify.HasDefinedContent = 1;
     MobileGL::MG_Pipe::MGPipeSetRespecifiedLevel(
-        respecify, MobileGL::MG_Pipe::MGPipePackSubDataTarget(
-                       static_cast<MobileGL::Uint32>(respecify.Target),
-                       static_cast<MobileGL::Uint32>(MobileGL::TextureUploadTarget::Texture2D)),
+        respecify,
+        MobileGL::MG_Pipe::MGPipePackSubDataTarget(
+            static_cast<MobileGL::Uint32>(respecify.Target),
+            static_cast<MobileGL::Uint32>(MobileGL::TextureUploadTarget::Texture2D)),
         0, 4, 4, 1);
-    seq = client.EmitAndWait(MobileGL::MG_Pipe::MGPWireOp::ResourceRespecify, &respecify,
-                             sizeof(respecify), nullptr, 0, nullptr, 0, &status);
+    seq = client.EmitAndWait(MobileGL::MG_Pipe::MGPWireOp::ResourceRespecify, &respecify, sizeof(respecify), nullptr, 0,
+                             nullptr, 0, &status);
     ASSERT_NE(seq, Wire::kInvalidSeq);
     ASSERT_EQ(status, Wire::ReplySink::kStatusOk);
     ASSERT_EQ(client.WaitForApplied(seq, 5000), Transport::SessionWait::Reached);
@@ -568,7 +581,8 @@ TEST(ServerSpawnTest, RawPeerTextureSubDataMustMatchTheAcceptedMutableLevelExten
             // Still within the device limit and still contains the dirty box; the server must
             // refuse it because ResourceRespecify accepted 4x4 for this exact level.
             wireUpload->LevelWidth = 8;
-        }, &uploadSeq))
+        },
+        &uploadSeq))
         << "the peer failed to publish the encoder-accepted texture record";
     ASSERT_NE(uploadSeq, Wire::kInvalidSeq);
 
@@ -588,8 +602,7 @@ TEST(ServerSpawnTest, RawPeerTextureSubDataMustMatchTheAcceptedMutableLevelExten
     const auto extentFatal = log.find("Fatal{ProtocolCorruption, \"StagedTextureStore.LevelExtent\"}");
     EXPECT_NE(extentFatal, std::string::npos)
         << "server did not refuse the upload extent that disagreed with ResourceRespecify";
-    EXPECT_EQ(firstProtocolFatal, extentFatal)
-        << "the record was refused before staged-level extent matching";
+    EXPECT_EQ(firstProtocolFatal, extentFatal) << "the record was refused before staged-level extent matching";
     client.Stop();
 }
 
@@ -616,16 +629,16 @@ TEST(ServerSpawnTest, RawPeerMultisampleTextureSubDataIsNamedProtocolCorruption)
     desc.Samples = 4;
     desc.Immutable = 1;
     MobileGL::Int32 status = Wire::ReplySink::kStatusError;
-    auto seq = client.EmitAndWait(MobileGL::MG_Pipe::MGPWireOp::ResourceCreate, &desc, sizeof(desc),
-                                  nullptr, 0, nullptr, 0, &status);
+    auto seq = client.EmitAndWait(MobileGL::MG_Pipe::MGPWireOp::ResourceCreate, &desc, sizeof(desc), nullptr, 0,
+                                  nullptr, 0, &status);
     ASSERT_NE(seq, Wire::kInvalidSeq);
     ASSERT_EQ(status, Wire::ReplySink::kStatusOk);
     ASSERT_EQ(client.WaitForApplied(seq, 5000), Transport::SessionWait::Reached);
 
     MobileGL::MG_Pipe::MGPResourceDesc respecify = desc;
     respecify.HasDefinedContent = 1;
-    seq = client.EmitAndWait(MobileGL::MG_Pipe::MGPWireOp::ResourceRespecify, &respecify,
-                             sizeof(respecify), nullptr, 0, nullptr, 0, &status);
+    seq = client.EmitAndWait(MobileGL::MG_Pipe::MGPWireOp::ResourceRespecify, &respecify, sizeof(respecify), nullptr, 0,
+                             nullptr, 0, &status);
     ASSERT_NE(seq, Wire::kInvalidSeq);
     ASSERT_EQ(status, Wire::ReplySink::kStatusOk);
     ASSERT_EQ(client.WaitForApplied(seq, 5000), Transport::SessionWait::Reached);
@@ -664,8 +677,7 @@ TEST(ServerSpawnTest, RawPeerMultisampleTextureSubDataIsNamedProtocolCorruption)
     const auto targetFatal = log.find("Fatal{ProtocolCorruption, \"StagedTextureStore.Target\"}");
     EXPECT_NE(targetFatal, std::string::npos)
         << "server did not refuse multisample bytes through the staged texture target gate";
-    EXPECT_EQ(firstProtocolFatal, targetFatal)
-        << "multisample record was refused before the staged target gate";
+    EXPECT_EQ(firstProtocolFatal, targetFatal) << "multisample record was refused before the staged target gate";
     client.Stop();
 }
 
@@ -691,8 +703,8 @@ TEST(ServerSpawnTest, RawPeerNoncanonicalMutableExtentCarrierIsRefused) {
     desc.Levels = 1;
     desc.Samples = 1;
     MobileGL::Int32 status = Wire::ReplySink::kStatusError;
-    auto seq = client.EmitAndWait(MobileGL::MG_Pipe::MGPWireOp::ResourceCreate, &desc, sizeof(desc),
-                                  nullptr, 0, nullptr, 0, &status);
+    auto seq = client.EmitAndWait(MobileGL::MG_Pipe::MGPWireOp::ResourceCreate, &desc, sizeof(desc), nullptr, 0,
+                                  nullptr, 0, &status);
     ASSERT_NE(seq, Wire::kInvalidSeq);
     ASSERT_EQ(status, Wire::ReplySink::kStatusOk);
     ASSERT_EQ(client.WaitForApplied(seq, 5000), Transport::SessionWait::Reached);
@@ -700,9 +712,10 @@ TEST(ServerSpawnTest, RawPeerNoncanonicalMutableExtentCarrierIsRefused) {
     MobileGL::MG_Pipe::MGPResourceDesc respecify = desc;
     respecify.HasDefinedContent = 1;
     MobileGL::MG_Pipe::MGPipeSetRespecifiedLevel(
-        respecify, MobileGL::MG_Pipe::MGPipePackSubDataTarget(
-                       static_cast<MobileGL::Uint32>(respecify.Target),
-                       static_cast<MobileGL::Uint32>(MobileGL::TextureUploadTarget::Texture2D)),
+        respecify,
+        MobileGL::MG_Pipe::MGPipePackSubDataTarget(
+            static_cast<MobileGL::Uint32>(respecify.Target),
+            static_cast<MobileGL::Uint32>(MobileGL::TextureUploadTarget::Texture2D)),
         0, 4, 4, 1);
     std::uint64_t respecifySeq = Wire::kInvalidSeq;
     ASSERT_TRUE(EncodeThenMutateHeaderAndPublish(
@@ -710,7 +723,8 @@ TEST(ServerSpawnTest, RawPeerNoncanonicalMutableExtentCarrierIsRefused) {
         [](Transport::RingRecordHeader&, std::uint8_t* payloadBytes) {
             auto* wireDesc = reinterpret_cast<MobileGL::MG_Pipe::MGPResourceDesc*>(payloadBytes);
             wireDesc->BufSize |= (std::uint64_t{1} << 32);
-        }, &respecifySeq));
+        },
+        &respecifySeq));
     ASSERT_NE(respecifySeq, Wire::kInvalidSeq);
 
     int exitCode = -1;
@@ -729,8 +743,7 @@ TEST(ServerSpawnTest, RawPeerNoncanonicalMutableExtentCarrierIsRefused) {
     const auto carrierFatal = log.find("Fatal{ProtocolCorruption, \"ResourceRespecify.ExtentCarrier\"}");
     EXPECT_NE(carrierFatal, std::string::npos)
         << "server did not reject high BufSize bits in the mutable extent carrier";
-    EXPECT_EQ(firstProtocolFatal, carrierFatal)
-        << "carrier was refused before the canonicality gate";
+    EXPECT_EQ(firstProtocolFatal, carrierFatal) << "carrier was refused before the canonicality gate";
     client.Stop();
 }
 
@@ -756,8 +769,8 @@ TEST(ServerSpawnTest, RawPeerWholeImageRespecifyCannotSmuggleBufferRangeFields) 
     desc.Levels = 1;
     desc.Samples = 1;
     MobileGL::Int32 status = Wire::ReplySink::kStatusError;
-    auto seq = client.EmitAndWait(MobileGL::MG_Pipe::MGPWireOp::ResourceCreate, &desc, sizeof(desc),
-                                  nullptr, 0, nullptr, 0, &status);
+    auto seq = client.EmitAndWait(MobileGL::MG_Pipe::MGPWireOp::ResourceCreate, &desc, sizeof(desc), nullptr, 0,
+                                  nullptr, 0, &status);
     ASSERT_NE(seq, Wire::kInvalidSeq);
     ASSERT_EQ(status, Wire::ReplySink::kStatusOk);
     ASSERT_EQ(client.WaitForApplied(seq, 5000), Transport::SessionWait::Reached);
@@ -770,7 +783,8 @@ TEST(ServerSpawnTest, RawPeerWholeImageRespecifyCannotSmuggleBufferRangeFields) 
         [](Transport::RingRecordHeader&, std::uint8_t* payloadBytes) {
             auto* wireDesc = reinterpret_cast<MobileGL::MG_Pipe::MGPResourceDesc*>(payloadBytes);
             wireDesc->BufOffset = 1;
-        }, &respecifySeq));
+        },
+        &respecifySeq));
     ASSERT_NE(respecifySeq, Wire::kInvalidSeq);
 
     int exitCode = -1;
@@ -787,10 +801,8 @@ TEST(ServerSpawnTest, RawPeerWholeImageRespecifyCannotSmuggleBufferRangeFields) 
     const std::string log = MobileGL::MG_Util::Debug::ReadRoleLogs(logBase.c_str());
     const auto firstProtocolFatal = log.find("Fatal{ProtocolCorruption");
     const auto rangeFatal = log.find("Fatal{ProtocolCorruption, \"ResourceRespecify.BufferRange\"}");
-    EXPECT_NE(rangeFatal, std::string::npos)
-        << "server did not reject BufOffset/BufSize on the whole image descriptor";
-    EXPECT_EQ(firstProtocolFatal, rangeFatal)
-        << "descriptor was refused before the canonical buffer-range gate";
+    EXPECT_NE(rangeFatal, std::string::npos) << "server did not reject BufOffset/BufSize on the whole image descriptor";
+    EXPECT_EQ(firstProtocolFatal, rangeFatal) << "descriptor was refused before the canonical buffer-range gate";
     client.Stop();
 }
 
@@ -807,13 +819,12 @@ TEST(ServerSpawnTest, RawPeerFramebufferAttachmentPastBackendSlotLimitIsNamedPro
     const MobileGL::MG_Pipe::MGPipeHandle fbo{20u, 1u};
     const MobileGL::MG_Pipe::MGPipeHandle outOfRange{1u << 20, 1u};
     const auto framebuffer = RawColorAttachmentFramebuffer(fbo, outOfRange, 1);
-    ASSERT_TRUE(PublishRawRecordAndWait(client, MobileGL::MG_Pipe::MGPWireOp::SetFramebufferState,
-                                        framebuffer));
+    ASSERT_TRUE(PublishRawRecordAndWait(client, MobileGL::MG_Pipe::MGPWireOp::SetFramebufferState, framebuffer));
     const auto clear = RawColorClear(fbo);
     std::uint64_t clearSeq = Wire::kInvalidSeq;
     ASSERT_TRUE(EncodeThenMutateHeaderAndPublish(
-        client, MobileGL::MG_Pipe::MGPWireOp::Clear, clear,
-        [](Transport::RingRecordHeader&, std::uint8_t*) {}, &clearSeq));
+        client, MobileGL::MG_Pipe::MGPWireOp::Clear, clear, [](Transport::RingRecordHeader&, std::uint8_t*) {},
+        &clearSeq));
     ASSERT_NE(clearSeq, Wire::kInvalidSeq);
     // This final clear is expected to kill the server, so there is no applied watermark to wait on.
 
@@ -833,8 +844,7 @@ TEST(ServerSpawnTest, RawPeerFramebufferAttachmentPastBackendSlotLimitIsNamedPro
     const auto firstProtocolFatal = log.find("Fatal{ProtocolCorruption");
     const auto slotFatal = log.find("Fatal{ProtocolCorruption, \"BackendSlotTable.HandleSlot\"}");
     EXPECT_NE(slotFatal, std::string::npos) << "server did not name the backend texture slot bound";
-    EXPECT_EQ(firstProtocolFatal, slotFatal)
-        << "the peer record was refused before the backend twin adoption guard";
+    EXPECT_EQ(firstProtocolFatal, slotFatal) << "the peer record was refused before the backend twin adoption guard";
     client.Stop();
 }
 
@@ -858,16 +868,15 @@ TEST(ServerSpawnTest, RawPeerFramebufferAttachmentBackwardGenerationIsNamedProto
     desc.Width = desc.Height = desc.Depth = 1;
     desc.ArrayLayers = desc.Levels = desc.Samples = 1;
     MobileGL::Int32 status = Wire::ReplySink::kStatusError;
-    auto seq = client.EmitAndWait(MobileGL::MG_Pipe::MGPWireOp::ResourceCreate, &desc, sizeof(desc),
-                                  nullptr, 0, nullptr, 0, &status);
+    auto seq = client.EmitAndWait(MobileGL::MG_Pipe::MGPWireOp::ResourceCreate, &desc, sizeof(desc), nullptr, 0,
+                                  nullptr, 0, &status);
     ASSERT_NE(seq, Wire::kInvalidSeq);
     ASSERT_EQ(status, Wire::ReplySink::kStatusOk);
     ASSERT_EQ(client.WaitForApplied(seq, 5000), Transport::SessionWait::Reached);
 
     const MobileGL::MG_Pipe::MGPipeHandle fbo{20u, 1u};
     auto current = RawColorAttachmentFramebuffer(fbo, texture, 1);
-    ASSERT_TRUE(PublishRawRecordAndWait(client, MobileGL::MG_Pipe::MGPWireOp::SetFramebufferState,
-                                        current));
+    ASSERT_TRUE(PublishRawRecordAndWait(client, MobileGL::MG_Pipe::MGPWireOp::SetFramebufferState, current));
     const auto clear = RawColorClear(fbo);
     ASSERT_TRUE(PublishRawRecordAndWait(client, MobileGL::MG_Pipe::MGPWireOp::Clear, clear));
 
@@ -875,12 +884,11 @@ TEST(ServerSpawnTest, RawPeerFramebufferAttachmentBackwardGenerationIsNamedProto
     // the only fact that lets the apply-side adoption guard identify the stale generation.
     current.Color[0].Res.Gen = 1;
     current.ContentHash = 2;
-    ASSERT_TRUE(PublishRawRecordAndWait(client, MobileGL::MG_Pipe::MGPWireOp::SetFramebufferState,
-                                        current));
+    ASSERT_TRUE(PublishRawRecordAndWait(client, MobileGL::MG_Pipe::MGPWireOp::SetFramebufferState, current));
     std::uint64_t badClearSeq = Wire::kInvalidSeq;
     ASSERT_TRUE(EncodeThenMutateHeaderAndPublish(
-        client, MobileGL::MG_Pipe::MGPWireOp::Clear, clear,
-        [](Transport::RingRecordHeader&, std::uint8_t*) {}, &badClearSeq));
+        client, MobileGL::MG_Pipe::MGPWireOp::Clear, clear, [](Transport::RingRecordHeader&, std::uint8_t*) {},
+        &badClearSeq));
     ASSERT_NE(badClearSeq, Wire::kInvalidSeq);
 
     int exitCode = -1;
@@ -892,14 +900,12 @@ TEST(ServerSpawnTest, RawPeerFramebufferAttachmentBackwardGenerationIsNamedProto
             (void)Server::ReapServer(session.server, 5000, &exitCode);
         }
     }
-    ASSERT_EQ(reaped, MOBILEGL_OK)
-        << "server did not reject the FBO attachment whose generation moved backwards";
+    ASSERT_EQ(reaped, MOBILEGL_OK) << "server did not reject the FBO attachment whose generation moved backwards";
     EXPECT_EQ(exitCode, -SIGABRT);
     const std::string log = MobileGL::MG_Util::Debug::ReadRoleLogs(logBase.c_str());
     const auto firstProtocolFatal = log.find("Fatal{ProtocolCorruption");
     const auto generationFatal = log.find("Fatal{ProtocolCorruption, \"BackendSlotTable.Generation\"}");
-    EXPECT_NE(generationFatal, std::string::npos)
-        << "server did not name the stale attachment generation";
+    EXPECT_NE(generationFatal, std::string::npos) << "server did not name the stale attachment generation";
     EXPECT_EQ(firstProtocolFatal, generationFatal)
         << "the peer record was refused before the backend twin generation guard";
     client.Stop();
@@ -912,8 +918,7 @@ TEST(ServerSpawnTest, StartsAServerProcessAndHandshakesAcrossIt) {
     Session session;
     ASSERT_TRUE(Bring("handshake", &session));
     ASSERT_GT(session.server.pid, 0);
-    EXPECT_NE(session.server.pid, static_cast<int>(::getpid()))
-        << "that is this process, not a separate one";
+    EXPECT_NE(session.server.pid, static_cast<int>(::getpid())) << "that is this process, not a separate one";
     EXPECT_EQ(Server::CountOwnChildren(), before + 1);
 
     // THE WHOLE POINT. Hello crosses, Welcome comes back with four SegmentRefs,
@@ -928,6 +933,31 @@ TEST(ServerSpawnTest, StartsAServerProcessAndHandshakesAcrossIt) {
     ASSERT_EQ(Server::ReapServer(session.server, 5000, &exitCode), MOBILEGL_OK);
     EXPECT_EQ(exitCode, 0) << "the server must exit cleanly on EOF, not be killed";
     EXPECT_EQ(Server::CountOwnChildren(), before) << "a zombie would still be counted here";
+}
+
+TEST(ServerSpawnTest, AStrayConnectionAheadOfTheClientDoesNotTakeItsSession) {
+    // P11 PAIR, B0-CROSS-APP.md F2 as it happened on the device: the server app's readiness probe -
+    // a connect() and a close() - reached the listener just before the real client. Paired by
+    // arrival order, the probe became the client's control connection, the session read it and ended
+    // ("control peer closed before sending a first frame") and the client got no Welcome. Paired by
+    // the PairBind nonce, the probe is dropped and the client's session comes up.
+    const std::string endpoint = Endpoint("stray");
+    Session session;
+    ASSERT_EQ(Server::LaunchServer(ServerImage(), endpoint, &session.server), MOBILEGL_OK);
+    ScopedSessionCleanup cleanup{session};
+    int stray = -1;
+    for (int attempt = 0; attempt < 400 && stray < 0; ++attempt) {
+        stray = BareConnect(endpoint);
+        if (stray < 0) std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    ASSERT_GE(stray, 0) << "the server never listened on " << endpoint;
+    ::close(stray);
+    ASSERT_EQ(Transport::SocketTransport::ConnectTo(endpoint, 10000, session.client), MOBILEGL_OK);
+    ASSERT_EQ(Handshake(session), MOBILEGL_OK) << "the probe took the client's place";
+    Client::ClientSessionInstance().Stop();
+    int exitCode = -1;
+    ASSERT_EQ(Server::ReapServer(session.server, 5000, &exitCode), MOBILEGL_OK);
+    EXPECT_EQ(exitCode, 0);
 }
 
 TEST(ServerSpawnTest, AnEglControlOpCrossesToTheOtherProcessAndAnswers) {
@@ -951,7 +981,7 @@ TEST(ServerSpawnTest, AnEglControlOpCrossesToTheOtherProcessAndAnswers) {
     const bool ok = Server::ServerInitializeEGLDisplay(EGL_NO_DISPLAY, &major, &minor);
 
     // WHAT IS ASSERTED IS THE ROUND TRIP, not the EGL result. A headless CI
-    // machine has no display to initialise, so `ok` is expected to be false -
+    // machine has no display to initialize, so `ok` is expected to be false -
     // and that is fine, because `cp` is done when the op reaches the other
     // process and an answer comes back.
     //
@@ -1001,8 +1031,7 @@ namespace {
     }
 
     long long MillisecondsSince(std::chrono::steady_clock::time_point start) {
-        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start)
-            .count();
+        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
     }
 } // namespace
 
@@ -1038,10 +1067,9 @@ TEST(ServerSpawnTest, AColdBringUpThatOutlastsTheReplyBudgetIsWaitedForBecauseTh
 
     // THE ROUND TRIP, not the EGL answer: whether a headless runner can make a pbuffer is not
     // this case's question (`ok` is whatever the driver said); whether the reply was WAITED FOR is.
-    EXPECT_EQ(rc, MOBILEGL_OK)
-        << "the op came back rc=" << static_cast<int>(rc) << " after " << elapsedMs
-        << " ms: the client gave up on a server that was still running it - the retrace-split "
-           "failure (\"ALIVE BUT SILENT - no SurfaceReply for CreatePbufferSurface seq 2\")";
+    EXPECT_EQ(rc, MOBILEGL_OK) << "the op came back rc=" << static_cast<int>(rc) << " after " << elapsedMs
+                               << " ms: the client gave up on a server that was still running it - the retrace-split "
+                                  "failure (\"ALIVE BUT SILENT - no SurfaceReply for CreatePbufferSurface seq 2\")";
     if (rc == MOBILEGL_OK) {
         EXPECT_GE(elapsedMs, 3000)
             << "the reply came back before the server's lever released the op, so the lever did not "
@@ -1070,12 +1098,40 @@ TEST(ServerSpawnTest, AFrozenServerReportsNoProgressAndTheOpStillTimesOutAtTheBu
     const long long elapsedMs = MillisecondsSince(start);
     (void)::kill(session.server.pid, SIGCONT);
 
-    EXPECT_EQ(rc, MOBILEGL_ERR_TIMEOUT)
-        << "a frozen server was not timed out (rc=" << static_cast<int>(rc) << ")";
-    EXPECT_LT(elapsedMs, 10000)
-        << "took " << elapsedMs << " ms against a 1000 ms budget: something other than a progress "
-           "report restarted the wait";
+    EXPECT_EQ(rc, MOBILEGL_ERR_TIMEOUT) << "a frozen server was not timed out (rc=" << static_cast<int>(rc) << ")";
+    EXPECT_LT(elapsedMs, 10000) << "took " << elapsedMs
+                                << " ms against a 1000 ms budget: something other than a progress "
+                                   "report restarted the wait";
     EXPECT_FALSE(Client::ClientSession::DeviceLost()) << "a frozen server is not a lost device (5.4)";
+}
+
+// THE LATE ANSWER TO AN OP THE CLIENT GAVE UP ON. A server whose apply thread is blocked for
+// longer than the reply budget - a GPU hang the driver takes ~10 s to reset does it - answers the
+// timed-out op when it comes back. The client used to read that answer as the NEXT op's and call
+// it a protocol mismatch, and from then on every op read its predecessor's reply: one long GPU
+// stall left the client unable to make a context current for the rest of its life. The late reply
+// is now dropped and the next op reads its own. Red once by restoring the mismatch arm: the second
+// op comes back MOBILEGL_ERR_PROTOCOL_MISMATCH.
+TEST(ServerSpawnTest, AnOpAfterOneThatTimedOutReadsItsOwnReplyAndNotThatLateOne) {
+    const ScopedEnvironment headless("EGL_PLATFORM", HeadlessEglPlatform());
+    const ShortReplyBudgets budgets(1000);
+
+    Session session;
+    ASSERT_TRUE(Bring("latereply", &session));
+    ScopedSessionCleanup cleanup{session};
+    ASSERT_EQ(Handshake(session), MOBILEGL_OK);
+    ASSERT_EQ(::kill(session.server.pid, SIGSTOP), 0);
+    Server::SurfaceControlFrame first = PbufferCreation();
+    const MobileGLResult timedOut = Client::ClientSessionInstance().RunRemoteSurfaceControlFrame(first);
+    (void)::kill(session.server.pid, SIGCONT);
+    ASSERT_EQ(timedOut, MOBILEGL_ERR_TIMEOUT) << "the frozen server's op was not timed out";
+
+    Server::SurfaceControlFrame second = PbufferCreation();
+    second.surface = 2;
+    const MobileGLResult rc = Client::ClientSessionInstance().RunRemoteSurfaceControlFrame(second);
+    EXPECT_EQ(rc, MOBILEGL_OK) << "the op after a timed-out one came back rc=" << static_cast<int>(rc)
+                               << ": it read the late reply of the op before it";
+    EXPECT_FALSE(Client::ClientSession::DeviceLost()) << "a late reply is not a lost device";
 }
 
 TEST(ServerSpawnTest, TheHandshakeCarriesTwoDifferentProcessIdsAndNotTwoZeroes) {
@@ -1124,8 +1180,7 @@ TEST(ServerSpawnTest, AKilledServerLatchesDeviceLostFromTheHangupAndNotFromADead
     Session session;
     ASSERT_TRUE(Bring("devicelost", &session));
     ASSERT_EQ(Handshake(session), MOBILEGL_OK);
-    EXPECT_FALSE(Client::ClientSession::DeviceLost())
-        << "a healthy session must not read as a lost device";
+    EXPECT_FALSE(Client::ClientSession::DeviceLost()) << "a healthy session must not read as a lost device";
 
     Transport::Doorbell* bell = Client::ClientSessionInstance().SelfDoorbellForTest();
     ASSERT_NE(bell, nullptr);
@@ -1140,21 +1195,50 @@ TEST(ServerSpawnTest, AKilledServerLatchesDeviceLostFromTheHangupAndNotFromADead
     for (int attempt = 0; attempt < 200 && !bell->PeerHungUp(); ++attempt) {
         (void)bell->Park(10);
     }
-    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                               std::chrono::steady_clock::now() - start).count();
+    const auto elapsedMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
 
     EXPECT_TRUE(bell->PeerHungUp())
         << "the witness never reported the hangup; the bell is watching a descriptor this side "
            "also holds, which is the exact defect D5c names";
     EXPECT_TRUE(bell->Dead()) << "a peer that hung up is a dead bell";
-    EXPECT_LT(elapsedMs, 3000)
-        << "took " << elapsedMs << " ms: too slow to be a hangup and fast enough only for a "
-           "descriptor, so this assertion is what separates the two mechanisms";
+    EXPECT_LT(elapsedMs, 3000) << "took " << elapsedMs
+                               << " ms: too slow to be a hangup and fast enough only for a "
+                                  "descriptor, so this assertion is what separates the two mechanisms";
 
     // AND THE LATCH ITSELF. PeerHungUp is the cause; DeviceLost is the session-scoped
     // consequence, and it is what glGetGraphicsResetStatus reports.
     Client::ClientSessionInstance().LatchDeviceLost("the test killed the server");
     EXPECT_TRUE(Client::ClientSession::DeviceLost());
+
+    Client::ClientSessionInstance().Stop();
+    int exitCode = -1;
+    (void)Server::ReapServer(session.server, 5000, &exitCode);
+}
+
+// A LOST DEVICE MAKES A READBACK A NO-OP, NOT A CRASH. Once the session is device-lost every verb
+// is declined, and the read used to treat that DECLINE as Fatal{ReadbackDeclined} - so the first
+// glReadPixels after a server-side GPU fault aborted the client (Chrome's in-process GPU thread
+// took the whole browser with it). GL's answer for a lost context is that the read writes nothing
+// and glGetGraphicsResetStatus reports the reset. Red once by dropping the device-lost arm of
+// RequireReadbackReplyComplete: this case dies of SIGABRT.
+TEST(ServerSpawnTest, AReadbackOnALostDeviceWritesNothingAndDoesNotAbort) {
+    Session session;
+    ASSERT_TRUE(Bring("lostread", &session));
+    ASSERT_EQ(Handshake(session), MOBILEGL_OK);
+    Transport::Doorbell* bell = Client::ClientSessionInstance().SelfDoorbellForTest();
+    ASSERT_NE(bell, nullptr);
+    ASSERT_EQ(::kill(session.server.pid, SIGKILL), 0);
+    for (int attempt = 0; attempt < 200 && !bell->PeerHungUp(); ++attempt)
+        (void)bell->Park(10);
+    ASSERT_TRUE(bell->PeerHungUp());
+    Client::ClientSessionInstance().LatchDeviceLost("the test killed the server");
+    ASSERT_TRUE(Client::ClientSession::DeviceLost());
+
+    std::uint8_t pixels[4] = {0x5A, 0x5A, 0x5A, 0x5A};
+    Client::RemoteEmitTable().GL.ReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    EXPECT_EQ(pixels[0], 0x5A);
+    EXPECT_EQ(pixels[3], 0x5A) << "a lost context's read wrote into the destination";
 
     Client::ClientSessionInstance().Stop();
     int exitCode = -1;
@@ -1182,8 +1266,7 @@ TEST(ServerSpawnTest, AnOrderlyStopIsNotADeviceLoss) {
     ASSERT_EQ(Server::ReapServer(session.server, 5000, &exitCode), MOBILEGL_OK);
     EXPECT_EQ(exitCode, 0) << "the server must have exited cleanly, not been killed";
 
-    EXPECT_FALSE(bell->PeerHungUp())
-        << "an orderly Stop() must not look like a peer that died";
+    EXPECT_FALSE(bell->PeerHungUp()) << "an orderly Stop() must not look like a peer that died";
     EXPECT_FALSE(Client::ClientSession::DeviceLost())
         << "a clean teardown armed the device-lost latch; every exit would report a reset";
 }
@@ -1191,7 +1274,7 @@ TEST(ServerSpawnTest, AnOrderlyStopIsNotADeviceLoss) {
 TEST(ServerSpawnTest, ADeadBellIsNotAlwaysAHungUpPeer) {
     // THE ASSERTION THAT MAKES `dl`'s CAUSE/FACT SPLIT LOAD-BEARING, and it exists because the
     // session-level control above turned out not to. Park() latches m_dead for several reasons
-    // that are NOT a peer death - POLLERR, POLLNVAL, an unrecognised revents - and each of them
+    // that are NOT a peer death - POLLERR, POLLNVAL, an unrecognized revents - and each of them
     // is a fault in THIS process's descriptor. A latch armed from Dead() would report a lost
     // GPU for a bug in our own fd handling.
     //
@@ -1235,15 +1318,13 @@ TEST(ServerSpawnTest, AnAbstractEndpointNeedsNoWritableDirectoryAndLeavesNoFile)
     Session session;
     ASSERT_EQ(Server::LaunchServer(ServerImage(), endpoint, &session.server), MOBILEGL_OK);
     ASSERT_EQ(Transport::SocketTransport::ConnectTo(endpoint, 10000, session.client), MOBILEGL_OK);
-    ASSERT_EQ(Handshake(session), MOBILEGL_OK)
-        << "an abstract endpoint carried the connection but not the session";
+    ASSERT_EQ(Handshake(session), MOBILEGL_OK) << "an abstract endpoint carried the connection but not the session";
 
     // A leading '@' is a NAME, not a path. If FillAddress had treated it as one, the
     // bind would have created a file literally called "@mgl-..." in the working
     // directory - which would still have worked here, and would have failed on the
     // one platform this exists for.
-    EXPECT_NE(::access(endpoint.c_str(), F_OK), 0)
-        << "an abstract name must leave no filesystem node: " << endpoint;
+    EXPECT_NE(::access(endpoint.c_str(), F_OK), 0) << "an abstract name must leave no filesystem node: " << endpoint;
 
     Client::ClientSessionInstance().Stop();
     int exitCode = -1;
@@ -1258,8 +1339,7 @@ TEST(ServerSpawnTest, AnUnresolvableImageIsANamedRefusalAndStartsNothing) {
     // ConfigLoader.cpp names in its own comment: a lane that asked for spawn,
     // silently got monolith, and went green on the wrong arm.
     Server::LaunchedServer server;
-    EXPECT_EQ(Server::LaunchServer("/nonexistent/libMobileGLServer.so", Endpoint("missing"),
-                                   &server),
+    EXPECT_EQ(Server::LaunchServer("/nonexistent/libMobileGLServer.so", Endpoint("missing"), &server),
               MOBILEGL_ERR_INVALID_ARGUMENT);
     EXPECT_EQ(server.pid, -1);
     EXPECT_EQ(Server::CountOwnChildren(), before) << "a refused launch must leave no process";
@@ -1273,9 +1353,7 @@ TEST(ServerSpawnTest, ConnectingToNothingIsANamedRefusalNotAHang) {
     const auto start = std::chrono::steady_clock::now();
     EXPECT_NE(Transport::SocketTransport::ConnectTo(Endpoint("nobody"), 300, client), MOBILEGL_OK);
     EXPECT_FALSE(client);
-    EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(
-                  std::chrono::steady_clock::now() - start)
-                  .count(),
+    EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(),
               4000);
 }
 
@@ -1295,14 +1373,291 @@ TEST(ServerSpawnTest, ADescriptorCrossesBetweenTheTwoProcesses) {
     int pipeFds[2] = {-1, -1};
     ASSERT_EQ(::pipe(pipeFds), 0);
     const std::string sideband = "SegmentRef{id=1,kind=Cmd}";
-    EXPECT_EQ(session.client->ShareFd(pipeFds[0],
-                                      MobileGLByteSpan{sideband.data(), sideband.size()}),
-              MOBILEGL_OK);
+    EXPECT_EQ(session.client->ShareFd(pipeFds[0], MobileGLByteSpan{sideband.data(), sideband.size()}), MOBILEGL_OK);
 
     ::close(pipeFds[0]);
     ::close(pipeFds[1]);
     int exitCode = -1;
     CloseAndReap(session, &exitCode);
+}
+
+// ---- P11 B1: the fd:<control>,<aux> endpoint (CONTRACT-P11 B1) ------------------------------
+//
+// A client in another app may not connect() to the server app's endpoint (SELinux `connectto`,
+// B0-CROSS-APP.md), so the server app's broker connects twice FOR it and an app_process helper
+// hands the two client ends in across its execve. These cases do the broker's part by hand - two
+// bare connects that write nothing, exactly what the broker's LocalSocket connects do - and hand
+// the ends to the real client through MOBILEGL_IPC_CONTROL=fd:<control>,<aux>.
+
+namespace {
+
+    // MG_Config::Ipc's control/data pair for one case, restored however the case ends.
+    struct ScopedIpcEndpoint {
+        decltype(MobileGL::MG_Config::Ipc.Control) savedControl = MobileGL::MG_Config::Ipc.Control;
+        decltype(MobileGL::MG_Config::Ipc.Data) savedData = MobileGL::MG_Config::Ipc.Data;
+        ScopedIpcEndpoint(const std::string& control, const char* data) {
+            MobileGL::MG_Config::Ipc.Control = control.c_str();
+            MobileGL::MG_Config::Ipc.Data = data;
+        }
+        ~ScopedIpcEndpoint() {
+            MobileGL::MG_Config::Ipc.Control = savedControl;
+            MobileGL::MG_Config::Ipc.Data = savedData;
+        }
+    };
+
+    // The broker's two connects: bare, nothing written. Retried while the server is still binding.
+    bool BrokerConnectsTwice(const std::string& endpoint, int* outControl, int* outAux) {
+        *outControl = *outAux = -1;
+        for (int attempt = 0; attempt < 400 && *outControl < 0; ++attempt) {
+            *outControl = BareConnect(endpoint);
+            if (*outControl < 0) std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        if (*outControl < 0) return false;
+        *outAux = BareConnect(endpoint);
+        return *outAux >= 0;
+    }
+
+    std::string FdSpec(int control, int aux) {
+        return "fd:" + std::to_string(control) + "," + std::to_string(aux);
+    }
+
+    // ---- ID-P11-12: the broker's hand-off PairBinds, byte for byte ---------------------------------
+    //
+    // The server app's broker (Java) writes the PairBind pair itself, from two prefixes in
+    // PairBindFrames.java. These read them out of that source file, so the tests below send exactly
+    // what the broker sends - and the template test pins them to the native encoder.
+    std::string ReadJavaHexConstant(const std::string& source, const char* name) {
+        const auto at = source.find(std::string(name) + " =");
+        if (at == std::string::npos) return {};
+        const auto open = source.find('"', at);
+        const auto close = open == std::string::npos ? open : source.find('"', open + 1);
+        if (close == std::string::npos) return {};
+        return source.substr(open + 1, close - open - 1);
+    }
+
+    std::vector<std::uint8_t> HexBytes(const std::string& hex) {
+        std::vector<std::uint8_t> out;
+        for (std::size_t i = 0; i + 1 < hex.size(); i += 2) {
+            out.push_back(static_cast<std::uint8_t>(std::stoul(hex.substr(i, 2), nullptr, 16)));
+        }
+        return out;
+    }
+
+    struct BrokerTemplates {
+        std::vector<std::uint8_t> control;
+        std::vector<std::uint8_t> aux;
+    };
+
+    BrokerTemplates LoadBrokerTemplates() {
+        const std::string path = std::string(MOBILEGL_SOURCE_ROOT) +
+                                 "/android-plugin/app/src/main/java/top/mobilegl/plugin/PairBindFrames.java";
+        std::ifstream file(path);
+        const std::string source((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        return {HexBytes(ReadJavaHexConstant(source, "CONTROL_PREFIX_HEX")),
+                HexBytes(ReadJavaHexConstant(source, "AUX_PREFIX_HEX"))};
+    }
+
+    // PairBindFrames.frame(nonce, aux), in C++: header (magic, length) + prefix + nonce.
+    std::vector<std::uint8_t> BrokerFrame(const BrokerTemplates& templates, const std::uint8_t (&nonce)[16], bool aux) {
+        const auto& prefix = aux ? templates.aux : templates.control;
+        std::vector<std::uint8_t> payload(prefix);
+        payload.insert(payload.end(), nonce, nonce + 16);
+        std::vector<std::uint8_t> framed;
+        (void)Transport::AppendFrame(framed, payload.data(), payload.size());
+        return framed;
+    }
+
+    bool WriteAll(int fd, const std::vector<std::uint8_t>& bytes) {
+        std::size_t done = 0;
+        while (done < bytes.size()) {
+            const ssize_t n = ::send(fd, bytes.data() + done, bytes.size() - done, MSG_NOSIGNAL);
+            if (n <= 0) return false;
+            done += static_cast<std::size_t>(n);
+        }
+        return true;
+    }
+
+} // namespace
+
+TEST(ServerSpawnTest, TheBrokersPairBindTemplatesAreTheEncoders) {
+    // The broker cannot link the flatbuffers encoder; its bytes are the encoder's up to the nonce, and
+    // this is what keeps them so. A schema change that moves one byte of a PairBind turns this red.
+    const auto templates = LoadBrokerTemplates();
+    ASSERT_FALSE(templates.control.empty()) << "CONTROL_PREFIX_HEX not found in PairBindFrames.java";
+    ASSERT_FALSE(templates.aux.empty()) << "AUX_PREFIX_HEX not found in PairBindFrames.java";
+    std::uint8_t nonce[Transport::kPairNonceBytes];
+    for (int round = 0; round < 32; ++round) {
+        ASSERT_EQ(Transport::SocketTransport::MintNonce(nonce, sizeof(nonce)), MOBILEGL_OK);
+        for (const bool aux : {false, true}) {
+            const auto encoded = Transport::EncodePairBind(nonce, aux);
+            std::vector<std::uint8_t> expected;
+            ASSERT_EQ(Transport::AppendFrame(expected, encoded.data(), encoded.size()), MOBILEGL_OK);
+            EXPECT_EQ(BrokerFrame(templates, nonce, aux), expected) << (aux ? "aux" : "control") << " round " << round;
+        }
+    }
+}
+
+TEST(ServerSpawnTest, APairTheBrokerPresentedAtHandoffWaitsForAHelloThatComesSecondsLater) {
+    // ID-P11-12 end to end: the broker connects AND presents the PairBind pair at hand-off; the
+    // program it was for starts slowly (assets first) and says Hello five seconds later - past the
+    // 2000 ms pairing budget, which the broker's PairBinds already met. The paired session waits for that
+    // Hello (until EOF, ServerMain.cpp kPairedUnixHelloWaitMs) and comes up; the program, told by the
+    // helper's MOBILEGL_IPC_FD_PAIRED=1, does not present a second pair.
+    const auto templates = LoadBrokerTemplates();
+    ASSERT_FALSE(templates.control.empty());
+    const std::string endpoint = Endpoint("handoff");
+    Session session;
+    ASSERT_EQ(Server::LaunchServer(ServerImage(), endpoint, &session.server), MOBILEGL_OK);
+    ScopedSessionCleanup cleanup{session};
+    int control = -1, aux = -1;
+    ASSERT_TRUE(BrokerConnectsTwice(endpoint, &control, &aux)) << "the server never listened on " << endpoint;
+    std::uint8_t nonce[Transport::kPairNonceBytes];
+    ASSERT_EQ(Transport::SocketTransport::MintNonce(nonce, sizeof(nonce)), MOBILEGL_OK);
+    ASSERT_TRUE(WriteAll(control, BrokerFrame(templates, nonce, false)));
+    ASSERT_TRUE(WriteAll(aux, BrokerFrame(templates, nonce, true)));
+    std::this_thread::sleep_for(std::chrono::seconds(5)); // the program loading its assets
+    const ScopedEnvironment paired("MOBILEGL_IPC_FD_PAIRED", "1");
+    const ScopedIpcEndpoint configured(FdSpec(control, aux), "auto");
+    ASSERT_EQ(Client::ClientSessionInstance().StartSpawned(), MOBILEGL_OK)
+        << "a pair presented at hand-off did not become a session when its Hello came 5 s later";
+    EXPECT_TRUE(Client::ClientSession::Active() != nullptr);
+    Client::ClientSessionInstance().Stop();
+    int exitCode = -1;
+    ASSERT_EQ(Server::ReapServer(session.server, 5000, &exitCode), MOBILEGL_OK);
+    EXPECT_EQ(exitCode, 0);
+    session.server.pid = -1;
+}
+
+TEST(ServerSpawnTest, APairPresentedOnlyWhenTheProgramStartsIsRefusedByNameOnceThePairingBudgetIsGone) {
+    // Why the broker presents the pair: the flow before ID-P11-12's follow-up - the broker connects and
+    // writes nothing, the program presents the PairBinds only when it reaches its first EGL call - is
+    // refused by the server's PairAcceptor once 2000 ms have passed since the connect, and the program
+    // hears it by name rather than hanging.
+    const std::string endpoint = Endpoint("latepair");
+    Session session;
+    ASSERT_EQ(Server::LaunchServer(ServerImage(), endpoint, &session.server), MOBILEGL_OK);
+    ScopedSessionCleanup cleanup{session};
+    int control = -1, aux = -1;
+    ASSERT_TRUE(BrokerConnectsTwice(endpoint, &control, &aux));
+    std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+    const ScopedIpcEndpoint configured(FdSpec(control, aux), "auto");
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_NE(Client::ClientSessionInstance().StartSpawned(), MOBILEGL_OK)
+        << "a pair presented after the pairing budget became a session";
+    EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(),
+              4000)
+        << "the refusal must be answered, not waited out";
+    EXPECT_TRUE(Client::ClientSession::Active() == nullptr);
+}
+
+TEST(ServerSpawnTest, AnFdPairTheBrokerConnectedBringsASharedSegmentSessionUp) {
+    // THE B1 CLIENT PATH END TO END against a real server process: the pair was connected by
+    // somebody else, the client adopts it, presents its own PairBind pair (the server's
+    // PairAcceptor refuses a pair that does not), says Hello and maps the four segments that
+    // arrive over the aux socket.
+    const std::string endpoint = Endpoint("fdpair");
+    Session session;
+    ASSERT_EQ(Server::LaunchServer(ServerImage(), endpoint, &session.server), MOBILEGL_OK);
+    ScopedSessionCleanup cleanup{session};
+    int control = -1, aux = -1;
+    ASSERT_TRUE(BrokerConnectsTwice(endpoint, &control, &aux)) << "the server never listened on " << endpoint;
+    const ScopedIpcEndpoint configured(FdSpec(control, aux), "auto");
+    const auto start = std::chrono::steady_clock::now();
+    ASSERT_EQ(Client::ClientSessionInstance().StartSpawned(), MOBILEGL_OK)
+        << "the handed-over pair did not become a session (a pair without the client's PairBinds is refused "
+           "by the server's PairAcceptor)";
+    EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(),
+              4000);
+    EXPECT_TRUE(Client::ClientSession::Active() != nullptr);
+    EXPECT_TRUE(Client::ClientSessionInstance().ConnectDial()) << "an fd: pair is a dialed-in (Connect) session";
+    EXPECT_NE(::fcntl(control, F_GETFD) & FD_CLOEXEC, 0) << "an adopted descriptor must not leak into children";
+    Client::ClientSessionInstance().Stop();
+    int exitCode = -1;
+    ASSERT_EQ(Server::ReapServer(session.server, 5000, &exitCode), MOBILEGL_OK);
+    EXPECT_EQ(exitCode, 0) << "the server must end the session on the client's EOF";
+    session.server.pid = -1;
+}
+
+TEST(ServerSpawnTest, AnAdoptedFdPairPresentsOnePairBindPairBeforeAnythingElse) {
+    // The identity half, read off the server side of the sockets directly: exactly one framed
+    // PairBind on each connection, the same nonce, control says aux=false and aux says aux=true.
+    const std::string endpoint = Endpoint("fdbind");
+    int listener = -1;
+    ASSERT_EQ(Transport::SocketTransport::Listen(endpoint, &listener), MOBILEGL_OK);
+    int control = BareConnect(endpoint);
+    int aux = BareConnect(endpoint);
+    ASSERT_GE(control, 0);
+    ASSERT_GE(aux, 0);
+    const int serverControl = ::accept(listener, nullptr, nullptr);
+    const int serverAux = ::accept(listener, nullptr, nullptr);
+    ASSERT_GE(serverControl, 0);
+    ASSERT_GE(serverAux, 0);
+
+    std::unique_ptr<Transport::SocketTransport> client;
+    ASSERT_EQ(Transport::SocketTransport::AdoptConnectedPair(control, aux, client), MOBILEGL_OK);
+    ASSERT_TRUE(client);
+
+    std::uint8_t controlNonce[Transport::kPairNonceBytes] = {};
+    std::uint8_t auxNonce[Transport::kPairNonceBytes] = {};
+    bool controlIsAux = true, auxIsAux = false;
+    std::vector<std::uint8_t> frame;
+    ASSERT_EQ(Transport::SocketTransport::ReceiveOneFrame(serverControl, 2000, 4096, &frame), MOBILEGL_OK)
+        << "no frame on the control connection: the client did not present a PairBind";
+    ASSERT_TRUE(Transport::DecodePairBind(frame, controlNonce, &controlIsAux)) << "the first frame is not a PairBind";
+    ASSERT_EQ(Transport::SocketTransport::ReceiveOneFrame(serverAux, 2000, 4096, &frame), MOBILEGL_OK)
+        << "no frame on the aux connection: the client did not present a PairBind";
+    ASSERT_TRUE(Transport::DecodePairBind(frame, auxNonce, &auxIsAux)) << "the first frame is not a PairBind";
+    EXPECT_FALSE(controlIsAux);
+    EXPECT_TRUE(auxIsAux);
+    EXPECT_EQ(std::memcmp(controlNonce, auxNonce, sizeof(controlNonce)), 0) << "the two halves name different pairs";
+
+    client.reset();
+    ::close(serverControl);
+    ::close(serverAux);
+    ::close(listener);
+    ::unlink(endpoint.c_str());
+}
+
+TEST(ServerSpawnTest, AnFdEndpointThatIsNotAConnectedUnixPairIsRefusedByNameAndWritesNothing) {
+    // Every way the fd: text or its descriptors can be wrong is a named refusal before a byte is
+    // written - never a PairBind into something that is not the server.
+    std::unique_ptr<Transport::SocketTransport> client;
+    int pipeFds[2] = {-1, -1};
+    ASSERT_EQ(::pipe(pipeFds), 0);
+    EXPECT_EQ(Transport::SocketTransport::AdoptConnectedPair(pipeFds[0], pipeFds[1], client),
+              MOBILEGL_ERR_INVALID_ARGUMENT)
+        << "a pipe is not a socket";
+    int pair[2] = {-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, pair), 0);
+    EXPECT_EQ(Transport::SocketTransport::AdoptConnectedPair(pair[0], pair[0], client), MOBILEGL_ERR_INVALID_ARGUMENT)
+        << "one descriptor named twice";
+    EXPECT_EQ(Transport::SocketTransport::AdoptConnectedPair(pair[0], 1000000, client), MOBILEGL_ERR_INVALID_ARGUMENT)
+        << "a descriptor that is not open";
+    const int unconnected = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    ASSERT_GE(unconnected, 0);
+    EXPECT_EQ(Transport::SocketTransport::AdoptConnectedPair(pair[0], unconnected, client),
+              MOBILEGL_ERR_INVALID_ARGUMENT)
+        << "a socket nobody connected";
+    EXPECT_FALSE(client);
+    // Nothing was written on the good half of the socketpair.
+    pollfd readable{pair[1], POLLIN, 0};
+    EXPECT_EQ(::poll(&readable, 1, 0), 0) << "a refused adoption wrote on a descriptor";
+
+    for (const char* text : {"fd:", "fd:3", "fd:3,", "fd:,4", "fd:a,b", "fd:-1,4", "fd:3,4,5", "fd: 3,4"}) {
+        const ScopedIpcEndpoint configured(text, "auto");
+        EXPECT_EQ(Client::ClientSessionInstance().StartSpawned(), MOBILEGL_ERR_UNSUPPORTED) << text;
+    }
+    {
+        const ScopedIpcEndpoint configured(FdSpec(pair[0], pair[1]), "stream");
+        EXPECT_EQ(Client::ClientSessionInstance().StartSpawned(), MOBILEGL_ERR_UNSUPPORTED)
+            << "an fd: pair carries shared segments only";
+    }
+    EXPECT_EQ(::poll(&readable, 1, 0), 0) << "a refused fd: endpoint wrote on a descriptor";
+    ::close(pipeFds[0]);
+    ::close(pipeFds[1]);
+    ::close(pair[0]);
+    ::close(pair[1]);
+    ::close(unconnected);
 }
 
 #endif // !_WIN32

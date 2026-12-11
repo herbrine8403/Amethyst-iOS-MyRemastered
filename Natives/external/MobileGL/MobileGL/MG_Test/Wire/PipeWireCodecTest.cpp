@@ -14,15 +14,12 @@
 // reason: the R-2 arms report through MGLOG_F + std::abort, so a case that drives one FORKS
 // and reads the Fatal line back out of a log file this process names before anything logs.
 // NEVER EXPECT_DEATH - it re-runs the whole binary and would re-enter the applier's globals.
-//
-// WHAT A "ROUND TRIP" MEANS HERE. The decoder implements no semantics, so a case cannot
-// assert on rendering; what it asserts is that the record crossed intact and that the arm
-// reached the right consumer with the right arguments. For the five class-B verbs that is a
-// recording WireVerbSink; for everything else it is the real applier, whose acceptance return
-// comes back through the recording ReplySink on the record's own seq (R-3/R-5).
+// The fixture checks the arguments received by the applier and verb sink and records
+// the replies sent for each sequence.
 
 #include <gtest/gtest.h>
 #include <MG_Util/Debug/Log.h>
+#include <MG_Util/Metrics/PipeStats.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -50,7 +47,9 @@
 #include <MG_Pipe/MGPipe.h>
 #include <MG_Pipe/MGPipeRenderStateSpans.h>
 #include <MG_Pipe/PipeApply.h>
+#include <MG_Pipe/PipeRoute.h>
 #include <MG_Remote/CapsCodec.h>
+#include <MG_Remote/Transport/AdoptTier.h>
 #include <MG_Remote/Transport/Ring.h>
 #include <MG_Remote/Wire/PipeWireCodec.h>
 #include <MG_State/GLState/ProgramState/ProgramArtifactsCodec.h>
@@ -103,12 +102,11 @@ namespace {
 
         Wire2() : m_cmdBytes(kCmdBytes), m_stageBytes(kStageBytes) {
             Transport::InitRingControl(m_control);
-            m_cmd = Transport::RingProducer(&m_control, m_cmdBytes.data(), kCmdBytes,
-                                            Transport::RingCursorSet::Cmd);
-            m_stage = Transport::RingProducer(&m_control, m_stageBytes.data(), kStageBytes,
-                                              Transport::RingCursorSet::Stage);
-            m_consumer = Transport::RingConsumer(&m_control, m_cmdBytes.data(), kCmdBytes,
-                                                 Transport::RingCursorSet::Cmd);
+            m_cmd = Transport::RingProducer(&m_control, m_cmdBytes.data(), kCmdBytes, Transport::RingCursorSet::Cmd);
+            m_stage =
+                Transport::RingProducer(&m_control, m_stageBytes.data(), kStageBytes, Transport::RingCursorSet::Stage);
+            m_consumer =
+                Transport::RingConsumer(&m_control, m_cmdBytes.data(), kCmdBytes, Transport::RingCursorSet::Cmd);
             m_segments.Install(kSegCmd, SegmentView{m_cmdBytes.data(), kCmdBytes});
             m_segments.Install(kSegStage, SegmentView{m_stageBytes.data(), kStageBytes});
             m_encoder = PipeWireEncoder(&m_control, &m_cmd, &m_stage, &m_segments);
@@ -202,8 +200,8 @@ namespace {
                 }
                 return true;
             }
-            Bool OnDrawVbo(const MGPDrawInfo& info, const MGPDrawRange* ranges,
-                           const MGHostSpan* userIndices, const MGPDrawIndirect* indirect) override {
+            Bool OnDrawVbo(const MGPDrawInfo& info, const MGPDrawRange* ranges, const MGHostSpan* userIndices,
+                           const MGPDrawIndirect* indirect) override {
                 Draws.push_back(info);
                 DrawRanges.clear();
                 for (Uint32 i = 0; i < info.NumDraws; ++i) {
@@ -237,8 +235,7 @@ namespace {
                 ImageBinds.push_back(bind);
                 return true;
             }
-            Bool OnSetStorageBlockBinding(const MGPStorageBlockBinding& binding,
-                                          const char* name) override {
+            Bool OnSetStorageBlockBinding(const MGPStorageBlockBinding& binding, const char* name) override {
                 StorageBindings.push_back(binding);
                 StorageBlockNames.push_back(name != nullptr ? name : "<null>");
                 return true;
@@ -277,6 +274,20 @@ namespace {
                 FramebufferCopies.push_back(copy);
                 return true;
             }
+            // P9 (CONTRACT-P9.md §1): the pack-buffer readbacks, one recorder for both rows and
+            // the op each arrived through, so a swapped dispatch arm is visible.
+            Bool OnReadPixelsToBuffer(const MGPReadbackToBuffer& record) override {
+                BufferReadbacks.push_back(record);
+                BufferReadbackOps.push_back(MGPWireOp::ReadPixelsToBuffer);
+                return true;
+            }
+            Bool OnGetTextureImageToBuffer(const MGPReadbackToBuffer& record) override {
+                BufferReadbacks.push_back(record);
+                BufferReadbackOps.push_back(MGPWireOp::GetTextureImageToBuffer);
+                return true;
+            }
+            std::vector<MGPReadbackToBuffer> BufferReadbacks;
+            std::vector<MGPWireOp> BufferReadbackOps;
             // ---- P5c's rows (CONTRACT-P5C.md §5): the two control records, recorded the same
             // way so a round trip asserts the arm and the record intact.
             Bool OnApplierReset(const MGPApplierReset& reset) override {
@@ -351,8 +362,7 @@ namespace {
             if (reply.Status == ReplySink::kStatusDeclined) ++declined;
         }
         EXPECT_EQ(ok, wire.Decoder().AcceptedRecords())
-            << "the slots say " << ok << " accepted, the decoder's tally says "
-            << wire.Decoder().AcceptedRecords();
+            << "the slots say " << ok << " accepted, the decoder's tally says " << wire.Decoder().AcceptedRecords();
         EXPECT_EQ(declined, wire.Decoder().DeclinedRecords())
             << "the slots say " << declined << " declined, the decoder's tally says "
             << wire.Decoder().DeclinedRecords();
@@ -427,8 +437,8 @@ namespace {
     // Forges ONE record straight into SEG_CMD, bypassing the encoder. Every R-2 arm needs
     // this: the encoder REFUSES to build a dishonest record, which is the point of it, so a
     // case that drove the encoder could only ever test the encoder's own check.
-    void ForgeAndDecode(Wire2& wire, MGPWireOp op, const void* payload, std::uint64_t payloadBytes,
-                        const void* tail, std::uint64_t tailBytes) {
+    void ForgeAndDecode(Wire2& wire, MGPWireOp op, const void* payload, std::uint64_t payloadBytes, const void* tail,
+                        std::uint64_t tailBytes) {
         const std::uint64_t body = payloadBytes + tailBytes;
         void* slot = wire.Cmd().Reserve(static_cast<std::uint16_t>(op), Transport::kRecNone, body);
         if (slot == nullptr) {
@@ -436,8 +446,7 @@ namespace {
         }
         std::memcpy(slot, payload, static_cast<std::size_t>(payloadBytes));
         if (tailBytes != 0) {
-            std::memcpy(static_cast<std::uint8_t*>(slot) + payloadBytes, tail,
-                        static_cast<std::size_t>(tailBytes));
+            std::memcpy(static_cast<std::uint8_t*>(slot) + payloadBytes, tail, static_cast<std::size_t>(tailBytes));
         }
         wire.Cmd().Publish();
         Transport::RingRecordView view{};
@@ -514,11 +523,9 @@ TEST_F(PipeWireCodecTest, AVarTailRecordIsNotSkippedAsAWrapFiller) {
                   "kReplySlot and kRecVarTail alias");
     // Five of the six call-flag bits alias a ring bit; only kOptional is free, and only
     // because RingRecordFlags has not reached 1<<5.
-    static_assert((static_cast<Uint16>(kNeedsAck | kHasBlob | kVarTail | kHostSpan | kReplySlot |
-                                       kOptional) &
-                   static_cast<Uint16>(Transport::kRecNeedsAck | Transport::kRecHasBlob |
-                                       Transport::kRecPad | Transport::kRecBorrowSlot |
-                                       Transport::kRecVarTail)) == 0x1Fu,
+    static_assert((static_cast<Uint16>(kNeedsAck | kHasBlob | kVarTail | kHostSpan | kReplySlot | kOptional) &
+                   static_cast<Uint16>(Transport::kRecNeedsAck | Transport::kRecHasBlob | Transport::kRecPad |
+                                       Transport::kRecBorrowSlot | Transport::kRecVarTail)) == 0x1Fu,
                   "the overlap between the two flag spaces moved");
 
     Wire2 wire;
@@ -532,8 +539,7 @@ TEST_F(PipeWireCodecTest, AVarTailRecordIsNotSkippedAsAWrapFiller) {
     tail[1].Res = MakeHandle(12);
     tail[1].Stride = 32;
 
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetVertexBuffers, &header, sizeof(header), tail,
-                                          sizeof(tail)),
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetVertexBuffers, &header, sizeof(header), tail, sizeof(tail)),
               kInvalidSeq);
     wire.Encoder().Publish();
 
@@ -556,8 +562,7 @@ TEST_F(PipeWireCodecTest, KNoneRoundTripsAndReachesItsApplier) {
     bind.Cso = MakeHandle(4);
     bind.Version = 7;
     bind.PipelineVersion = 3;
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::BindRenderState, &bind, sizeof(bind)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::BindRenderState, &bind, sizeof(bind)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied);
@@ -587,8 +592,7 @@ TEST_F(PipeWireCodecTest, KHasBlobRoundTripsWithARealChunkBlob) {
     EXPECT_NE(desc.Blob.Size, 0u);
     EXPECT_EQ(desc.Blob.Seg, static_cast<Uint32>(kSegStage));
 
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::CreateRenderState, &desc, sizeof(desc)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::CreateRenderState, &desc, sizeof(desc)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied);
@@ -606,8 +610,7 @@ TEST_F(PipeWireCodecTest, KVarTailRoundTripsWithItsTailIntact) {
         tail[i].Texture = MakeHandle(200 + i);
         tail[i].Unit = 3 + i;
     }
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetSamplerViews, &header, sizeof(header), tail,
-                                          sizeof(tail)),
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetSamplerViews, &header, sizeof(header), tail, sizeof(tail)),
               kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
@@ -622,12 +625,10 @@ TEST_F(PipeWireCodecTest, AnEmptyVarTailIsALegalRecordAndNeedsNoPlaceholderEntry
     Wire2 wire;
     MGPStreamOutputTargets header{};
     header.Count = 0;
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetStreamOutputTargets, &header, sizeof(header)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetStreamOutputTargets, &header, sizeof(header)), kInvalidSeq);
     MGPVertexBuffers buffers{};
     buffers.Count = 0;
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetVertexBuffers, &buffers, sizeof(buffers)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetVertexBuffers, &buffers, sizeof(buffers)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_FALSE(applied); // no applier for stream output; off the reduced path
@@ -641,8 +642,7 @@ TEST_F(PipeWireCodecTest, KReplySlotMapPersistentIsAConstantDecline) {
     // seedBytes MGPipeApplyMapPersistent takes.
     Wire2 wire;
     const MGPHandleOnly handle = HandleOnly(5, MGPipeKind::Buffer);
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::MapPersistent, &handle, sizeof(handle)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::MapPersistent, &handle, sizeof(handle)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied);
@@ -673,8 +673,7 @@ TEST_F(PipeWireCodecTest, TierTwoUnderSplitTransportStillDeclinesRatherThanRefus
 
     Wire2 wire;
     const MGPHandleOnly handle = HandleOnly(5, MGPipeKind::Buffer);
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::MapPersistent, &handle, sizeof(handle)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::MapPersistent, &handle, sizeof(handle)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied);
@@ -698,16 +697,14 @@ TEST_F(PipeWireCodecTest, KNeedsAckRespecifyCarriesItsRedefinitionScope) {
     create.ArrayLayers = 1;
     create.Levels = 2;
     create.Samples = 1;
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ResourceCreate, &create, sizeof(create)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ResourceCreate, &create, sizeof(create)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
 
     MGPResourceDesc respecify = create;
     MGPipeSetRespecifiedLevel(respecify, 0x0102u, 1u, 4u, 4u, 1u);
     EXPECT_FALSE(MGPipeRespecifyIsWholeResource(respecify));
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ResourceRespecify, &respecify, sizeof(respecify)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ResourceRespecify, &respecify, sizeof(respecify)), kInvalidSeq);
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied);
     // Two records, two ACCEPTANCE answers, AND THEY NOW RIDE THE REPLY SLOT (ID-31 + R-17).
@@ -731,8 +728,7 @@ TEST_F(PipeWireCodecTest, KNeedsAckRespecifyCarriesItsRedefinitionScope) {
 TEST_F(PipeWireCodecTest, KOptionalUnmapPersistentRoundTrips) {
     Wire2 wire;
     const MGPHandleOnly handle = HandleOnly(6, MGPipeKind::Buffer);
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::UnmapPersistent, &handle, sizeof(handle)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::UnmapPersistent, &handle, sizeof(handle)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied);
@@ -752,8 +748,7 @@ TEST_F(PipeWireCodecTest, KHostSpanClassIsValidatedEvenThoughP5ProducesNone) {
     ranges[0].Size = 64;
     ranges[1].Res = MakeHandle(32);
     ranges[1].Size = 128;
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetShaderBuffers, &header, sizeof(header),
-                                          ranges, sizeof(ranges)),
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetShaderBuffers, &header, sizeof(header), ranges, sizeof(ranges)),
               kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
@@ -779,7 +774,7 @@ TEST_F(PipeWireCodecTest, EveryPayloadByteCrossesIncludingTheOnesSpelledPad) {
     //
     // So this case asserts the whole payload byte for byte rather than the named fields: a
     // test that compared only the members would go green through exactly that bug.
-    // IT NAMES NO PAD MEMBER, deliberately. The whole struct is stamped with a recognisable
+    // IT NAMES NO PAD MEMBER, deliberately. The whole struct is stamped with a recognizable
     // byte first and only the fields the decoder validates are then written, so whatever is
     // left - Pad0, Pad1, or the names a later phase gives them - still carries the stamp and a
     // memcmp over the whole payload is the assertion. A case that named `Pad0` would stop
@@ -797,8 +792,7 @@ TEST_F(PipeWireCodecTest, EveryPayloadByteCrossesIncludingTheOnesSpelledPad) {
     upload.RegionCount = 0;
     upload.Blob = wire.Encoder().StageBytes(texels.data(), texels.size());
 
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ResourceSubData, &upload, sizeof(upload)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ResourceSubData, &upload, sizeof(upload)), kInvalidSeq);
     wire.Encoder().Publish();
 
     Transport::RingRecordView view{};
@@ -806,8 +800,7 @@ TEST_F(PipeWireCodecTest, EveryPayloadByteCrossesIncludingTheOnesSpelledPad) {
     ASSERT_TRUE(wire.Consumer().Pop(view, &corrupt));
     ASSERT_FALSE(corrupt);
     ASSERT_GE(view.payloadSize, sizeof(upload));
-    EXPECT_EQ(std::memcmp(view.payload, &upload, sizeof(upload)), 0)
-        << "the payload did not cross byte for byte";
+    EXPECT_EQ(std::memcmp(view.payload, &upload, sizeof(upload)), 0) << "the payload did not cross byte for byte";
 
     // And the stamp really did survive somewhere the named fields do not cover, so the case
     // cannot pass by comparing a struct that has no unclaimed bytes left.
@@ -838,8 +831,7 @@ TEST_F(PipeWireCodecTest, ResourceDescPadsCrossToo) {
     desc.Samples = 1;
     MGPipeSetRespecifiedLevel(desc, 0x0304u, 2u, 4u, 4u, 1u);
 
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ResourceRespecify, &desc, sizeof(desc)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ResourceRespecify, &desc, sizeof(desc)), kInvalidSeq);
     wire.Encoder().Publish();
 
     Transport::RingRecordView view{};
@@ -854,7 +846,6 @@ TEST_F(PipeWireCodecTest, ResourceDescPadsCrossToo) {
     EXPECT_EQ(MGPipeRespecifiedWidthOf(*crossed), 4u);
     EXPECT_EQ(MGPipeRespecifiedHeightOf(*crossed), 4u);
     EXPECT_EQ(MGPipeRespecifiedDepthOf(*crossed), 1u);
-
 }
 
 // =====================================================================================
@@ -878,9 +869,7 @@ TEST_F(PipeWireCodecTest, SetShaderBuffersCarriesBothTailsWhenTheSpanTailIsPrese
     spans[1] = spans[0];
 
     const WireTail tails[2] = {{ranges, sizeof(ranges)}, {spans, sizeof(spans)}};
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetShaderBuffers, &header, sizeof(header),
-                                          tails, 2),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetShaderBuffers, &header, sizeof(header), tails, 2), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     // P5e (sb): applied, for the reason the sibling case above states. BOTH tails still cross
@@ -889,7 +878,7 @@ TEST_F(PipeWireCodecTest, SetShaderBuffersCarriesBothTailsWhenTheSpanTailIsPrese
 }
 
 TEST_F(PipeWireCodecTest, ResourceSubDataCarriesABlobAndARegionTailTogether) {
-    // The only row in the catalogue that is BOTH kHasBlob and kVarTail, and the one rule A
+    // The only row in the catalog that is BOTH kHasBlob and kVarTail, and the one rule A
     // changes most: the texture half declared Size 0 in monolith "because the byte count is
     // the server's to compute", which cannot be a bounds check.
     Wire2 wire;
@@ -903,8 +892,7 @@ TEST_F(PipeWireCodecTest, ResourceSubDataCarriesABlobAndARegionTailTogether) {
     create.ArrayLayers = 1;
     create.Levels = 1;
     create.Samples = 1;
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ResourceCreate, &create, sizeof(create)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ResourceCreate, &create, sizeof(create)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
 
@@ -920,8 +908,7 @@ TEST_F(PipeWireCodecTest, ResourceSubDataCarriesABlobAndARegionTailTogether) {
     region.W = 4;
     region.H = 4;
     region.D = 1;
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ResourceSubData, &upload, sizeof(upload),
-                                          &region, sizeof(region)),
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ResourceSubData, &upload, sizeof(upload), &region, sizeof(region)),
               kInvalidSeq);
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied);
@@ -943,10 +930,83 @@ TEST_F(PipeWireCodecTest, ResourceSubDataCarriesABlobAndARegionTailTogether) {
     // Both records answered - the texture create is declined by the same NoP4aConsumer belt.
     EXPECT_EQ(wire.Decoder().AcceptedRecords() + wire.Decoder().DeclinedRecords(), 2u);
     // And the texels themselves crossed intact: the decline is the applier's, not the wire's.
-    const void* staged =
-        wire.Segments().Resolve(upload.Blob.Seg, upload.Blob.Offset, upload.Blob.Size);
+    const void* staged = wire.Segments().Resolve(upload.Blob.Seg, upload.Blob.Offset, upload.Blob.Size);
     ASSERT_NE(staged, nullptr);
     EXPECT_EQ(std::memcmp(staged, texels.data(), texels.size()), 0);
+}
+
+// =====================================================================================
+// P12: THE NO-REPLY BIT - THE ANSWER IS SKIPPED, THE ACCEPTANCE RECORD IS NOT
+// =====================================================================================
+//
+// MOBILEGL_IPC_CREATE_WINDOW's deferral cannot be collected while 8 reply slots stand in front of
+// 55,903 replies in one load frame, so a producer can now say that a record's answer will never
+// be read (Transport::kRecNoReply, and ClientSession's `willReadReply`, which is NOT `wantReply`:
+// the window's records are emitted without waiting and their answers ARE read, by the drain).
+//
+// TWO THINGS HAVE TO HOLD AND THEY PULL IN OPPOSITE DIRECTIONS: the reply must NOT be written, and
+// the acceptance record must be written ANYWAY - "nobody reads the answer" is not "nothing
+// happened", and the decoder's tally is what MG_Test asserts the acceptance semantics on.
+//
+// ExpectRepliesAgreeWithTheAcceptanceTally is deliberately NOT called here: its invariant (the
+// slots and the tally agree) is about records that ASK for answers, and this case exists to show
+// that the bit is the one thing that separates them.
+TEST_F(PipeWireCodecTest, TheNoReplyBitSkipsTheAnswerAndKeepsTheAcceptanceRecord) {
+    Wire2 wire;
+    MGPResourceDesc create{};
+    create.Resource = MakeHandle(62);
+    create.Target = static_cast<Uint8>(MGPipeResourceTarget::Tex2D);
+    create.InternalFormat = 1;
+    create.Width = 4;
+    create.Height = 4;
+    create.Depth = 1;
+    create.ArrayLayers = 1;
+    create.Levels = 1;
+    create.Samples = 1;
+
+    // ---- THE NEGATIVE CONTROL FIRST: WITHOUT THE BIT NOTHING CHANGES ----
+    // The bit is OPT-IN. A case that only checked the skip would pass against a server that
+    // stopped answering everything, which is a different and much worse change.
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ResourceCreate, &create, sizeof(create)), kInvalidSeq);
+    bool applied = false;
+    ASSERT_TRUE(wire.PumpOne(&applied));
+    ASSERT_EQ(wire.Answers().All.size(), 1u) << "a reply-owning record that did not ask to be skipped was not answered";
+    EXPECT_EQ(wire.Answers().All[0].Seq, 1u);
+
+    // ---- AND WITH IT: NO ANSWER, AND THE SAME ACCEPTANCE RECORD ----
+    // THE SAME OPCODE, deliberately: the client decides this per CALL (set_texture_params waits
+    // for an unconfirmed object and does not for a confirmed one), so a reader that recovered
+    // "skip" from the opcode alone would get the first record right and this one wrong.
+    ASSERT_NE(
+        wire.Encoder().EncodeRecord(MGPWireOp::ResourceCreate, &create, sizeof(create), nullptr, 0, /*noReply=*/true),
+        kInvalidSeq);
+    ASSERT_TRUE(wire.PumpOne(&applied));
+    EXPECT_EQ(wire.Answers().All.size(), 1u)
+        << "the bit was set and an answer was written anyway - the 55,903-reply budget the bit "
+           "exists to cut did not move";
+    // THE HALF THAT MUST NOT BE SKIPPED WITH IT. Two records were applied and both were decided:
+    // the belt that declines them (no P4a consumer in this process) ran for the second one too,
+    // and LastAcceptance is the value the applier's own monolith-side assertions read.
+    EXPECT_EQ(wire.Decoder().AcceptedRecords() + wire.Decoder().DeclinedRecords(), 2u)
+        << "the acceptance record was skipped along with the answer";
+    EXPECT_TRUE(wire.Decoder().LastAcceptanceKnown())
+        << "a skipped answer left the acceptance unknown, so the record was not decided at all";
+    EXPECT_FALSE(wire.Decoder().LastAcceptance());
+    // AND THE SERVER'S OWN SPLIT, which is the pair a deferral's viability is read off: only the
+    // ANSWERED records compete for the reply pool. A client that cannot see this number can tell
+    // that its drain failed but not whether the server was ever told it could stop answering -
+    // which is the question a device run of the window turned out to need an answer to.
+    EXPECT_EQ(wire.Decoder().AnsweredRecords(), 1u);
+    EXPECT_EQ(wire.Decoder().SkippedAnswers(), 1u);
+
+    // ---- AND THE BIT IS IN THE RING'S FIELD, NOT THE CALL'S ----
+    // The record crossed the ring with the flag the producer stamped; RingTest owns the flag
+    // spaces themselves (all six call bits now alias a ring bit), so what is pinned HERE is that
+    // this row's encoded flags carry it rather than a call flag that would be recovered on the
+    // far side as something else entirely.
+    EXPECT_EQ(MGPipeCallFlagsFor(MGPWireOp::ResourceCreate) & static_cast<Uint32>(MG_Pipe::kOptional), 0u)
+        << "ResourceCreate grew kOptional, whose ring alias is kRecNoReply: a stamped call flag "
+           "would now read as 'do not answer me'";
 }
 
 TEST_F(PipeWireCodecTest, SetGlobalConstantsCarriesTheDefaultUniformBlock) {
@@ -956,8 +1016,7 @@ TEST_F(PipeWireCodecTest, SetGlobalConstantsCarriesTheDefaultUniformBlock) {
     record.ShaderCso = MakeHandle(71);
     record.Version = 2;
     record.Blob = wire.Encoder().StageBytes(block.data(), block.size());
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetGlobalConstants, &record, sizeof(record)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetGlobalConstants, &record, sizeof(record)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied);
@@ -975,8 +1034,7 @@ TEST_F(PipeWireCodecTest, SetStreamOutputTargetsCarriesItsRangesAndItsOffsets) {
         ranges[i].Size = 256;
     }
     const WireTail tails[2] = {{ranges, sizeof(ranges)}, {offsets, sizeof(offsets)}};
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetStreamOutputTargets, &header, sizeof(header),
-                                          tails, 2),
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetStreamOutputTargets, &header, sizeof(header), tails, 2),
               kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
@@ -990,8 +1048,7 @@ TEST_F(PipeWireCodecTest, DrawVboWithoutUserIndicesHasExactlyOneTail) {
     info.InstanceCount = 1;
     info.NumDraws = 3; // odd * 12 bytes: the case that makes the alignment rule matter
     MGPDrawRange ranges[3] = {{0, 3, 0}, {3, 6, 0}, {9, 3, 1}};
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::DrawVbo, &info, sizeof(info), ranges,
-                                          sizeof(ranges)),
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::DrawVbo, &info, sizeof(info), ranges, sizeof(ranges)),
               kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
@@ -1030,8 +1087,7 @@ TEST_F(PipeWireCodecTest, DrawVboConditionalSpanTailIsEightAlignedAndSurvives) {
     EXPECT_EQ(layout.TailOffset[1] % 8, 0u) << "MGPDrawRange is twelve bytes; the span behind an "
                                                "odd NumDraws must still be 8-aligned";
 
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::DrawVbo, &info, sizeof(info), tails, 2),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::DrawVbo, &info, sizeof(info), tails, 2), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied);
@@ -1055,8 +1111,7 @@ TEST_F(PipeWireCodecTest, UserIndexSpanExactlyAtSegmentEndReachesTheSink) {
     span.Offset = Wire2::kStageBytes - 2;
     span.Size = 2;
     const WireTail tails[] = {{&range, sizeof(range)}, {&span, sizeof(span)}};
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::DrawVbo, &info, sizeof(info), tails, 2),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::DrawVbo, &info, sizeof(info), tails, 2), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     ASSERT_TRUE(applied);
@@ -1070,7 +1125,7 @@ TEST_F(PipeWireCodecTest, UserIndexSpanExactlyAtSegmentEndReachesTheSink) {
 }
 
 // =====================================================================================
-// P5b (MG_Remote/CONTRACT-P5B.md): one round trip per row the four migration packages consume
+// P5b: one round trip per row the four migration packages consume
 // =====================================================================================
 //
 // The shape is the one above: encode, pump one record through the ring and the decoder, and
@@ -1105,8 +1160,7 @@ TEST_F(PipeWireCodecTest, DrawVboIndirectTailCrossesInPlaceOfTheSpan) {
     EXPECT_EQ(layout.TailOffset[1] % 8, 0u);
 
     const WireTail tails[2] = {{nullptr, 0}, {&indirect, sizeof(indirect)}};
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::DrawVbo, &info, sizeof(info), tails, 2),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::DrawVbo, &info, sizeof(info), tails, 2), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied);
@@ -1142,8 +1196,7 @@ TEST_F(PipeWireCodecTest, MemoryBarrierReachesTheSink) {
     MGPMemoryBarrier barrier{};
     barrier.Bits = 0x2000u; // GL_SHADER_STORAGE_BARRIER_BIT
     barrier.ByRegion = 0;
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::MemoryBarrier, &barrier, sizeof(barrier)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::MemoryBarrier, &barrier, sizeof(barrier)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied);
@@ -1166,8 +1219,7 @@ TEST_F(PipeWireCodecTest, ResourceCopyRegionReachesTheSinkWithItsTwoNames) {
     copy.DstLevel = 1;
     copy.SrcGlName = 1001;
     copy.DstGlName = 1002;
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ResourceCopyRegion, &copy, sizeof(copy)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ResourceCopyRegion, &copy, sizeof(copy)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied);
@@ -1280,7 +1332,7 @@ TEST_F(PipeWireCodecTest, BindStreamOutputReachesTheSink) {
 }
 
 // =====================================================================================
-// P5c ct (MG_Remote/CONTRACT-P5C.md §5): the two control records round-trip
+// P5c ct (§5): the two control records round-trip
 // =====================================================================================
 //
 // Same shape as the P5b rows above: encode, pump, and assert the record reached the RIGHT
@@ -1292,8 +1344,7 @@ TEST_F(PipeWireCodecTest, ApplierResetReachesTheSinkWithItsSerial) {
     Wire2 wire;
     MGPApplierReset reset{};
     reset.ContextSerial = 0; // 0 = the first make-current (CONTRACT-P5C.md §1)
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ApplierReset, &reset, sizeof(reset)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ApplierReset, &reset, sizeof(reset)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied);
@@ -1302,8 +1353,7 @@ TEST_F(PipeWireCodecTest, ApplierResetReachesTheSinkWithItsSerial) {
 
     // A second edge carries the next serial, and the two records arrive in order.
     reset.ContextSerial = 1;
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ApplierReset, &reset, sizeof(reset)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ApplierReset, &reset, sizeof(reset)), kInvalidSeq);
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied);
     ASSERT_EQ(wire.Sink().ApplierResets.size(), 2u);
@@ -1317,15 +1367,13 @@ TEST_F(PipeWireCodecTest, ObjectDeathReachesTheSinkWithItsHandleAndKind) {
     // seven), because the kind is what the sink dispatches on and a row that widened it
     // wrong would drop every death of that kind.
     const MGPipeKind kinds[] = {
-        MGPipeKind::Texture,      MGPipeKind::Framebuffer,      MGPipeKind::Renderbuffer,
-        MGPipeKind::SamplerCso,   MGPipeKind::ShaderCso,        MGPipeKind::SamplerViewCso,
-        MGPipeKind::VertexElementsCso,
+        MGPipeKind::Texture,   MGPipeKind::Framebuffer,    MGPipeKind::Renderbuffer,      MGPipeKind::SamplerCso,
+        MGPipeKind::ShaderCso, MGPipeKind::SamplerViewCso, MGPipeKind::VertexElementsCso,
     };
     Uint32 slot = 40;
     for (MGPipeKind kind : kinds) {
         MGPHandleOnly death = HandleOnly(slot, kind);
-        ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ObjectDeath, &death, sizeof(death)),
-                  kInvalidSeq)
+        ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ObjectDeath, &death, sizeof(death)), kInvalidSeq)
             << static_cast<Uint32>(kind);
         ++slot;
     }
@@ -1347,12 +1395,12 @@ TEST_F(PipeWireCodecTest, ObjectDeathReachesTheSinkWithItsHandleAndKind) {
 }
 
 // =====================================================================================
-// P5c rv (MG_Remote/CONTRACT-P5C.md §5.3): the residual-value record round-trips
+// P5c rv (§5.3): the residual-value record round-trips
 // =====================================================================================
 //
 // Not a sink row: the decoder's arm runs the REAL applier (MGPipeApplySetContextValues), so
 // the round trip is read back out of gPipeInputs - under a server stamp, because a
-// RECORD-SUPPLIED read outside one is the pre-stamp behaviour this build still tests
+// RECORD-SUPPLIED read outside one is the pre-stamp behavior this build still tests
 // elsewhere, and the fields' own poison would otherwise (correctly) refuse the read.
 
 TEST_F(PipeWireCodecTest, SetContextValuesRoundTripsIntoPipeInputs) {
@@ -1360,14 +1408,14 @@ TEST_F(PipeWireCodecTest, SetContextValuesRoundTripsIntoPipeInputs) {
     MGPContextValues values{};
     values.ActiveTextureUnit = 9;
     values.MaxTouchedTextureUnit = 41;
-    for (Uint32 t = 0; t < 15; ++t) values.TouchedBufferBindingPointCount[t] = 100 + t;
+    for (Uint32 t = 0; t < 15; ++t)
+        values.TouchedBufferBindingPointCount[t] = 100 + t;
     values.IsTransformFeedbackActive = 1;
     values.IsTransformFeedbackPaused = 1;
     values.TransformFeedbackGeneration = 0xA1A2A3A4A5A6A7A8ull;
     values.BoundTransformFeedbackLifetimeId = 0xB1B2B3B4B5B6B7B8ull;
     values.TransformFeedbackCapturedVertices = 0xC1C2C3C4C5C6C7C8ull;
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetContextValues, &values, sizeof(values)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetContextValues, &values, sizeof(values)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied);
@@ -1376,24 +1424,23 @@ TEST_F(PipeWireCodecTest, SetContextValuesRoundTripsIntoPipeInputs) {
     // kReadback's class carries the two texture-unit counters, kDraw's the rest
     // (FillPoints.def) - the stamp is what publishes a RECORD-SUPPLIED field for the read.
     MGPipeServerStampVerbBoundary(MGPipeVerb::ReadPixels);
-    EXPECT_EQ(gPipeInputs.GetActiveTextureUnit(), 9);
-    EXPECT_EQ(gPipeInputs.GetMaxTouchedTextureUnit(), 41);
+    EXPECT_EQ(gPipeInputs->GetActiveTextureUnit(), 9);
+    EXPECT_EQ(gPipeInputs->GetMaxTouchedTextureUnit(), 41);
     MGPipeServerStampVerbBoundary(MGPipeVerb::DrawArrays);
     for (Uint32 t = 0; t < 15; ++t) {
-        EXPECT_EQ(gPipeInputs.GetTouchedBufferBindingPointCount(static_cast<BufferTarget>(t)),
-                  SizeT{100 + t})
+        EXPECT_EQ(gPipeInputs->GetTouchedBufferBindingPointCount(static_cast<BufferTarget>(t)), SizeT{100 + t})
             << "target " << t;
     }
-    EXPECT_TRUE(gPipeInputs.IsTransformFeedbackActive());
-    EXPECT_TRUE(gPipeInputs.IsTransformFeedbackPaused());
-    EXPECT_EQ(gPipeInputs.GetTransformFeedbackGeneration(), 0xA1A2A3A4A5A6A7A8ull);
-    EXPECT_EQ(gPipeInputs.GetBoundTransformFeedbackLifetimeId(), 0xB1B2B3B4B5B6B7B8ull);
-    EXPECT_EQ(gPipeInputs.GetTransformFeedbackCapturedVertices(), 0xC1C2C3C4C5C6C7C8ull);
+    EXPECT_TRUE(gPipeInputs->IsTransformFeedbackActive());
+    EXPECT_TRUE(gPipeInputs->IsTransformFeedbackPaused());
+    EXPECT_EQ(gPipeInputs->GetTransformFeedbackGeneration(), 0xA1A2A3A4A5A6A7A8ull);
+    EXPECT_EQ(gPipeInputs->GetBoundTransformFeedbackLifetimeId(), 0xB1B2B3B4B5B6B7B8ull);
+    EXPECT_EQ(gPipeInputs->GetTransformFeedbackCapturedVertices(), 0xC1C2C3C4C5C6C7C8ull);
     MGPipeServerClearVerbBoundary();
 }
 
 // =====================================================================================
-// P5b t2 (MG_Remote/CONTRACT-P5B.md §2 t2). c0b's cases above round-trip each row once; these
+// P5b t2 (§2 t2). c0b's cases above round-trip each row once; these
 // pin the fields t2's EMITTERS actually fill and the one ordering property the span family has.
 // =====================================================================================
 
@@ -1429,7 +1476,7 @@ TEST_F(PipeWireCodecTest, EndStreamOutputCarriesAllThreeAccountingFieldsAndNotJu
 TEST_F(PipeWireCodecTest, BindStreamOutputOfNameZeroIsTheDefaultObjectAndNotAnAbsentOne) {
     // THE ONE NAME t2 CANNOT TREAT AS "NOTHING". CONTRACT-P5B.md gives DeleteTransformFeedback
     // no row, and the backend's answer to deleting the bound object is a bind of NAME 0
-    // (DirectGLES.cpp:1422) - so a row that folded 0 into kMGPipeNullHandle, or a sink that read
+    // (XfbImpl::DeleteTransformFeedback) - so a row that folded 0 into kMGPipeNullHandle, or a sink that read
     // 0 as "no object", would silently stop rebinding the default object and leave the driver
     // bound to a deleted one. The lifetime id beside it is 0 too here, which is the frontend's
     // seed value for the default object, so this case also pins that a wholly-zero record is
@@ -1511,8 +1558,7 @@ TEST_F(PipeWireCodecTest, SetStorageBlockBindingCarriesItsNameAsAStagedBlob) {
     binding.Name = wire.Encoder().StageBytes(name, sizeof(name));
     EXPECT_EQ(binding.Name.Size, sizeof(name));
     EXPECT_EQ(binding.Name.Seg, static_cast<Uint32>(kSegStage));
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetStorageBlockBinding, &binding, sizeof(binding)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetStorageBlockBinding, &binding, sizeof(binding)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied);
@@ -1540,10 +1586,8 @@ TEST_F(PipeWireCodecTest, CopyFramebufferToTextureReachesTheSinkForBothForms) {
     sub.InternalFormat = 0;
     sub.XOffset = 4;
     sub.YOffset = 8;
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::CopyFramebufferToTexture, &image, sizeof(image)),
-              kInvalidSeq);
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::CopyFramebufferToTexture, &sub, sizeof(sub)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::CopyFramebufferToTexture, &image, sizeof(image)), kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::CopyFramebufferToTexture, &sub, sizeof(sub)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied);
@@ -1555,6 +1599,48 @@ TEST_F(PipeWireCodecTest, CopyFramebufferToTextureReachesTheSinkForBothForms) {
     EXPECT_EQ(wire.Sink().FramebufferCopies[1].SubImage, 1u);
     EXPECT_EQ(wire.Sink().FramebufferCopies[1].XOffset, 4);
     EXPECT_EQ(wire.Sink().FramebufferCopies[1].Width, 64);
+}
+
+// P9 (CONTRACT-P9.md §1): both pack-buffer rows reach their own sink arm with the record
+// intact, and neither takes a reply slot - the decoder hands no seq and no sink, and the
+// reply-slot readback counter the reply form moves stays at zero.
+TEST_F(PipeWireCodecTest, PackBufferReadbacksReachTheirOwnArmsAndPostNoReply) {
+    Wire2 wire;
+    MGPReadbackToBuffer pixels{};
+    pixels.Src.Box = MGPBox{3, 5, 0, 16, 8, 1};
+    pixels.Src.Format = 0x1908; // GL_RGBA
+    pixels.Src.Type = 0x1401;   // GL_UNSIGNED_BYTE
+    pixels.Src.DstSize = 16u * 8u * 4u;
+    pixels.Dst = MakeHandle(41);
+    pixels.DstBase = 12;
+    pixels.RowStride = 80;
+    pixels.SwapGroup = 0;
+    MGPReadbackToBuffer image = pixels;
+    image.Src.Res = MakeHandle(7);
+    image.Src.Box = MGPBox{0, 0, 0, 4, 4, 6};
+    image.Src.Target = 0x8513; // GL_TEXTURE_CUBE_MAP
+    image.Src.DstSize = 4u * 4u * 6u * 4u;
+    image.ImageStride = 4u * 80u;
+    image.SwapGroup = 4;
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ReadPixelsToBuffer, &pixels, sizeof(pixels)), kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::GetTextureImageToBuffer, &image, sizeof(image)), kInvalidSeq);
+    bool applied = false;
+    ASSERT_TRUE(wire.PumpOne(&applied));
+    EXPECT_TRUE(applied);
+    ASSERT_TRUE(wire.PumpOne(&applied));
+    EXPECT_TRUE(applied);
+    ASSERT_EQ(wire.Sink().BufferReadbacks.size(), 2u);
+    EXPECT_EQ(wire.Sink().BufferReadbackOps[0], MGPWireOp::ReadPixelsToBuffer);
+    EXPECT_EQ(wire.Sink().BufferReadbackOps[1], MGPWireOp::GetTextureImageToBuffer);
+    EXPECT_EQ(wire.Sink().BufferReadbacks[0].Dst.Slot, pixels.Dst.Slot);
+    EXPECT_EQ(wire.Sink().BufferReadbacks[0].Src.Box.X, 3);
+    EXPECT_EQ(wire.Sink().BufferReadbacks[0].DstBase, 12u);
+    EXPECT_EQ(wire.Sink().BufferReadbacks[0].RowStride, 80u);
+    EXPECT_EQ(wire.Sink().BufferReadbacks[1].Src.Res.Slot, image.Src.Res.Slot);
+    EXPECT_EQ(wire.Sink().BufferReadbacks[1].Src.Box.D, 6u);
+    EXPECT_EQ(wire.Sink().BufferReadbacks[1].ImageStride, 320u);
+    EXPECT_EQ(wire.Sink().BufferReadbacks[1].SwapGroup, 4u);
+    EXPECT_TRUE(wire.Sink().Readbacks.empty()) << "a pack-buffer read reached the reply-slot arm";
 }
 
 // =====================================================================================
@@ -1589,7 +1675,7 @@ TEST_F(PipeWireCodecTest, CreateShaderStateCrossesAsOneArchiveAndSixUndeclaredRu
     desc.SpirvStatus = 1;
     // The ruling: Reflection names the WHOLE archive - which already carries every stage's
     // modules - and Spirv[0..5] stay all-zero. Shipping the modules twice would double the
-    // biggest record in the catalogue for a reader that does not exist.
+    // biggest record in the catalog for a reader that does not exist.
     desc.Reflection = wire.Encoder().StageBytes(archive.data(), archive.size());
     for (Uint32 i = 0; i < 6; ++i) {
         EXPECT_EQ(desc.Spirv[i].Size, 0u);
@@ -1597,8 +1683,7 @@ TEST_F(PipeWireCodecTest, CreateShaderStateCrossesAsOneArchiveAndSixUndeclaredRu
         EXPECT_EQ(desc.Spirv[i].Offset, 0u);
     }
 
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::CreateShaderState, &desc, sizeof(desc)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::CreateShaderState, &desc, sizeof(desc)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied);
@@ -1617,26 +1702,23 @@ TEST_F(PipeWireCodecTest, CreateShaderStateCrossesAsOneArchiveAndSixUndeclaredRu
 }
 
 // =====================================================================================
-// SetResidualValueState - table 1's hardest row
+// SetResidualValueState - RETIRED (P13 W3c)
 // =====================================================================================
 
 TEST_F(PipeWireCodecTest, ResidualValueBlockCrossesAsItsOwnBlob) {
-    // The applier takes `const ResidualValueBlock&` and MGPResidualValueState is never
-    // instantiated on the live path, so this is the first code in the tree that fills either.
+    // P13 W3c deleted ResidualValueBlock and retired op 46 on op 50's precedent: the row keeps
+    // its number, a record that claims it still passes the bounds gate and the blob honesty
+    // pass, and the decoder then DECLINES it - no applier entry point exists to reach.
     Wire2 wire;
-    ResidualValueBlock block{};
-    block.CapabilityBits = 0x0123456789ABCDEFull;
-
+    const Uint64 eightBytes = 0x0123456789ABCDEFull;
     MGPResidualValueState record{};
     record.Version = 3;
-    record.Blob = wire.Encoder().StageBytes(&block, sizeof(block));
-    EXPECT_EQ(record.Blob.Size, static_cast<Uint64>(MGL_RESIDUAL_BLOCK_SIZE));
+    record.Blob = wire.Encoder().StageBytes(&eightBytes, sizeof(eightBytes));
 
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetResidualValueState, &record, sizeof(record)),
-              kInvalidSeq);
-    bool applied = false;
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetResidualValueState, &record, sizeof(record)), kInvalidSeq);
+    bool applied = true;
     ASSERT_TRUE(wire.PumpOne(&applied));
-    EXPECT_TRUE(applied);
+    EXPECT_FALSE(applied) << "a retired row must be declined, not applied";
 }
 
 // =====================================================================================
@@ -1655,14 +1737,12 @@ TEST_F(PipeWireCodecTest, SamplerParametersCrossByteForByteIncludingBorderColorF
     desc.Parameters = wire.Encoder().StageBytes(&params, sizeof(params));
     EXPECT_EQ(desc.Parameters.Size, sizeof(SamplerParameters));
 
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::CreateSamplerState, &desc, sizeof(desc)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::CreateSamplerState, &desc, sizeof(desc)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied);
 
-    const void* staged = wire.Segments().Resolve(desc.Parameters.Seg, desc.Parameters.Offset,
-                                                 desc.Parameters.Size);
+    const void* staged = wire.Segments().Resolve(desc.Parameters.Seg, desc.Parameters.Offset, desc.Parameters.Size);
     ASSERT_NE(staged, nullptr);
     SamplerParameters back{};
     std::memcpy(&back, staged, sizeof(back));
@@ -1691,8 +1771,7 @@ TEST_F(PipeWireCodecTest, TheFiveClassBVerbsReachTheSinkAndNothingElse) {
     MGPReadbackInfo readback{};
     readback.Box = MGPBox{0, 0, 0, 2, 2, 1};
     readback.DstSize = 16;
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ReadPixels, &readback, sizeof(readback)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ReadPixels, &readback, sizeof(readback)), kInvalidSeq);
 
     MGPPresent present{};
     present.FrameSerial = 12;
@@ -1759,8 +1838,7 @@ TEST_F(PipeWireCodecTest, TheDecoderWritesNoRingControlFieldOfItsOwn) {
     // documented.
     Wire2 wire;
     MGPPresent present{};
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::Present, &present, sizeof(present)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::Present, &present, sizeof(present)), kInvalidSeq);
     wire.Encoder().Publish();
 
     Transport::RingRecordView view{};
@@ -1797,7 +1875,7 @@ TEST_F(PipeWireCodecTest, MaxRecordBytesSeenStaysFarBelowHalfTheRing) {
     EXPECT_GT(largest, 0u);
     EXPECT_EQ(largest, 8u + sizeof(MGPDrawInfo) + 64u * sizeof(MGPDrawRange));
     EXPECT_LT(largest, wire.Cmd().MaxRecordBytes());
-    // The biggest fixed payload in the whole catalogue is MGPProgramDesc at 192 bytes plus
+    // The biggest fixed payload in the whole catalog is MGPProgramDesc at 192 bytes plus
     // MGPFramebufferState at 304, so a record only ever grows through its TAIL - which is why
     // the counter is on the encoder and not a constant.
     EXPECT_LT(8u + sizeof(MGPFramebufferState), wire.Cmd().MaxRecordBytes());
@@ -1837,8 +1915,7 @@ TEST_F(PipeWireCodecTest, TheCommandRingWrapCountIsWhatTheHeadActuallyDid) {
     // payload up to 8, and a case that restated that arithmetic would be asserting its own
     // copy of Ring.cpp rather than what the producer did.
     MGPBindRenderState bind{};
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::BindRenderState, &bind, sizeof(bind)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::BindRenderState, &bind, sizeof(bind)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     const Uint64 stride = wire.Encoder().CmdBytesWritten();
@@ -1848,11 +1925,10 @@ TEST_F(PipeWireCodecTest, TheCommandRingWrapCountIsWhatTheHeadActuallyDid) {
     // One trip round and a little more, draining after every record so the producer never meets
     // its own tail. This is the same shape the split lane has under the verb barrier: one
     // record in flight at a time, the ring recycled behind it - so a wrap here is a wrap
-    // there, and not an artefact of a backed-up queue.
+    // there, and not an artifact of a backed-up queue.
     const Uint64 records = (Wire2::kCmdBytes / stride) + 3;
     for (Uint64 i = 1; i < records; ++i) {
-        ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::BindRenderState, &bind, sizeof(bind)),
-                  kInvalidSeq)
+        ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::BindRenderState, &bind, sizeof(bind)), kInvalidSeq)
             << "the ring refused record " << i << " of " << records;
         ASSERT_TRUE(wire.PumpOne(&applied));
     }
@@ -1866,7 +1942,7 @@ TEST_F(PipeWireCodecTest, TheCommandRingWrapCountIsWhatTheHeadActuallyDid) {
     // DIVIDES the capacity and the same trip produces no pad at all - measured in the split
     // lane, where 1310824 bytes of clears and draws through a 1 MiB SEG_CMD reported
     // ringwraps=1 ringpads=0. That is why exit gate E3(e) asserts the WRAP and only records
-    // the pad: a gate on the pad count would be a gate on the sizes in the record catalogue.
+    // the pad: a gate on the pad count would be a gate on the sizes in the record catalog.
     EXPECT_EQ(Wire2::kCmdBytes % stride, 16u) << "stride " << stride;
     EXPECT_EQ(wire.Encoder().CmdWrapPads(), 1u);
 }
@@ -1875,7 +1951,7 @@ TEST_F(PipeWireCodecTest, ABigProgramArchiveDoesNotGrowItsRecordAtAll) {
     // THE POINT OF R-10's "every blob goes through SEG_STAGE": create_shader_state's RECORD is
     // 8 + sizeof(MGPProgramDesc) == 200 bytes whether the archive is one kilobyte or one
     // megabyte, because the record carries {Seg, Offset, Size} and nothing else. So
-    // create_shader_state is one of the SMALLEST records in the catalogue, not the one most
+    // create_shader_state is one of the SMALLEST records in the catalog, not the one most
     // likely to approach MaxRecordBytes(); what approaches that cap is a var-tail, and the
     // archive's own bound is MOBILEGL_IPC_STAGE_MB with a Fatal of its own.
     Wire2 wire;
@@ -1890,8 +1966,7 @@ TEST_F(PipeWireCodecTest, ABigProgramArchiveDoesNotGrowItsRecordAtAll) {
     MGPProgramDesc desc{};
     desc.Cso = MakeHandle(91);
     desc.Reflection = wire.Encoder().StageBytes(archive.data(), archive.size());
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::CreateShaderState, &desc, sizeof(desc)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::CreateShaderState, &desc, sizeof(desc)), kInvalidSeq);
     EXPECT_EQ(wire.Encoder().MaxRecordBytesSeen(), 8u + sizeof(MGPProgramDesc));
     EXPECT_GE(wire.Encoder().StagedBytesInFlight(), archive.size());
 }
@@ -1906,8 +1981,7 @@ TEST_F(PipeWireCodecTest, AlreadyRetiredStagingReclamationIsNotAProducerWait) {
     ASSERT_TRUE(wire.PumpOne(&applied));
     // Do not explicitly reclaim: the second real allocation must do that itself.
     wire.Encoder().StageBytes(payload.data(), payload.size());
-    EXPECT_EQ(wire.Encoder().StageReclaimWaits(), 0u)
-        << "already-retired lazy reclamation is not a producer wait";
+    EXPECT_EQ(wire.Encoder().StageReclaimWaits(), 0u) << "already-retired lazy reclamation is not a producer wait";
 }
 
 TEST_F(PipeWireCodecTest, StagedBytesAreReclaimedOnlyBehindRetiredSeq) {
@@ -1919,8 +1993,7 @@ TEST_F(PipeWireCodecTest, StagedBytesAreReclaimedOnlyBehindRetiredSeq) {
     EXPECT_GE(inFlight, sizeof(payload));
 
     MGPBindRenderState bind{};
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::BindRenderState, &bind, sizeof(bind)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::BindRenderState, &bind, sizeof(bind)), kInvalidSeq);
     // Nothing is retired yet, so nothing may be released: R-11's whole content on this side.
     wire.Encoder().ReclaimStagedBytes();
     EXPECT_EQ(wire.Encoder().StagedBytesInFlight(), inFlight);
@@ -1981,8 +2054,7 @@ TEST_F(PipeWireCodecTest, TheEncoderNeverWritesSegStagesConsumerCursors) {
     const std::uint8_t payload[128] = {};
     (void)wire.Encoder().StageBytes(payload, sizeof(payload));
     MGPBindRenderState bind{};
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::BindRenderState, &bind, sizeof(bind)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::BindRenderState, &bind, sizeof(bind)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     wire.Encoder().ReclaimStagedBytes();
@@ -2007,25 +2079,22 @@ TEST_F(PipeWireCodecTest, TheStageMarkQueueStaysBoundedWithOneRecordAlwaysInFlig
     // queue at every reclaim, which is the one regime the old "clear only when front reaches
     // size()" code handled - a case written that way stays green against the bug. One record
     // encoded ahead of the one being applied is what makes `front < size()` permanent.
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::BindRenderState, &bind, sizeof(bind)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::BindRenderState, &bind, sizeof(bind)), kInvalidSeq);
     for (int i = 0; i < 4000; ++i) {
         (void)wire.Encoder().StageBytes(blob, sizeof(blob));
-        ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::BindRenderState, &bind, sizeof(bind)),
-                  kInvalidSeq);
+        ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::BindRenderState, &bind, sizeof(bind)), kInvalidSeq);
         bool applied = false;
         ASSERT_TRUE(wire.PumpOne(&applied)) << "record " << i;
     }
     EXPECT_EQ(wire.Encoder().EmitSeq(), 4001u);
     EXPECT_EQ(wire.Decoder().AppliedSeq(), 4000u) << "one record must still be in flight";
     // Bounded by twice the records actually in flight, not by the records ever encoded.
-    EXPECT_LE(wire.Encoder().StageMarksHeld(), 4u)
-        << "the mark queue is tracking history rather than flight";
+    EXPECT_LE(wire.Encoder().StageMarksHeld(), 4u) << "the mark queue is tracking history rather than flight";
 }
 
 // ---- M4: the reply slot is for kReplySlot rows only ----------------------------------------
 
-TEST_F(PipeWireCodecTest, NoReplyIsWrittenForARowTheCatalogueGivesNoReplySlot) {
+TEST_F(PipeWireCodecTest, NoReplyIsWrittenForARowTheCatalogGivesNoReplySlot) {
     // s1 sizes ReplyPool from MGPipeCallFlagsFor, so a reply written for a record the pool
     // reserved no slot for overwrites a waiter's answer - and because the slot header stamps
     // the WRITER's seq for self-check, the waiter's check then fails for ever and the barrier
@@ -2033,10 +2102,10 @@ TEST_F(PipeWireCodecTest, NoReplyIsWrittenForARowTheCatalogueGivesNoReplySlot) {
     // this case still asserts.
     //
     // WHAT CHANGED IS THE ROW IT ASSERTS IT ABOUT (ID-31 fallout, closed by c1 round 2). It
-    // used to name ResourceCreate and SetTextureParams as rows "the catalogue gives no reply
+    // used to name ResourceCreate and SetTextureParams as rows "the catalog gives no reply
     // slot", which ID-31 made false - it gave ResourceCreate the flag, and all four Bool
     // acceptance rows carry it now. A case that names a kReplySlot row while asserting a row
-    // has no slot is not testing the rule, it is testing a stale catalogue, so the row moved
+    // has no slot is not testing the rule, it is testing a stale catalog, so the row moved
     // to one that genuinely carries kNone and the rule stayed exactly where it was.
     Wire2 wire;
     ASSERT_EQ(MGPipeCallFlagsFor(MGPWireOp::ResourceDestroy) & static_cast<Uint32>(kReplySlot), 0u)
@@ -2056,15 +2125,13 @@ TEST_F(PipeWireCodecTest, NoReplyIsWrittenForARowTheCatalogueGivesNoReplySlot) {
     create.ArrayLayers = 1;
     create.Levels = 1;
     create.Samples = 1;
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ResourceCreate, &create, sizeof(create)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ResourceCreate, &create, sizeof(create)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     ASSERT_EQ(wire.Answers().All.size(), 1u) << "the kReplySlot row did not answer";
 
     const MGPHandleOnly destroy = HandleOnly(131, MGPipeKind::Buffer);
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ResourceDestroy, &destroy, sizeof(destroy)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ResourceDestroy, &destroy, sizeof(destroy)), kInvalidSeq);
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied);
 
@@ -2078,17 +2145,16 @@ TEST_F(PipeWireCodecTest, EveryRowThatDoesWriteAReplyCarriesKReplySlot) {
     // this list at ID-31 and R-17 - and they are listed BY NAME rather than derived from the
     // flags table, because deriving the expectation from the same table the assertion reads
     // would make this case true by construction.
-    for (const MGPWireOp op : {MGPWireOp::MapPersistent, MGPWireOp::ResourceReadback,
-                               MGPWireOp::ReadPixels, MGPWireOp::ResourceCreate,
-                               MGPWireOp::ResourceRespecify, MGPWireOp::ResourceSubData,
-                               MGPWireOp::SetTextureParams}) {
+    for (const MGPWireOp op :
+         {MGPWireOp::MapPersistent, MGPWireOp::ResourceReadback, MGPWireOp::ReadPixels, MGPWireOp::ResourceCreate,
+          MGPWireOp::ResourceRespecify, MGPWireOp::ResourceSubData, MGPWireOp::SetTextureParams}) {
         EXPECT_NE(MGPipeCallFlagsFor(op) & static_cast<Uint32>(kReplySlot), 0u) << WireOpName(op);
     }
 }
 
 TEST_F(PipeWireCodecTest, TheFourAcceptanceRowsAnswerThroughTheSlotAndNotOnlyThroughTheTally) {
     // R-17's server half, and the reason c1 could not simply write thirty-seven emitters: the
-    // client asks the CATALOGUE whether a row owns a slot (ClientSession::EmitAndWait), so the
+    // client asks the CATALOG whether a row owns a slot (ClientSession::EmitAndWait), so the
     // moment ID-31 gave these rows kReplySlot, a decoder that answered only into
     // LastAcceptance() left the client parked in the barrier until Fatal{ReplyMissing}.
     //
@@ -2100,57 +2166,56 @@ TEST_F(PipeWireCodecTest, TheFourAcceptanceRowsAnswerThroughTheSlotAndNotOnlyThr
     MGPTextureParams params{};
     params.Res = MakeHandle(77);
     params.BuiltinSampler = MakeHandle(78);
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetTextureParams, &params, sizeof(params)),
-              kInvalidSeq);
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetTextureParams, &params, sizeof(params)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied) << "the record must still have CROSSED; acceptance is not 'applied'";
 
     ASSERT_EQ(wire.Answers().All.size(), 1u);
     EXPECT_EQ(wire.Answers().All[0].Seq, 1u) << "the id is the record's own ordinal (R-3)";
-    EXPECT_TRUE(wire.Answers().All[0].Bytes.empty())
-        << "an acceptance answer is a STATUS; DECLINED carries no payload";
+    EXPECT_TRUE(wire.Answers().All[0].Bytes.empty()) << "an acceptance answer is a STATUS; DECLINED carries no payload";
     ASSERT_TRUE(wire.Decoder().LastAcceptanceKnown());
-    EXPECT_EQ(wire.Answers().All[0].Status, wire.Decoder().LastAcceptance()
-                                                ? ReplySink::kStatusOk
-                                                : ReplySink::kStatusDeclined);
+    EXPECT_EQ(wire.Answers().All[0].Status,
+              wire.Decoder().LastAcceptance() ? ReplySink::kStatusOk : ReplySink::kStatusDeclined);
     ExpectRepliesAgreeWithTheAcceptanceTally(wire);
 }
 
+#include "PipeWireReadback.inc"
 TEST_F(PipeWireCodecTest, TheAuditFillOverwritesExactlyTheRunsTheRecordResolved) {
     // R-2.5, the only mechanical control on rule C ("no applier entry point retains a pointer
     // past its return"). An instrumentation that cannot be observed to have run is decoration,
     // so this case asserts the bytes, not the flag.
     Wire2 wire;
     wire.Decoder().SetAuditPoison(true);
-    ResidualValueBlock block{};
-    block.CapabilityBits = 0x5555555555555555ull;
-    MGPResidualValueState record{};
-    record.Blob = wire.Encoder().StageBytes(&block, sizeof(block));
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetResidualValueState, &record, sizeof(record)),
-              kInvalidSeq);
+    // P13 W3c: the vehicle used to be op 46's residual block; a live single-blob record now.
+    SamplerParameters params{};
+    params.minLod = -1.5f;
+    MGPSamplerDesc record{};
+    record.Cso = MakeHandle(91);
+    record.Parameters = wire.Encoder().StageBytes(&params, sizeof(params));
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::CreateSamplerState, &record, sizeof(record)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_TRUE(applied);
-    EXPECT_EQ(wire.Decoder().PoisonedStageBytes(), sizeof(ResidualValueBlock));
-    const auto* staged = wire.StageBase() + record.Blob.Offset;
-    for (std::size_t i = 0; i < sizeof(ResidualValueBlock); ++i) {
+    EXPECT_EQ(wire.Decoder().PoisonedStageBytes(), sizeof(SamplerParameters));
+    const auto* staged = wire.StageBase() + record.Parameters.Offset;
+    for (std::size_t i = 0; i < sizeof(SamplerParameters); ++i) {
         EXPECT_EQ(staged[i], 0xDD) << "byte " << i;
     }
 }
 
 TEST_F(PipeWireCodecTest, TheAuditFillIsOffByDefaultSoTheHotPathPaysNothing) {
     Wire2 wire;
-    ResidualValueBlock block{};
-    block.CapabilityBits = 0x77ull;
-    MGPResidualValueState record{};
-    record.Blob = wire.Encoder().StageBytes(&block, sizeof(block));
-    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::SetResidualValueState, &record, sizeof(record)),
-              kInvalidSeq);
+    SamplerParameters params{};
+    params.minLod = 0.75f;
+    MGPSamplerDesc record{};
+    record.Cso = MakeHandle(92);
+    record.Parameters = wire.Encoder().StageBytes(&params, sizeof(params));
+    ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::CreateSamplerState, &record, sizeof(record)), kInvalidSeq);
     bool applied = false;
     ASSERT_TRUE(wire.PumpOne(&applied));
     EXPECT_EQ(wire.Decoder().PoisonedStageBytes(), 0u);
-    const auto* staged = wire.StageBase() + record.Blob.Offset;
+    const auto* staged = wire.StageBase() + record.Parameters.Offset;
     EXPECT_NE(staged[0], 0xDD);
 }
 
@@ -2160,9 +2225,9 @@ TEST_F(PipeWireCodecTest, TheAuditFillIsOffByDefaultSoTheHotPathPaysNothing) {
 
 TEST_F(PipeWireCodecTest, FormatCapabilitiesRoundTrip) {
     MG_Backend::FormatCapabilityCache cache;
-    cache.FullCaps[0][1] = MG_Backend::FormatCapabilityFlags(
-        static_cast<Uint64>(MG_Backend::FormatCapability::Creatable) |
-        static_cast<Uint64>(MG_Backend::FormatCapability::Sampled));
+    cache.FullCaps[0][1] =
+        MG_Backend::FormatCapabilityFlags(static_cast<Uint64>(MG_Backend::FormatCapability::Creatable) |
+                                          static_cast<Uint64>(MG_Backend::FormatCapability::Sampled));
     cache.CaveatCaps[2][3] =
         MG_Backend::FormatCapabilityFlags(static_cast<Uint64>(MG_Backend::FormatCapability::LinearFilter));
     cache.SampleCounts[1][4] = Vector<Int>{1, 2, 4, 8};
@@ -2211,8 +2276,7 @@ TEST_F(PipeWireCodecTest, RendererInfoRoundTrips) {
     info.RendererGLInfo.TargetGLVersion = Version{4, 6, 0, Optional<String>(), Optional<VersionType>()};
     info.RendererGLInfo.TargetGLSLVersion =
         Version{4, 60, 0, Optional<String>(String("-dev")), Optional<VersionType>(VersionType::Development)};
-    info.RendererGLInfo.Extensions = Vector<GLExtension>{static_cast<GLExtension>(1),
-                                                         static_cast<GLExtension>(7)};
+    info.RendererGLInfo.Extensions = Vector<GLExtension>{static_cast<GLExtension>(1), static_cast<GLExtension>(7)};
     info.RendererGLInfo.IsCompatibilityProfile = true;
     info.StaticBackendCapability.AllowVSOnlyPrograms = true;
 
@@ -2292,8 +2356,7 @@ TEST_F(PipeWireCodecTest, ANonNullHostSpanPointerIsFatal) {
         std::vector<std::uint8_t> tail(sizeof(range) + sizeof(span));
         std::memcpy(tail.data(), &range, sizeof(range));
         std::memcpy(tail.data() + sizeof(range), &span, sizeof(span));
-        ForgeAndDecode(wire, MGPWireOp::SetShaderBuffers, &header, sizeof(header), tail.data(),
-                       tail.size());
+        ForgeAndDecode(wire, MGPWireOp::SetShaderBuffers, &header, sizeof(header), tail.data(), tail.size());
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_NE(r.Log.find("Fatal{ProtocolCorruption, \"host-span\"}"), std::string::npos) << r.Log;
@@ -2338,15 +2401,14 @@ TEST_F(PipeWireCodecTest, ARecordLargerThanHalfTheRingIsFatalRingOverrun) {
     // producing side, rather than becoming a nullptr from Reserve that some caller reads as
     // "the ring is full, wait" - which on an EMPTY ring would be a wait that never ends.
     //
-    // The oversized record is a REAL one from the catalogue with a long var-tail, not a forged
+    // The oversized record is a REAL one from the catalog with a long var-tail, not a forged
     // header: MGPDrawInfo declares NumDraws and the encoder cross-checks the tail against the
     // layout that number implies, so this is the shape a genuine emitter bug would take.
     const ChildResult r = RunInChild([] {
         Wire2 wire;
         MGPDrawInfo info{};
         // Just over half the ring. Wire2's SEG_CMD is 64 KiB, so the cap is 32 KiB.
-        const Uint32 draws =
-            static_cast<Uint32>(((Wire2::kCmdBytes / 2) / sizeof(MGPDrawRange)) + 8);
+        const Uint32 draws = static_cast<Uint32>(((Wire2::kCmdBytes / 2) / sizeof(MGPDrawRange)) + 8);
         info.NumDraws = draws;
         std::vector<MGPDrawRange> ranges(draws);
         (void)wire.Encoder().EncodeRecord(MGPWireOp::DrawVbo, &info, sizeof(info), ranges.data(),
@@ -2357,8 +2419,7 @@ TEST_F(PipeWireCodecTest, ARecordLargerThanHalfTheRingIsFatalRingOverrun) {
     EXPECT_NE(r.Log.find("exceeds RingProducer::MaxRecordBytes()"), std::string::npos) << r.Log;
     // The diagnostic has to name the decision it forces, because the person reading it
     // has to choose between a cut for this row and a bigger ring and neither is a local fix.
-    EXPECT_NE(r.Log.find("budget cuts blobs, not a record's own bytes"), std::string::npos)
-        << r.Log;
+    EXPECT_NE(r.Log.find("budget cuts blobs, not a record's own bytes"), std::string::npos) << r.Log;
 }
 
 TEST_F(PipeWireCodecTest, ARunThatLeavesItsSegmentIsFatal) {
@@ -2467,8 +2528,7 @@ TEST_F(PipeWireCodecTest, ATailThatDoesNotMatchItsOwnCountIsFatal) {
         header.Start = 0;
         header.Count = 4000;
         const std::uint64_t eightBytes = 0;
-        ForgeAndDecode(wire, MGPWireOp::SetSamplerViews, &header, sizeof(header), &eightBytes,
-                       sizeof(eightBytes));
+        ForgeAndDecode(wire, MGPWireOp::SetSamplerViews, &header, sizeof(header), &eightBytes, sizeof(eightBytes));
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
     // The count is past the unit bound, so the layout refuses it before the length even
@@ -2485,8 +2545,7 @@ TEST_F(PipeWireCodecTest, ATailWhoseLengthDisagreesWithItsCountIsFatal) {
         header.Start = 0;
         header.Count = 4; // 4 * sizeof(MGPBoundView) == 96 bytes of tail
         const std::uint64_t eightBytes = 0;
-        ForgeAndDecode(wire, MGPWireOp::SetSamplerViews, &header, sizeof(header), &eightBytes,
-                       sizeof(eightBytes));
+        ForgeAndDecode(wire, MGPWireOp::SetSamplerViews, &header, sizeof(header), &eightBytes, sizeof(eightBytes));
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_NE(r.Log.find("its own count fields describe"), std::string::npos) << r.Log;
@@ -2500,8 +2559,7 @@ TEST_F(PipeWireCodecTest, VertexAttribDefaultsMustAgreeWithItsOwnMask) {
         header.Mask = 0x7; // three bits
         header.Count = 2;  // two entries
         MGPAttribValue tail[2]{};
-        ForgeAndDecode(wire, MGPWireOp::SetVertexAttribDefaults, &header, sizeof(header), tail,
-                       sizeof(tail));
+        ForgeAndDecode(wire, MGPWireOp::SetVertexAttribDefaults, &header, sizeof(header), tail, sizeof(tail));
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_NE(r.Log.find("SetVertexAttribDefaults.Count"), std::string::npos) << r.Log;
@@ -2546,7 +2604,7 @@ TEST_F(PipeWireCodecTest, ADeclaredPerStageSpirvRunIsFatal) {
 }
 
 TEST_F(PipeWireCodecTest, AHostSpanCountThatIsNeitherZeroNorCountIsFatal) {
-    // MGPipeTypes.h:820-823: HostSpanCount is 0 OR Count, never anything else, so the two
+    // MGPShaderBuffers (MGPipeTypes.h): HostSpanCount is 0 OR Count, never anything else, so the two
     // arrays stay index-aligned. A third value lets a record describe spans for ranges it does
     // not have - and the arrays would then be read off by one for the rest of the tail.
     const ChildResult r = RunInChild([] {
@@ -2559,8 +2617,7 @@ TEST_F(PipeWireCodecTest, AHostSpanCountThatIsNeitherZeroNorCountIsFatal) {
         std::vector<std::uint8_t> tail(sizeof(ranges) + sizeof(spans));
         std::memcpy(tail.data(), ranges, sizeof(ranges));
         std::memcpy(tail.data() + sizeof(ranges), spans, sizeof(spans));
-        ForgeAndDecode(wire, MGPWireOp::SetShaderBuffers, &header, sizeof(header), tail.data(),
-                       tail.size());
+        ForgeAndDecode(wire, MGPWireOp::SetShaderBuffers, &header, sizeof(header), tail.data(), tail.size());
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_NE(r.Log.find("SetShaderBuffers.HostSpanCount"), std::string::npos) << r.Log;
@@ -2586,13 +2643,11 @@ TEST_F(PipeWireCodecTest, AHostSpanRunPastItsSegmentIsFatalOnSetShaderBuffers) {
         std::vector<std::uint8_t> tail(sizeof(range) + sizeof(span));
         std::memcpy(tail.data(), &range, sizeof(range));
         std::memcpy(tail.data() + sizeof(range), &span, sizeof(span));
-        ForgeAndDecode(wire, MGPWireOp::SetShaderBuffers, &header, sizeof(header), tail.data(),
-                       tail.size());
+        ForgeAndDecode(wire, MGPWireOp::SetShaderBuffers, &header, sizeof(header), tail.data(), tail.size());
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_NE(r.Log.find("Fatal{ProtocolCorruption, \"host-span\"}"), std::string::npos) << r.Log;
-    EXPECT_NE(r.Log.find("does not lie inside that segment (R-2.3 arm 4)"), std::string::npos)
-        << r.Log;
+    EXPECT_NE(r.Log.find("does not lie inside that segment (R-2.3 arm 4)"), std::string::npos) << r.Log;
 }
 
 TEST_F(PipeWireCodecTest, AHostSpanRunPastItsSegmentIsFatalOnDrawVbo) {
@@ -2620,8 +2675,7 @@ TEST_F(PipeWireCodecTest, AHostSpanRunPastItsSegmentIsFatalOnDrawVbo) {
         ForgeAndDecode(wire, MGPWireOp::DrawVbo, &info, sizeof(info), tail.data(), tail.size());
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
-    EXPECT_NE(r.Log.find("does not lie inside that segment (R-2.3 arm 4)"), std::string::npos)
-        << r.Log;
+    EXPECT_NE(r.Log.find("does not lie inside that segment (R-2.3 arm 4)"), std::string::npos) << r.Log;
 }
 
 // The span itself is in bounds, but the driver's index count would leave it. Exercise
@@ -2678,17 +2732,30 @@ TEST_F(PipeWireCodecTest, UserIndexSpanRequiresOneIndexedRangeAndNonWrappingExte
                 span.Seg = kSegStage;
                 span.Size = 2;
                 switch (malformed) {
-                case 0: info.IndexSize = 0; break; // arrays cannot consume user indices
-                case 1: info.IndexSize = 3; break;
-                case 2: info.NumDraws = 0; break;
-                case 3: info.NumDraws = 2; break; // no flattening contract for multi-draw yet
-                case 4: ranges[0].Start = 1; break;
-                case 5: info.IndexSize = 4; ranges[0].Count = 0x80000001u; span.Size = 4; break;
+                case 0:
+                    info.IndexSize = 0;
+                    break; // arrays cannot consume user indices
+                case 1:
+                    info.IndexSize = 3;
+                    break;
+                case 2:
+                    info.NumDraws = 0;
+                    break;
+                case 3:
+                    info.NumDraws = 2;
+                    break; // no flattening contract for multi-draw yet
+                case 4:
+                    ranges[0].Start = 1;
+                    break;
+                case 5:
+                    info.IndexSize = 4;
+                    ranges[0].Count = 0x80000001u;
+                    span.Size = 4;
+                    break;
                 }
                 if (side == 0) {
-                    const WireTail tails[] = {
-                        {ranges, static_cast<Uint64>(info.NumDraws) * sizeof(MGPDrawRange)},
-                        {&span, sizeof(span)}};
+                    const WireTail tails[] = {{ranges, static_cast<Uint64>(info.NumDraws) * sizeof(MGPDrawRange)},
+                                              {&span, sizeof(span)}};
                     wire.Encoder().EncodeRecord(MGPWireOp::DrawVbo, &info, sizeof(info), tails, 2);
                 } else {
                     const auto bytes = info.NumDraws * sizeof(MGPDrawRange);
@@ -2719,9 +2786,8 @@ TEST_F(PipeWireCodecTest, ADrawThatSetsBothTheSpanAndTheIndirectFlagIsFatal) {
     info.InstanceCount = 1;
     info.NumDraws = 0;
     MGPDrawIndirect indirect{};
-    const ChildResult r = RunInChild([&] {
-        ForgeAndDecode(wire, MGPWireOp::DrawVbo, &info, sizeof(info), &indirect, sizeof(indirect));
-    });
+    const ChildResult r =
+        RunInChild([&] { ForgeAndDecode(wire, MGPWireOp::DrawVbo, &info, sizeof(info), &indirect, sizeof(indirect)); });
     EXPECT_TRUE(DiedOfAbort(r)) << DescribeStatus(r);
     EXPECT_NE(r.Log.find("Fatal{ProtocolCorruption, \"DrawVbo.Flags\"}"), std::string::npos) << r.Log;
 }
@@ -2735,15 +2801,14 @@ TEST_F(PipeWireCodecTest, AnIndirectDrawThatDeclaresRangesIsFatal) {
     info.InstanceCount = 1;
     info.NumDraws = 1; // the server never reads a count and the client never sends ranges
     MGPDrawRange range{0, 3, 0};
-    const ChildResult r = RunInChild([&] {
-        ForgeAndDecode(wire, MGPWireOp::DrawVbo, &info, sizeof(info), &range, sizeof(range));
-    });
+    const ChildResult r =
+        RunInChild([&] { ForgeAndDecode(wire, MGPWireOp::DrawVbo, &info, sizeof(info), &range, sizeof(range)); });
     EXPECT_TRUE(DiedOfAbort(r)) << DescribeStatus(r);
     EXPECT_NE(r.Log.find("Fatal{ProtocolCorruption, \"DrawVbo.NumDraws\"}"), std::string::npos) << r.Log;
 }
 
 TEST_F(PipeWireCodecTest, BufferSubDataResidentMayNotDeclareRegions) {
-    // Its catalogue row has no kVarTail and its applier takes no regions, so a non-zero
+    // Its catalog row has no kVarTail and its applier takes no regions, so a non-zero
     // RegionCount is a fault rather than a tail. The layout used to share ResourceSubData's
     // arm, which REQUIRED 80 bytes of tail the arm then dropped.
     const ChildResult r = RunInChild([] {
@@ -2792,8 +2857,7 @@ TEST_F(PipeWireCodecTest, APartiallyZeroUploadBoxIsFatalRatherThanReadAsEmpty) {
         ForgeAndDecode(wire, MGPWireOp::ResourceSubData, &rec, sizeof(rec), nullptr, 0);
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
-    EXPECT_NE(r.Log.find("has a zero extent on some axes and not others"), std::string::npos)
-        << r.Log;
+    EXPECT_NE(r.Log.find("has a zero extent on some axes and not others"), std::string::npos) << r.Log;
 }
 
 TEST_F(PipeWireCodecTest, ASecondProcessResolverIsFatalRatherThanASilentRace) {
@@ -2811,31 +2875,77 @@ TEST_F(PipeWireCodecTest, ASecondProcessResolverIsFatalRatherThanASilentRace) {
     EXPECT_NE(r.Log.find("already installed"), std::string::npos) << r.Log;
 }
 
-// ---- R-6 / contract §5: the two forbidden adoption tiers die ON THE WIRE PATH TOO --------
+// ---- R-6 / P11 A1 (CONTRACT-P11 §1): the codec's MapPersistent arm and the adopt tier -----
 //
-// wave1-codex-verify.md §4: `AdoptTier` had ZERO references anywhere on the codec path, so
-// MOBILEGL_IPC_ADOPT_TIER=0 and =1 - which contract §5 promises "parse and are Fatal at use,
-// naming P11" - decoded as an ordinary DECLINED. The verifier set each forbidden tier inside
-// KReplySlotMapPersistentIsAConstantDecline and watched its successful-decline assertions
-// still pass, on BOTH tiers.
-//
-// THESE ARE FORKED, NOT EXPECT_DEATH, for the reason at the top of this file - and forking is
-// what lets the case REQUIRE THE DIAGNOSTIC rather than any abort: r.Log is searched for the
-// exact sentence AdoptTierIsEmulate prints. ID-46 finding 10 is an empty death regex; the
-// EXPECT_NE lines below are the opposite of that, and a crash for any other reason fails the
-// case on the log it prints.
-//
-// I made both red once, by doing X: X = restoring the unconditional decline in
-// PipeWireCodec.cpp's MapPersistent arm (deleting the AdoptTierIsEmulate call). Both children
-// then exit 0 having posted a clean DECLINED, and both cases fail on DiedOfAbort.
+// wave1-codex-verify.md §4 found `AdoptTier` had ZERO references on the codec path, so a T0/T1
+// run decoded as an ordinary DECLINED and looked like a working T0. The arm has asked the tier
+// since. P11 A1 moved the VERDICT to the handshake (Transport/AdoptTier.h): a stream refuses
+// T0/T1 by name there and runs T2, shared segments die there. So this arm now sees two shapes:
+//   * after a stream handshake settled the tier, T0/T1 DECLINE like T2, with no second refusal
+//     line - the two cases below that used to be "dies at use";
+//   * with no handshake behind it, the arm still dies by name (forked, for the log), which keeps
+//     the wave-1 finding pinned: red once by deleting the arm's AdoptTierIsEmulate call - the
+//     child then exits 0 having posted a clean DECLINED.
+// The session-level halves are AdoptTierStreamTest and RemoteClientControls.AdoptTier*.
 
-TEST_F(PipeWireCodecTest, AdoptTierZeroIsFatalOnTheWirePathAndNamesP11) {
+namespace {
+    void ExpectStreamSettledTierDeclinesOnTheWire(Uint32 tier) {
+        const MG_Config::TransportMode savedTransport = MG_Config::Transport;
+        const Uint32 savedTier = MG_Config::Ipc.AdoptTier;
+        struct Restore {
+            MG_Config::TransportMode T;
+            Uint32 A;
+            ~Restore() {
+                MG_Config::Transport = T;
+                MG_Config::Ipc.AdoptTier = A;
+                Transport::ForgetAdoptTierSettlementForTest();
+            }
+        } restore{savedTransport, savedTier};
+        MG_Config::Transport = MG_Config::TransportMode::InProcess;
+        MG_Config::Ipc.AdoptTier = tier;
+        Transport::ForgetAdoptTierSettlementForTest();
+        const std::string before = ReadLog();
+        ASSERT_EQ(Transport::SettleAdoptTierAtHandshake(true, Transport::AdoptTierSide::Server), 2u);
+
+        Wire2 wire;
+        const MGPHandleOnly handle = HandleOnly(5, MGPipeKind::Buffer);
+        for (int record = 0; record < 2; ++record) {
+            ASSERT_NE(wire.Encoder().EncodeRecord(MGPWireOp::MapPersistent, &handle, sizeof(handle)), kInvalidSeq);
+            bool applied = false;
+            ASSERT_TRUE(wire.PumpOne(&applied));
+            EXPECT_TRUE(applied);
+        }
+        ASSERT_EQ(wire.Answers().All.size(), 2u);
+        for (const auto& answer : wire.Answers().All) {
+            EXPECT_EQ(answer.Status, ReplySink::kStatusDeclined);
+            EXPECT_TRUE(answer.Bytes.empty());
+        }
+        const std::string delta = ReadLog().substr(before.size());
+        const std::string line = "Refuse{AdoptTierOnStream, \"T" + std::to_string(tier) + "\"}";
+        std::size_t count = 0;
+        for (auto at = delta.find(line); at != std::string::npos; at = delta.find(line, at + 1))
+            ++count;
+        EXPECT_EQ(count, 1u) << "one refusal at the handshake and none per map_persistent:\n" << delta;
+        EXPECT_EQ(delta.find("Fatal{"), std::string::npos) << delta;
+    }
+} // namespace
+
+TEST_F(PipeWireCodecTest, AdoptTierZeroAfterAStreamHandshakeIsADeclineOnTheWirePath) {
+    ExpectStreamSettledTierDeclinesOnTheWire(0u);
+}
+
+TEST_F(PipeWireCodecTest, AdoptTierOneAfterAStreamHandshakeIsADeclineOnTheWirePath) {
+    ExpectStreamSettledTierDeclinesOnTheWire(1u);
+}
+
+TEST_F(PipeWireCodecTest, AnUnsettledAdoptTierStillDiesByNameOnTheWirePath) {
     const ChildResult r = RunInChild([] {
         // The child dies; nothing needs restoring. The transport half is the same conjunction
         // MGPipeApplyMapPersistent uses - a monolith TRANSPORT mints like push (ID-42) and is
         // not the arm this record can arrive on.
         MG_Config::Transport = MG_Config::TransportMode::InProcess;
         MG_Config::Ipc.AdoptTier = 0u;
+        Transport::ForgetAdoptTierSettlementForTest();
         Wire2 wire;
         const MGPHandleOnly handle = HandleOnly(5, MGPipeKind::Buffer);
         (void)wire.Encoder().EncodeRecord(MGPWireOp::MapPersistent, &handle, sizeof(handle));
@@ -2844,24 +2954,7 @@ TEST_F(PipeWireCodecTest, AdoptTierZeroIsFatalOnTheWirePathAndNamesP11) {
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_NE(r.Log.find("Fatal{UnimplementedAdoptTier, \"T0\"} - MOBILEGL_IPC_ADOPT_TIER=0 "
-                          "names an adoption tier P11 implements"),
-              std::string::npos)
-        << r.Log;
-}
-
-TEST_F(PipeWireCodecTest, AdoptTierOneIsFatalOnTheWirePathAndNamesP11) {
-    const ChildResult r = RunInChild([] {
-        MG_Config::Transport = MG_Config::TransportMode::InProcess;
-        MG_Config::Ipc.AdoptTier = 1u;
-        Wire2 wire;
-        const MGPHandleOnly handle = HandleOnly(5, MGPipeKind::Buffer);
-        (void)wire.Encoder().EncodeRecord(MGPWireOp::MapPersistent, &handle, sizeof(handle));
-        bool applied = false;
-        (void)wire.PumpOne(&applied);
-    });
-    ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
-    EXPECT_NE(r.Log.find("Fatal{UnimplementedAdoptTier, \"T1\"} - MOBILEGL_IPC_ADOPT_TIER=1 "
-                          "names an adoption tier P11 implements"),
+                         "reached a map_persistent that no handshake settled"),
               std::string::npos)
         << r.Log;
 }
@@ -2915,7 +3008,6 @@ int main(int argc, char** argv) {
     return rc;
 }
 
-
 namespace {
     struct FenceProbeBackend final : MG_Backend::DirectGLES::BackendObject_DirectGLES {
         MG_Backend::GlobalBackendFunctionsTable Table{};
@@ -2931,8 +3023,8 @@ namespace {
         fenceDeletes = fenceServerWaits = fenceFlags = 0;
         fenceTimeout = 0;
         backend.Table.GL.FenceSync = +[]() -> MG_Backend::BackendSyncHandle { return &nativeFenceToken; };
-        backend.Table.GL.ClientWaitSync = +[](MG_Backend::BackendSyncHandle native, GLbitfield flags,
-                                               GLuint64 timeout) -> GLenum {
+        backend.Table.GL.ClientWaitSync =
+            +[](MG_Backend::BackendSyncHandle native, GLbitfield flags, GLuint64 timeout) -> GLenum {
             EXPECT_EQ(native, &nativeFenceToken);
             fenceFlags = flags;
             fenceTimeout = timeout;
@@ -2953,7 +3045,7 @@ namespace {
             ++fenceDeletes;
         };
     }
-}
+} // namespace
 
 TEST(FenceWireRoundTrip, PreservesWaitFlagsTimeoutAnswersAndNativeLifetime) {
     Wire2 wire;
@@ -3051,15 +3143,15 @@ namespace {
             EXPECT_EQ(query, &nativeQueryToken);
             ++queryDeletes;
         };
-        backend.Table.GL.ClientWaitSync = +[](MG_Backend::BackendSyncHandle sync, GLbitfield flags,
-                                              GLuint64 timeout) -> GLenum {
+        backend.Table.GL.ClientWaitSync =
+            +[](MG_Backend::BackendSyncHandle sync, GLbitfield flags, GLuint64 timeout) -> GLenum {
             EXPECT_EQ(sync, &nativeFenceToken);
             fenceFlags = flags;
             fenceTimeout = timeout;
             return queryGpuReady ? GL_CONDITION_SATISFIED : GL_TIMEOUT_EXPIRED;
         };
     }
-}
+} // namespace
 
 TEST(QueryWireRoundTrip, PrimitiveQueriesPreservePendingStateNativeResultsAndIdentity) {
     Wire2 wire;
@@ -3162,7 +3254,6 @@ TEST(FenceWireRoundTrip, DestroyedAndRecycledWireHandlesNeverReachTheBackend) {
 }
 #endif
 
-
 TEST(FenceWireRoundTrip, MissingConsumerDeclinesWithoutInventingASignaledAnswer) {
     Wire2 wire;
     const MGPFenceWait wait{{3, 0}, 0, 0, 0};
@@ -3177,9 +3268,8 @@ TEST(FenceWireRoundTrip, MissingConsumerDeclinesWithoutInventingASignaledAnswer)
     EXPECT_TRUE(wire.Answers().All[0].Bytes.empty());
 }
 
-
 // =====================================================================================
-// P5c ct (MG_Remote/CONTRACT-P5C.md §5): the two control records, through the REAL sink
+// P5c ct (§5): the two control records, through the REAL sink
 // =====================================================================================
 //
 // The codec cases above pin the bytes and the dispatch with a recording sink; these pin what
@@ -3193,28 +3283,33 @@ TEST(ApplierResetWireRoundTrip, TheSerialSequenceIsAssertedAndTheServerResetRuns
     wire.Decoder().SetVerbSink(&sink);
     auto send = [&](Uint64 serial) {
         const MGPApplierReset reset{serial};
-        EXPECT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ApplierReset, &reset, sizeof(reset)),
-                  kInvalidSeq);
+        EXPECT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ApplierReset, &reset, sizeof(reset)), kInvalidSeq);
         bool applied = false;
         EXPECT_TRUE(wire.PumpOne(&applied));
         EXPECT_TRUE(applied);
     };
 
-    // The reset RUNS - asserted on the applier's own state, not on the tally (R-16: a probe
-    // may not arm against a stub, and a tally a stub could also move is a stub's witness).
-    // BoundVertexElements is one of the fields MGPipeApplierReset clears (PipeApply.cpp).
+    // The reset runs - asserted on the applier's own state: BoundVertexElements is one of the
+    // fields MGPipeApplierReset clears (PipeApply.cpp). The accepted count is the sink's
+    // applier-resets PipeStats counter.
+    namespace PS = MG_Util::PipeStats;
+    PS::SetEnabledForTesting(true);
+    PS::ResetForTesting();
     MGPipeApplier().BoundVertexElements = MakeHandle(77);
     send(0); // 0 = the first make-current (CONTRACT-P5C.md §1)
     EXPECT_TRUE(MGPipeHandleIsNull(MGPipeApplier().BoundVertexElements));
-    EXPECT_EQ(sink.ApplierResets(), 1u);
-    EXPECT_EQ(sink.ExpectedApplierResetSerial(), 1u);
+    EXPECT_EQ(PS::TotalCalls(PS::CallClass::ApplierResets), 1u);
 
-    // The second edge carries the next serial and is accepted in order.
+    // Each edge carries the next serial and is accepted in order; a serial the session does not
+    // expect aborts (CtWireFatals below), so accepting 1 and then 2 shows the expected one moved.
     MGPipeApplier().BoundVertexElements = MakeHandle(78);
     send(1);
     EXPECT_TRUE(MGPipeHandleIsNull(MGPipeApplier().BoundVertexElements));
-    EXPECT_EQ(sink.ApplierResets(), 2u);
-    EXPECT_EQ(sink.ExpectedApplierResetSerial(), 2u);
+    EXPECT_EQ(PS::TotalCalls(PS::CallClass::ApplierResets), 2u);
+    send(2);
+    EXPECT_EQ(PS::TotalCalls(PS::CallClass::ApplierResets), 3u);
+    PS::ResetForTesting();
+    PS::SetEnabledForTesting(false);
 }
 
 TEST(ObjectDeathWireRoundTrip, TheTextureAndFramebufferTwinsReleaseByHandleAndNeverByAStaleGeneration) {
@@ -3233,6 +3328,12 @@ TEST(ObjectDeathWireRoundTrip, TheTextureAndFramebufferTwinsReleaseByHandleAndNe
         Uint64 bits;
         ~RestorePush() { MG_Config::Features.PipePush = bits; }
     } restore{savedPush};
+    // The deaths the sink dispatched are its object-deaths PipeStats counter.
+    namespace PS = MG_Util::PipeStats;
+    PS::SetEnabledForTesting(true);
+    struct StatsOff {
+        ~StatsOff() { PS::SetEnabledForTesting(false); }
+    } statsOff;
 
     // Texture AND Framebuffer - the two kinds R-16 names for the death-recycle path. The
     // others share the one dispatch and the one table walk, so two kinds pin the shape: one
@@ -3262,15 +3363,14 @@ TEST(ObjectDeathWireRoundTrip, TheTextureAndFramebufferTwinsReleaseByHandleAndNe
         ASSERT_EQ(liveGen(one.slot), 1u) << static_cast<Uint32>(one.kind);
 
         // The death crosses and the twin retires: the slot's live generation goes back to 0.
-        const Uint64 deathsBefore = sink.ObjectDeaths();
+        const Uint64 deathsBefore = PS::TotalCalls(PS::CallClass::ObjectDeaths);
         const MGPHandleOnly death{MakeHandle(one.slot, 1), static_cast<Uint32>(one.kind), 0};
-        EXPECT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ObjectDeath, &death, sizeof(death)),
-                  kInvalidSeq);
+        EXPECT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ObjectDeath, &death, sizeof(death)), kInvalidSeq);
         bool applied = false;
         EXPECT_TRUE(wire.PumpOne(&applied));
         EXPECT_TRUE(applied);
         EXPECT_EQ(liveGen(one.slot), 0u) << static_cast<Uint32>(one.kind);
-        EXPECT_EQ(sink.ObjectDeaths(), deathsBefore + 1u);
+        EXPECT_EQ(PS::TotalCalls(PS::CallClass::ObjectDeaths), deathsBefore + 1u);
 
         // THE ABA HALF (LiveGenAt's semantics): the slot is recycled forward to a NEW object
         // at generation 2, and the dead object's handle - replayed, as a duplicated or
@@ -3279,18 +3379,15 @@ TEST(ObjectDeathWireRoundTrip, TheTextureAndFramebufferTwinsReleaseByHandleAndNe
         // new twin survives it.
         ASSERT_NE(getOrCreate(MakeHandle(one.slot, 2)), nullptr);
         ASSERT_EQ(liveGen(one.slot), 2u);
-        EXPECT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ObjectDeath, &death, sizeof(death)),
-                  kInvalidSeq);
+        EXPECT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ObjectDeath, &death, sizeof(death)), kInvalidSeq);
         ASSERT_TRUE(wire.PumpOne(&applied));
         EXPECT_TRUE(applied);
-        EXPECT_EQ(liveGen(one.slot), 2u)
-            << "a stale handle released the recycled slot's new twin (kind "
-            << static_cast<Uint32>(one.kind) << ")";
+        EXPECT_EQ(liveGen(one.slot), 2u) << "a stale handle released the recycled slot's new twin (kind "
+                                         << static_cast<Uint32>(one.kind) << ")";
 
         // And the new object's own death retires it, leaving the table as the case found it.
         const MGPHandleOnly newDeath{MakeHandle(one.slot, 2), static_cast<Uint32>(one.kind), 0};
-        EXPECT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ObjectDeath, &newDeath, sizeof(newDeath)),
-                  kInvalidSeq);
+        EXPECT_NE(wire.Encoder().EncodeRecord(MGPWireOp::ObjectDeath, &newDeath, sizeof(newDeath)), kInvalidSeq);
         ASSERT_TRUE(wire.PumpOne(&applied));
         EXPECT_TRUE(applied);
         EXPECT_EQ(liveGen(one.slot), 0u);
@@ -3316,9 +3413,7 @@ TEST(CtWireFatals, ASerialTheSessionCannotProveIsProtocolCorruption) {
         (void)wire.PumpOne(&applied);
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
-    EXPECT_NE(r.Log.find("Fatal{ProtocolCorruption, \"ApplierReset.ContextSerial\"}"),
-              std::string::npos)
-        << r.Log;
+    EXPECT_NE(r.Log.find("Fatal{ProtocolCorruption, \"ApplierReset.ContextSerial\"}"), std::string::npos) << r.Log;
 }
 
 TEST(CtWireFatals, ANullDeathHandleIsProtocolCorruption) {
@@ -3334,8 +3429,7 @@ TEST(CtWireFatals, ANullDeathHandleIsProtocolCorruption) {
         (void)wire.PumpOne(&applied);
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
-    EXPECT_NE(r.Log.find("Fatal{ProtocolCorruption, \"ObjectDeath.Handle\"}"), std::string::npos)
-        << r.Log;
+    EXPECT_NE(r.Log.find("Fatal{ProtocolCorruption, \"ObjectDeath.Handle\"}"), std::string::npos) << r.Log;
 }
 
 // THE GUARD'S TWO NON-FATAL ARMS, as unit controls. The Fatal arm itself needs a LIVE client

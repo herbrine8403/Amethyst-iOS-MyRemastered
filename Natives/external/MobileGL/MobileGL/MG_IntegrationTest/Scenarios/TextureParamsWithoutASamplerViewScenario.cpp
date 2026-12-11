@@ -7,12 +7,13 @@
 // End of Source File Header
 //
 // Scenario - A TEXTURE'S PARAMETERS TAKE EFFECT EVEN WHEN IT HAS NO SAMPLER VIEW (gate G9), the
-// one scenario ROADMAP.md:20 names by hand and requires to be RED before P4a lands.
+// one scenario the acceptance gate names by hand and requires to be RED before P4a lands.
 //
-// THE DESIGN STATEMENT IT TESTS, ARCHITECTURE.md:100 (D10), verbatim: "SetTextureParams 按资源寻址、
-// 与 sampler view 分开（D10）：只作 FBO attachment / image 单元 / glCopyImageSubData 端点的纹理没有
-// sampler view，但 Espryt 对 attachment 也同步纹理参数，且 RequireImageBindableStorage 需要在前端参数
-// 版本不动时强制重同步." A texture that is only an attachment, only an image-unit binding or only a
+// THE DESIGN STATEMENT IT TESTS, ARCHITECTURE.md §3.2 (D10), verbatim: "SetTextureParams addresses by resource,
+// separately from the sampler view (D10): a texture used only as an FBO attachment / image unit /
+// glCopyImageSubData endpoint has no sampler view, but Espryt also synchronizes texture parameters
+// for attachments, and RequireImageBindableStorage must force a resync when the frontend parameter
+// version has not moved." A texture that is only an attachment, only an image-unit binding or only a
 // copy endpoint has NO sampler view at all - so a design that carried texture parameters on the
 // view would silently drop them for exactly those textures. P4a addresses set_texture_params by
 // RESOURCE, independently of any binding, which is what makes the record exist for every texture
@@ -33,7 +34,7 @@
 //   A texture parameter's only public-GL observable is a SAMPLE - nothing about an attachment, an
 //   image binding or a copy endpoint reads a swizzle or an aspect mode - and a sample puts the
 //   texture on SyncNeccessaryTextures' UNIT list. That walk calls SyncTextureParamsToBackend for
-//   every entry whose IsDrawSyncClean is false (DirectGLES.cpp:1896-1898), and IsDrawSyncClean is
+//   every entry whose IsDrawSyncClean is false (DirectGLESTextures.cpp), and IsDrawSyncClean is
 //   false whenever the frontend's parameter version has moved since the last sync
 //   (Managers.h:1399-1416, `m_syncedTextureParamsVersion != paramsVersion`). So the very act of
 //   observing the parameter repairs the state the observation was meant to catch: the gap between
@@ -48,7 +49,7 @@
 //     in particular they would go RED if any of the four reachability paths were ever made to
 //     depend on the texture having a sampler VIEW - which is exactly the coupling P4a's
 //     resource-addressed set_texture_params removes and the thing a later phase could reintroduce;
-//   * the "落地前必须红" artefact ROADMAP.md:20 asks for is NOT produced by the public-GL half
+//   * the "must be red before landing" artifact the acceptance gate asks for is NOT produced by the public-GL half
 //     of this file, and no public-GL integration scenario on a monolith tree can produce it.
 //     Producing it needs an observation of the DRIVER's texture object taken while the texture is
 //     still read-attachment-only. ID-19 rules that G9 is therefore a WHITE-BOX assertion, and this
@@ -96,7 +97,7 @@
 //   attachment of the DRAW framebuffer              SyncNeccessaryTextures' FBO list    -> synced
 //   attachment of the READ framebuffer ONLY         SyncCurrentFBO -> SyncToBackend ->
 //                                                   SyncAttachmentObject, which calls
-//                                                   SyncMipmapsToBackend at Managers.cpp:7161
+//                                                   SyncMipmapsToBackend (ManagersTextureSync.cpp)
 //                                                   and NOTHING ELSE                    -> NOT synced
 //   bound to an image unit                          SyncImageTextureBinding ->
 //                                                   SyncTextureObjectToBackend, and
@@ -105,11 +106,11 @@
 //   a glCopyImageSubData endpoint                   MakeGLESCopyImageEndpoint ->
 //                                                   SyncTextureObjectToBackend           -> synced
 //
-// SyncNeccessaryTextures' attachment list reads GetFramebufferBindingSlotChecked(Draw) only
-// (DirectGLES.cpp:1944), so a texture that is exclusively a READ attachment gets its STORAGE synced
+// SyncNeccessaryTextures' attachment list reads GetFramebufferBindingSlotChecked(Draw) only,
+// so a texture that is exclusively a READ attachment gets its STORAGE synced
 // and its PARAMETERS never. P4a closes that gap deliberately (D-E3): the record is addressed by
 // resource, and Espryt's SyncAttachmentObject applies parameters for ANY attachment, draw or read.
-// It is a behaviour change and it is the deliverable, not a drive-by dev fix (ROADMAP.md:98).
+// It is a behavior change and it is the deliverable, not a drive-by dev fix (guide/discipline.md).
 //
 // HOW EACH CASE OBSERVES "REACHED THE DRIVER", and why the observation is always a LATER SAMPLE.
 // A texture parameter is by definition a sampling parameter: nothing about an attachment, an image
@@ -120,7 +121,7 @@
 //   2. move a parameter while it is reachable ONLY that way (through the DSA entry points
 //      glTextureParameteri / glTextureSubImage2D, so no step of the setup ever binds the texture to
 //      a sampler unit - a bind would put it on the unit list and answer the question by accident),
-//   3. sample it once, at the end, and read the colour back.
+//   3. sample it once, at the end, and read the color back.
 //
 // - and the difference between them is step 1 alone. A case that is red says: the parameter set
 // while the texture was reachable only that way did not survive to the sample.
@@ -164,7 +165,7 @@ void main() {
 )";
 
         // Samples texel (0,0) with an explicit fetch: no filtering, no derivatives, no wrap - so
-        // the colour that comes back is the texel as the driver's swizzle presents it and nothing
+        // the color that comes back is the texel as the driver's swizzle presents it and nothing
         // else can move it.
         constexpr const char* kFetchFS = R"(#version 330 core
 uniform sampler2D uTex;
@@ -174,7 +175,7 @@ void main() { oColor = texelFetch(uTex, ivec2(0, 0), 0); }
 
         // The stencil aspect of a packed depth/stencil texture is an UNSIGNED INTEGER texture, so
         // it needs a usampler2D. The case that uses it turns "the stencil value is what was
-        // cleared" into a colour, because a colour is the only thing this harness can read back.
+        // cleared" into a color, because a color is the only thing this harness can read back.
         constexpr const char* kStencilFetchFS = R"(#version 330 core
 uniform usampler2D uTex;
 uniform uint uExpected;
@@ -197,8 +198,8 @@ void main() {
                 if (Gl().BackendName() != "DirectGLES") {
                     GTEST_SKIP() << "DirectGLES only: this scenario is about Espryt's own reachability "
                                     "table - SyncNeccessaryTextures' attachment list walks the DRAW "
-                                    "slot only (DirectGLES.cpp:1944) and SyncAttachmentObject syncs "
-                                    "storage and not parameters (Managers.cpp:7161). "
+                                    "slot only and SyncAttachmentObject syncs "
+                                    "storage (SyncMipmapsToBackend) and not parameters. "
                                  << Gl().BackendName()
                                  << " answers the same GL question through a different path, so a "
                                     "verdict here would be evidence about that backend rather than "
@@ -255,7 +256,7 @@ void main() {
                 }
             }
 
-            // A 4x4 RGBA8 texture, one solid colour, created and filled WITHOUT EVER BINDING IT.
+            // A 4x4 RGBA8 texture, one solid color, created and filled WITHOUT EVER BINDING IT.
             GLuint MakeSolidTextureWithoutBinding(std::uint8_t r, std::uint8_t g, std::uint8_t b) {
                 std::vector<std::uint8_t> texels(kTextureSize * kTextureSize * 4);
                 for (std::size_t i = 0; i < texels.size(); i += 4) {
@@ -267,8 +268,8 @@ void main() {
                 GLuint texture = 0;
                 glCreateTextures(GL_TEXTURE_2D, 1, &texture);
                 glTextureStorage2D(texture, 1, GL_RGBA8, kTextureSize, kTextureSize);
-                glTextureSubImage2D(texture, 0, 0, 0, kTextureSize, kTextureSize, GL_RGBA,
-                                    GL_UNSIGNED_BYTE, texels.data());
+                glTextureSubImage2D(texture, 0, 0, 0, kTextureSize, kTextureSize, GL_RGBA, GL_UNSIGNED_BYTE,
+                                    texels.data());
                 glTextureParameteri(texture, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
                 glTextureParameteri(texture, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
                 return texture;
@@ -294,12 +295,12 @@ void main() {
 
             ::testing::AssertionResult WholeViewportIs(const Image& image, const char* expected,
                                                        const std::string& when) {
-                return RegionIsMostly(image, kInset, image.Width() - kInset, kInset,
-                                      image.Height() - kInset, expected, 0.0, when);
+                return RegionIsMostly(image, kInset, image.Width() - kInset, kInset, image.Height() - kInset, expected,
+                                      0.0, when);
             }
 
             // R -> ZERO and G -> ONE, so a RED texel samples as GREEN if and only if the swizzle
-            // reached the driver, and as RED if it did not. Two colours the harness can name, from
+            // reached the driver, and as RED if it did not. Two colors the harness can name, from
             // one parameter change, with no third outcome that could be mistaken for either.
             void SwizzleRedIntoGreen(GLuint texture) {
                 glTextureParameteri(texture, GL_TEXTURE_SWIZZLE_R, GL_ZERO);
@@ -311,7 +312,10 @@ void main() {
             // reading has to find on both sides of the seam. Two, because they are the two the
             // four cases use and because a peek that reported "some parameter" would be green for
             // a backend that applied the wrong one.
-            enum class MovedParameter { Swizzle, DepthStencilMode };
+            enum class MovedParameter {
+                Swizzle,
+                DepthStencilMode
+            };
 
             // ------------------------------------------------------------------------------
             // G9's WHITE-BOX READING (ID-19). Called by every case at the point where its
@@ -322,35 +326,34 @@ void main() {
             // `expectedDepthStencilMode` is GL_DEPTH_COMPONENT or GL_STENCIL_INDEX. Both are
             // always passed and `moved` says which one is the case's subject, so a reader of a
             // failure can see the untouched half beside the moved one.
-            void TakeTheWhiteBoxReadingBeforeAnySample(GLuint texture, GLenum target,
-                                                       MovedParameter moved,
-                                                       const GLint expectedSwizzle[4],
-                                                       GLint expectedDepthStencilMode,
+            void TakeTheWhiteBoxReadingBeforeAnySample(GLuint texture, GLenum target, MovedParameter moved,
+                                                       const GLint expectedSwizzle[4], GLint expectedDepthStencilMode,
                                                        const char* whatMadeItReachable) {
                 const char* const movedName =
-                    moved == MovedParameter::Swizzle ? "GL_TEXTURE_SWIZZLE_*"
-                                                     : "GL_DEPTH_STENCIL_TEXTURE_MODE";
+                    moved == MovedParameter::Swizzle ? "GL_TEXTURE_SWIZZLE_*" : "GL_DEPTH_STENCIL_TEXTURE_MODE";
 
                 PipeTextureParamsRecordPeek record{};
                 if (!PeekPipeTextureParamsRecord(static_cast<unsigned>(texture), &record)) {
-                    DeclineTheWhiteBoxReading(
-                        "no set_texture_params record for this texture in the applier. Either "
-                        "there is no applier here (a PULL build: MGPipeApplierState is "
-                        "#if MOBILEGL_PIPE_PUSH), or this lane's MOBILEGL_PIPE_PUSH leaves "
-                        "kMGPipeSubsystemTextureResources (bit 10) clear, or no backend "
-                        "registered MGPipeResourceOps so the client never emitted (c0f). The "
-                        "end-to-end half of this case below is unaffected and still decides it.");
+                    DeclineTheWhiteBoxReading("no set_texture_params record for this texture in the applier. Either "
+                                              "there is no applier here (a PULL build: MGPipeApplierState is "
+                                              "#if MOBILEGL_PIPE_PUSH), or this lane's MOBILEGL_PIPE_PUSH leaves "
+                                              "kMGPipeSubsystemTextureResources (bit 10) clear, or no backend "
+                                              "registered MGPipeResourceOps so the client never emitted (c0f). The "
+                                              "end-to-end half of this case below is unaffected and still decides it.");
                     return;
                 }
 
                 // From here the reading WAS taken, so everything is a hard assertion: a record
                 // that exists and does not carry the parameter is exactly the finding.
                 EXPECT_NE(record.ParamsSerial, 0u)
-                    << "the applier holds a resource record for texture " << texture
-                    << " at handle {" << record.Slot << ", " << record.Gen
+                    << "the applier holds a resource record for texture " << texture << " at handle {" << record.Slot
+                    << ", " << record.Gen
                     << "} but its ParamsSerial is 0, i.e. NO set_texture_params has ever been "
-                       "applied to it - and this case moved " << movedName << " while the texture "
-                       "was " << whatMadeItReachable
+                       "applied to it - and this case moved "
+                    << movedName
+                    << " while the texture "
+                       "was "
+                    << whatMadeItReachable
                     << ". A parameter change on a texture with no sampler view has to produce a "
                        "record addressed BY RESOURCE (D10, D-E1); a zero here means the client "
                        "never emitted one, which is the coupling P4a exists to remove reappearing "
@@ -360,26 +363,23 @@ void main() {
                     for (int channel = 0; channel < 4; ++channel) {
                         EXPECT_EQ(record.Swizzle[channel], static_cast<int>(expectedSwizzle[channel]))
                             << "the applier's set_texture_params record for texture " << texture
-                            << " carries the wrong swizzle in channel " << channel
-                            << " (record 0x" << std::hex << record.Swizzle[channel] << ", expected 0x"
-                            << expectedSwizzle[channel] << std::dec
+                            << " carries the wrong swizzle in channel " << channel << " (record 0x" << std::hex
+                            << record.Swizzle[channel] << ", expected 0x" << expectedSwizzle[channel] << std::dec
                             << "). The record is what Espryt reads, so a wrong value here is a "
                                "wrong value everywhere downstream of it.";
                     }
                 } else {
                     EXPECT_EQ(record.DepthStencilMode, static_cast<int>(expectedDepthStencilMode))
                         << "the applier's set_texture_params record for texture " << texture
-                        << " carries GL_DEPTH_STENCIL_TEXTURE_MODE 0x" << std::hex
-                        << record.DepthStencilMode << ", expected 0x" << expectedDepthStencilMode
-                        << std::dec << ".";
+                        << " carries GL_DEPTH_STENCIL_TEXTURE_MODE 0x" << std::hex << record.DepthStencilMode
+                        << ", expected 0x" << expectedDepthStencilMode << std::dec << ".";
                 }
 
                 // (c) - and it is checked BEFORE (b) is read, because (b) reads the driver and a
                 // reader of a failure needs to know the view question was answered on the state
                 // this case built rather than on anything the peek did.
                 bool hasSamplerView = true;
-                if (!PeekEsprytHasSamplerViewForTexture(static_cast<unsigned>(texture),
-                                                        &hasSamplerView)) {
+                if (!PeekEsprytHasSamplerViewForTexture(static_cast<unsigned>(texture), &hasSamplerView)) {
                     DeclineTheWhiteBoxReading(
                         "Espryt holds no twin for this texture, so neither the sampler-view "
                         "question nor the applied-value one can be asked here. On a backend other "
@@ -388,38 +388,37 @@ void main() {
                     return;
                 }
                 EXPECT_FALSE(hasSamplerView)
-                    << "Espryt already holds a SAMPLER VIEW for texture " << texture
-                    << ", which was " << whatMadeItReachable
+                    << "Espryt already holds a SAMPLER VIEW for texture " << texture << ", which was "
+                    << whatMadeItReachable
                     << " and has never been bound to a sampler unit in this case. The whole claim "
                        "of D10 is that a texture reached this way has no view, so if one exists "
                        "the reading below cannot separate 'applied by resource' from 'applied "
                        "through the view' and this case has stopped measuring G9.";
 
                 EsprytAppliedTextureParamsPeek applied{};
-                if (!PeekEsprytAppliedTextureParams(static_cast<unsigned>(texture),
-                                                    static_cast<unsigned>(target), &applied)) {
-                    DeclineTheWhiteBoxReading(
-                        "Espryt's applied value could not be read back from the driver (no twin, "
-                        "no ES name yet, or a target this peek has no binding query for).");
+                if (!PeekEsprytAppliedTextureParams(static_cast<unsigned>(texture), static_cast<unsigned>(target),
+                                                    &applied)) {
+                    DeclineTheWhiteBoxReading("Espryt's applied value could not be read back from the driver (no twin, "
+                                              "no ES name yet, or a target this peek has no binding query for).");
                     return;
                 }
 
                 std::cout << "[ TextureParamsWithoutASamplerView ] white-box: texture " << texture
-                          << " -> applier handle {" << record.Slot << ", " << record.Gen
-                          << "} paramsSerial " << record.ParamsSerial << ", Espryt ES name "
-                          << applied.BackendTextureId << ", sampler view: none, " << movedName
-                          << " applied before any sample" << std::endl;
+                          << " -> applier handle {" << record.Slot << ", " << record.Gen << "} paramsSerial "
+                          << record.ParamsSerial << ", Espryt ES name " << applied.BackendTextureId
+                          << ", sampler view: none, " << movedName << " applied before any sample" << std::endl;
 
                 if (moved == MovedParameter::Swizzle) {
                     for (int channel = 0; channel < 4; ++channel) {
                         EXPECT_EQ(applied.Swizzle[channel], static_cast<int>(expectedSwizzle[channel]))
                             << "ESPRYT HAS NOT APPLIED THE SWIZZLE YET. Channel " << channel
-                            << " of the driver texture (ES name " << applied.BackendTextureId
-                            << ") reads 0x" << std::hex << applied.Swizzle[channel] << ", the "
+                            << " of the driver texture (ES name " << applied.BackendTextureId << ") reads 0x"
+                            << std::hex << applied.Swizzle[channel] << ", the "
                             << "application set 0x" << expectedSwizzle[channel] << std::dec
                             << ", and the applier's record already carries the right value - so "
                                "the record reached the server and the server has not pushed it. "
-                               "The texture was " << whatMadeItReachable
+                               "The texture was "
+                            << whatMadeItReachable
                             << " and has NO sampler view (asserted above), which makes this "
                                "exactly the deferred-to-first-view shape G9 exists to catch: the "
                                "sample at the end of this case would repair it, and the "
@@ -436,11 +435,12 @@ void main() {
                     }
                     EXPECT_EQ(applied.DepthStencilMode, static_cast<int>(expectedDepthStencilMode))
                         << "ESPRYT HAS NOT APPLIED THE DEPTH/STENCIL ASPECT MODE YET. The driver "
-                           "texture (ES name " << applied.BackendTextureId << ") reads 0x"
-                        << std::hex << applied.DepthStencilMode << ", the application set 0x"
-                        << expectedDepthStencilMode << std::dec
+                           "texture (ES name "
+                        << applied.BackendTextureId << ") reads 0x" << std::hex << applied.DepthStencilMode
+                        << ", the application set 0x" << expectedDepthStencilMode << std::dec
                         << ", and the applier's record already carries the right value. The "
-                           "texture was " << whatMadeItReachable
+                           "texture was "
+                        << whatMadeItReachable
                         << " and has no sampler view, so this is D-E3's gap measured directly "
                            "rather than through a sample that would repair it: a driver left at "
                            "GL_DEPTH_COMPONENT samples the DEPTH bits where the application asked "
@@ -451,8 +451,7 @@ void main() {
             // Printed, recorded and named, never silent - a lane that stopped taking the reading
             // must be visible in the log. See this file's header for why it is not a GTEST_SKIP.
             void DeclineTheWhiteBoxReading(const std::string& why) {
-                std::cout << "[ TextureParamsWithoutASamplerView ] white-box reading DECLINED: "
-                          << why << std::endl;
+                std::cout << "[ TextureParamsWithoutASamplerView ] white-box reading DECLINED: " << why << std::endl;
                 RecordProperty("g9_white_box", "declined");
                 RecordProperty("g9_white_box_reason", why.c_str());
             }
@@ -506,8 +505,8 @@ void main() {
 
             // G9's white-box reading, taken here: the texture has been a draw attachment and
             // nothing else, and the sample below has not happened yet.
-            TakeTheWhiteBoxReadingBeforeAnySample(texture, GL_TEXTURE_2D, MovedParameter::Swizzle,
-                                                  kRedIntoGreenSwizzle, kUntouchedDepthStencilMode,
+            TakeTheWhiteBoxReadingBeforeAnySample(texture, GL_TEXTURE_2D, MovedParameter::Swizzle, kRedIntoGreenSwizzle,
+                                                  kUntouchedDepthStencilMode,
                                                   "an attachment of the DRAW framebuffer and "
                                                   "nothing else");
 
@@ -524,7 +523,7 @@ void main() {
         }
 
         // ------------------------------------------------------------------------------------
-        // 2. READ ATTACHMENT ONLY - THE MANDATORY RED (ROADMAP.md:20, D-E3, G9).
+        // 2. READ ATTACHMENT ONLY - THE MANDATORY RED (D-E3, G9).
         //
         //    The parameter is GL_DEPTH_STENCIL_TEXTURE_MODE and the texture is a packed
         //    depth/stencil one, because that is the parameter whose absence is not a mis-filtered
@@ -532,14 +531,13 @@ void main() {
         //    where the application asked for stencil, and the value that comes back is not the
         //    stencil that was written. RecreateBackendTexture's own comment says exactly this -
         //    "the mode makes it visible because falling back to the default silently samples the
-        //    wrong aspect rather than merely mis-filtering" (Managers.cpp:4826-4833).
+        //    wrong aspect rather than merely mis-filtering" (ManagersTextures.cpp).
         //
         //    The framebuffer is bound to GL_READ_FRAMEBUFFER and the DRAW target is left on the
         //    default framebuffer for the whole window, which is the ONE thing that separates this
         //    case from the one above.
         // ------------------------------------------------------------------------------------
-        TEST_F(TextureParamsWithoutASamplerViewScenario,
-               AReadAttachmentOnlyTexturesDepthStencilModeReachesTheDriver) {
+        TEST_F(TextureParamsWithoutASamplerViewScenario, AReadAttachmentOnlyTexturesDepthStencilModeReachesTheDriver) {
             if (!Ready()) return;
             SkipWithoutDirectStateAccess();
             if (IsSkipped()) return;
@@ -614,8 +612,7 @@ void main() {
             // mode was set while the texture was reachable ONLY as a read attachment, and the
             // observation below is a sample that would repair an unsynced parameter on its way
             // to reporting it.
-            TakeTheWhiteBoxReadingBeforeAnySample(texture, GL_TEXTURE_2D,
-                                                  MovedParameter::DepthStencilMode,
+            TakeTheWhiteBoxReadingBeforeAnySample(texture, GL_TEXTURE_2D, MovedParameter::DepthStencilMode,
                                                   kUntouchedSwizzle, GL_STENCIL_INDEX,
                                                   "an attachment of the READ framebuffer and "
                                                   "nothing else");
@@ -626,8 +623,7 @@ void main() {
             ClearTo(0.0f, 0.0f, 0.0f, 1.0f);
             glUseProgram(stencilProgram);
             glUniform1i(glGetUniformLocation(stencilProgram, "uTex"), 0);
-            glUniform1ui(glGetUniformLocation(stencilProgram, "uExpected"),
-                         static_cast<GLuint>(kStencil));
+            glUniform1ui(glGetUniformLocation(stencilProgram, "uExpected"), static_cast<GLuint>(kStencil));
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, texture);
             glBindVertexArray(m_vao);
@@ -639,8 +635,7 @@ void main() {
             const GLenum sampleError = FirstGLError();
             std::cout << "[ TextureParamsWithoutASamplerView ] read-attachment-only "
                          "GL_DEPTH_STENCIL_TEXTURE_MODE=GL_STENCIL_INDEX, expecting stencil "
-                      << kStencil << "; sample GL error 0x" << std::hex << sampleError << std::dec
-                      << std::endl;
+                      << kStencil << "; sample GL error 0x" << std::hex << sampleError << std::dec << std::endl;
 
             EXPECT_TRUE(WholeViewportIs(image, "green",
                                         "a texture that was only ever a READ attachment, sampled "
@@ -652,7 +647,7 @@ void main() {
                    "unsynced parameter (see this file's header: the unit sync list calls "
                    "SyncTextureParamsToBackend whenever the params version moved) - a red here means "
                    "something stronger than the D-E3 gap: a reachability path that does not sync "
-                   "parameters AT ALL, i.e. the sampler-view coupling ARCHITECTURE.md:100 (D10) "
+                   "parameters AT ALL, i.e. the sampler-view coupling ARCHITECTURE.md §3.2 (D10) "
                    "exists to remove. Read the case's own stdout line for the GL error the sample "
                    "raised before assuming an aspect-mode bug.";
 
@@ -666,7 +661,7 @@ void main() {
         // 3. IMAGE UNIT ONLY, across a storage RE-MINT. Green today and green after, and the
         //    reason it is green is the thing P4a must not lose: glBindImageTexture drives
         //    RequireImageBindableStorage, which re-mints the storage in a possibly WIDENED carrier
-        //    and sets m_forceTextureParamsResync (Managers.cpp:4787) precisely because the
+        //    and sets m_forceTextureParamsResync (in RequireImageBindableStorageByHandle) precisely because the
         //    frontend's parameter version does not move across that transition. A parameter sync
         //    gated only on the frontend version would leave the driver at its defaults and sample
         //    the carrier's surplus channels raw.
@@ -687,8 +682,8 @@ void main() {
                 glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
                 GLuint cleanup = texture;
                 glDeleteTextures(1, &cleanup);
-                GTEST_SKIP() << "glBindImageTexture is not usable here (GL error 0x" << std::hex
-                             << bindError << std::dec
+                GTEST_SKIP() << "glBindImageTexture is not usable here (GL error 0x" << std::hex << bindError
+                             << std::dec
                              << "), so the RequireImageBindableStorage transition this case is about "
                                 "cannot be reached";
             }
@@ -702,8 +697,8 @@ void main() {
             // minted and the driver's swizzle is the application's own - the composition
             // RecreateBackendTexture applies for a NON-core format would show up here as a
             // legitimate difference and this case deliberately does not use one.
-            TakeTheWhiteBoxReadingBeforeAnySample(texture, GL_TEXTURE_2D, MovedParameter::Swizzle,
-                                                  kRedIntoGreenSwizzle, kUntouchedDepthStencilMode,
+            TakeTheWhiteBoxReadingBeforeAnySample(texture, GL_TEXTURE_2D, MovedParameter::Swizzle, kRedIntoGreenSwizzle,
+                                                  kUntouchedDepthStencilMode,
                                                   "an image-unit binding and nothing else, across "
                                                   "a RequireImageBindableStorage re-mint");
 
@@ -713,7 +708,7 @@ void main() {
                                         "after its swizzle moved and its storage was re-minted"))
                 << "the swizzle did not survive the RequireImageBindableStorage re-mint. The re-mint "
                    "creates a new driver texture at the ES defaults without moving the frontend's "
-                   "parameter version, so the forced resync (Managers.cpp:4787) is the only thing "
+                   "parameter version, so the forced resync (m_forceTextureParamsResync) is the only thing "
                    "that puts the application's parameters back.";
 
             GLuint cleanup = texture;
@@ -721,13 +716,12 @@ void main() {
         }
 
         // ------------------------------------------------------------------------------------
-        // 4. glCopyImageSubData ENDPOINT ONLY. Green today (MakeGLESCopyImageEndpoint calls
-        //    SyncTextureObjectToBackend, DirectGLES.cpp:7588) and green after. The endpoint is the
+        // 4. glCopyImageSubData ENDPOINT ONLY. Green today (MakeGLESCopyImageEndpoint in DirectGLESCopy.cpp
+        //    calls SyncTextureObjectToBackend) and green after. The endpoint is the
         //    DESTINATION, so the case also proves the copy itself still lands: a swizzled read of
         //    the copied texel is only meaningful if the texel arrived.
         // ------------------------------------------------------------------------------------
-        TEST_F(TextureParamsWithoutASamplerViewScenario,
-               ACopyImageEndpointOnlyTexturesParamsReachTheDriver) {
+        TEST_F(TextureParamsWithoutASamplerViewScenario, ACopyImageEndpointOnlyTexturesParamsReachTheDriver) {
             if (!Ready()) return;
             SkipWithoutDirectStateAccess();
             if (IsSkipped()) return;
@@ -737,21 +731,20 @@ void main() {
 
             // The parameter moves while the destination is reachable only as a copy endpoint...
             SwizzleRedIntoGreen(destination);
-            glCopyImageSubData(source, GL_TEXTURE_2D, 0, 0, 0, 0, destination, GL_TEXTURE_2D, 0, 0, 0,
-                               0, kTextureSize, kTextureSize, 1);
+            glCopyImageSubData(source, GL_TEXTURE_2D, 0, 0, 0, 0, destination, GL_TEXTURE_2D, 0, 0, 0, 0, kTextureSize,
+                               kTextureSize, 1);
             const GLenum copyError = FirstGLError();
             if (copyError != GLenum(GL_NO_ERROR)) {
                 GLuint cleanup[2] = {source, destination};
                 glDeleteTextures(2, cleanup);
-                GTEST_SKIP() << "glCopyImageSubData is not usable here (GL error 0x" << std::hex
-                             << copyError << std::dec << "), so there is no copy endpoint to be";
+                GTEST_SKIP() << "glCopyImageSubData is not usable here (GL error 0x" << std::hex << copyError
+                             << std::dec << "), so there is no copy endpoint to be";
             }
             Gl().EndFrame();
 
             // G9's white-box reading, on the DESTINATION - the endpoint whose parameters moved.
-            TakeTheWhiteBoxReadingBeforeAnySample(destination, GL_TEXTURE_2D,
-                                                  MovedParameter::Swizzle, kRedIntoGreenSwizzle,
-                                                  kUntouchedDepthStencilMode,
+            TakeTheWhiteBoxReadingBeforeAnySample(destination, GL_TEXTURE_2D, MovedParameter::Swizzle,
+                                                  kRedIntoGreenSwizzle, kUntouchedDepthStencilMode,
                                                   "a glCopyImageSubData destination and nothing "
                                                   "else");
 
@@ -765,7 +758,7 @@ void main() {
                    "(the swizzle reached the driver); RED means the copy landed and the swizzle did "
                    "not; BLUE means neither happened, i.e. the destination is still its own original "
                    "texel and glCopyImageSubData wrote nothing. The swizzle is what turns any texel "
-                   "into (0,1,0), so the colour separates the two failures rather than merging them.";
+                   "into (0,1,0), so the color separates the two failures rather than merging them.";
 
             GLuint cleanup[2] = {source, destination};
             glDeleteTextures(2, cleanup);

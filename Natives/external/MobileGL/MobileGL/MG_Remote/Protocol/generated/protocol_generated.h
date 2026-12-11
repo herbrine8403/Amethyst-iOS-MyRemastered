@@ -50,6 +50,9 @@ struct WelcomeBuilder;
 struct DataBind;
 struct DataBindBuilder;
 
+struct PairBind;
+struct PairBindBuilder;
+
 struct CapsSnapshot;
 struct CapsSnapshotBuilder;
 
@@ -282,11 +285,13 @@ enum class SurfaceOpKind : uint8_t {
   ReleaseResources = 9,
   SetWindowHandle = 10,
   InitCapabilities = 11,
+  CreateContext = 12,
+  DestroyContext = 13,
   MIN = None,
-  MAX = InitCapabilities
+  MAX = DestroyContext
 };
 
-inline const SurfaceOpKind (&EnumValuesSurfaceOpKind())[12] {
+inline const SurfaceOpKind (&EnumValuesSurfaceOpKind())[14] {
   static const SurfaceOpKind values[] = {
     SurfaceOpKind::None,
     SurfaceOpKind::InitializeDisplay,
@@ -299,13 +304,15 @@ inline const SurfaceOpKind (&EnumValuesSurfaceOpKind())[12] {
     SurfaceOpKind::SetSwapInterval,
     SurfaceOpKind::ReleaseResources,
     SurfaceOpKind::SetWindowHandle,
-    SurfaceOpKind::InitCapabilities
+    SurfaceOpKind::InitCapabilities,
+    SurfaceOpKind::CreateContext,
+    SurfaceOpKind::DestroyContext
   };
   return values;
 }
 
 inline const char * const *EnumNamesSurfaceOpKind() {
-  static const char * const names[13] = {
+  static const char * const names[15] = {
     "None",
     "InitializeDisplay",
     "CreateWindowSurface",
@@ -318,13 +325,15 @@ inline const char * const *EnumNamesSurfaceOpKind() {
     "ReleaseResources",
     "SetWindowHandle",
     "InitCapabilities",
+    "CreateContext",
+    "DestroyContext",
     nullptr
   };
   return names;
 }
 
 inline const char *EnumNameSurfaceOpKind(SurfaceOpKind e) {
-  if (::flatbuffers::IsOutRange(e, SurfaceOpKind::None, SurfaceOpKind::InitCapabilities)) return "";
+  if (::flatbuffers::IsOutRange(e, SurfaceOpKind::None, SurfaceOpKind::DestroyContext)) return "";
   const size_t index = static_cast<size_t>(e);
   return EnumNamesSurfaceOpKind()[index];
 }
@@ -552,11 +561,12 @@ enum class CtrlMsg : uint8_t {
   LogFlush = 12,
   DataBind = 13,
   SurfaceProgress = 14,
+  PairBind = 15,
   MIN = NONE,
-  MAX = SurfaceProgress
+  MAX = PairBind
 };
 
-inline const CtrlMsg (&EnumValuesCtrlMsg())[15] {
+inline const CtrlMsg (&EnumValuesCtrlMsg())[16] {
   static const CtrlMsg values[] = {
     CtrlMsg::NONE,
     CtrlMsg::Hello,
@@ -572,13 +582,14 @@ inline const CtrlMsg (&EnumValuesCtrlMsg())[15] {
     CtrlMsg::Refuse,
     CtrlMsg::LogFlush,
     CtrlMsg::DataBind,
-    CtrlMsg::SurfaceProgress
+    CtrlMsg::SurfaceProgress,
+    CtrlMsg::PairBind
   };
   return values;
 }
 
 inline const char * const *EnumNamesCtrlMsg() {
-  static const char * const names[16] = {
+  static const char * const names[17] = {
     "NONE",
     "Hello",
     "Welcome",
@@ -594,13 +605,14 @@ inline const char * const *EnumNamesCtrlMsg() {
     "LogFlush",
     "DataBind",
     "SurfaceProgress",
+    "PairBind",
     nullptr
   };
   return names;
 }
 
 inline const char *EnumNameCtrlMsg(CtrlMsg e) {
-  if (::flatbuffers::IsOutRange(e, CtrlMsg::NONE, CtrlMsg::SurfaceProgress)) return "";
+  if (::flatbuffers::IsOutRange(e, CtrlMsg::NONE, CtrlMsg::PairBind)) return "";
   const size_t index = static_cast<size_t>(e);
   return EnumNamesCtrlMsg()[index];
 }
@@ -663,6 +675,10 @@ template<> struct CtrlMsgTraits<MobileGL::Wire::DataBind> {
 
 template<> struct CtrlMsgTraits<MobileGL::Wire::SurfaceProgress> {
   static const CtrlMsg enum_value = CtrlMsg::SurfaceProgress;
+};
+
+template<> struct CtrlMsgTraits<MobileGL::Wire::PairBind> {
+  static const CtrlMsg enum_value = CtrlMsg::PairBind;
 };
 
 template <bool B = false>
@@ -773,7 +789,8 @@ struct LinkTerms FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
     VT_MAXREPLYBYTES = 8,
     VT_CMDWINDOWBYTES = 10,
     VT_STAGEWINDOWBYTES = 12,
-    VT_EVENTWINDOWBYTES = 14
+    VT_EVENTWINDOWBYTES = 14,
+    VT_ADOPTTIER = 16
   };
   MobileGL::Wire::DataPlane dataPlane() const {
     return static_cast<MobileGL::Wire::DataPlane>(GetField<uint8_t>(VT_DATAPLANE, 0));
@@ -793,6 +810,9 @@ struct LinkTerms FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
   uint64_t eventWindowBytes() const {
     return GetField<uint64_t>(VT_EVENTWINDOWBYTES, 0);
   }
+  uint8_t adoptTier() const {
+    return GetField<uint8_t>(VT_ADOPTTIER, 2);
+  }
   template <bool B = false>
   bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
     return VerifyTableStart(verifier) &&
@@ -802,6 +822,7 @@ struct LinkTerms FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
            VerifyField<uint64_t>(verifier, VT_CMDWINDOWBYTES, 8) &&
            VerifyField<uint64_t>(verifier, VT_STAGEWINDOWBYTES, 8) &&
            VerifyField<uint64_t>(verifier, VT_EVENTWINDOWBYTES, 8) &&
+           VerifyField<uint8_t>(verifier, VT_ADOPTTIER, 1) &&
            verifier.EndTable();
   }
 };
@@ -828,6 +849,9 @@ struct LinkTermsBuilder {
   void add_eventWindowBytes(uint64_t eventWindowBytes) {
     fbb_.AddElement<uint64_t>(LinkTerms::VT_EVENTWINDOWBYTES, eventWindowBytes, 0);
   }
+  void add_adoptTier(uint8_t adoptTier) {
+    fbb_.AddElement<uint8_t>(LinkTerms::VT_ADOPTTIER, adoptTier, 2);
+  }
   explicit LinkTermsBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
         : fbb_(_fbb) {
     start_ = fbb_.StartTable();
@@ -846,12 +870,14 @@ inline ::flatbuffers::Offset<LinkTerms> CreateLinkTerms(
     uint64_t maxReplyBytes = 0,
     uint64_t cmdWindowBytes = 0,
     uint64_t stageWindowBytes = 0,
-    uint64_t eventWindowBytes = 0) {
+    uint64_t eventWindowBytes = 0,
+    uint8_t adoptTier = 2) {
   LinkTermsBuilder builder_(_fbb);
   builder_.add_eventWindowBytes(eventWindowBytes);
   builder_.add_stageWindowBytes(stageWindowBytes);
   builder_.add_cmdWindowBytes(cmdWindowBytes);
   builder_.add_maxReplyBytes(maxReplyBytes);
+  builder_.add_adoptTier(adoptTier);
   builder_.add_wireForm(wireForm);
   builder_.add_dataPlane(dataPlane);
   return builder_.Finish();
@@ -1478,6 +1504,76 @@ inline ::flatbuffers::Offset<DataBind> CreateDataBindDirect(
       nonce__);
 }
 
+struct PairBind FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
+  typedef PairBindBuilder Builder;
+  struct Traits;
+  enum FlatBuffersVTableOffset FLATBUFFERS_VTABLE_UNDERLYING_TYPE {
+    VT_NONCE = 4,
+    VT_AUX = 6
+  };
+  const ::flatbuffers::Vector<uint8_t> *nonce() const {
+    return GetPointer<const ::flatbuffers::Vector<uint8_t> *>(VT_NONCE);
+  }
+  bool aux() const {
+    return GetField<uint8_t>(VT_AUX, 0) != 0;
+  }
+  template <bool B = false>
+  bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
+    return VerifyTableStart(verifier) &&
+           VerifyOffset(verifier, VT_NONCE) &&
+           verifier.VerifyVector(nonce()) &&
+           VerifyField<uint8_t>(verifier, VT_AUX, 1) &&
+           verifier.EndTable();
+  }
+};
+
+struct PairBindBuilder {
+  typedef PairBind Table;
+  ::flatbuffers::FlatBufferBuilder &fbb_;
+  ::flatbuffers::uoffset_t start_;
+  void add_nonce(::flatbuffers::Offset<::flatbuffers::Vector<uint8_t>> nonce) {
+    fbb_.AddOffset(PairBind::VT_NONCE, nonce);
+  }
+  void add_aux(bool aux) {
+    fbb_.AddElement<uint8_t>(PairBind::VT_AUX, static_cast<uint8_t>(aux), 0);
+  }
+  explicit PairBindBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
+        : fbb_(_fbb) {
+    start_ = fbb_.StartTable();
+  }
+  ::flatbuffers::Offset<PairBind> Finish() {
+    const auto end = fbb_.EndTable(start_);
+    auto o = ::flatbuffers::Offset<PairBind>(end);
+    return o;
+  }
+};
+
+inline ::flatbuffers::Offset<PairBind> CreatePairBind(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    ::flatbuffers::Offset<::flatbuffers::Vector<uint8_t>> nonce = 0,
+    bool aux = false) {
+  PairBindBuilder builder_(_fbb);
+  builder_.add_nonce(nonce);
+  builder_.add_aux(aux);
+  return builder_.Finish();
+}
+
+struct PairBind::Traits {
+  using type = PairBind;
+  static auto constexpr Create = CreatePairBind;
+};
+
+inline ::flatbuffers::Offset<PairBind> CreatePairBindDirect(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    const std::vector<uint8_t> *nonce = nullptr,
+    bool aux = false) {
+  auto nonce__ = nonce ? _fbb.CreateVector<uint8_t>(*nonce) : 0;
+  return MobileGL::Wire::CreatePairBind(
+      _fbb,
+      nonce__,
+      aux);
+}
+
 struct CapsSnapshot FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
   typedef CapsSnapshotBuilder Builder;
   struct Traits;
@@ -1719,7 +1815,9 @@ struct SurfaceOp FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
     VT_HEIGHT = 18,
     VT_SWAPINTERVAL = 20,
     VT_READSURFACE = 22,
-    VT_CONTEXT = 24
+    VT_CONTEXT = 24,
+    VT_SHAREGROUPTOKEN = 26,
+    VT_CONTEXTFLAGS = 28
   };
   uint64_t seq() const {
     return GetField<uint64_t>(VT_SEQ, 0);
@@ -1754,6 +1852,12 @@ struct SurfaceOp FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
   uint64_t context() const {
     return GetField<uint64_t>(VT_CONTEXT, 0);
   }
+  uint64_t shareGroupToken() const {
+    return GetField<uint64_t>(VT_SHAREGROUPTOKEN, 0);
+  }
+  uint32_t contextFlags() const {
+    return GetField<uint32_t>(VT_CONTEXTFLAGS, 0);
+  }
   template <bool B = false>
   bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
     return VerifyTableStart(verifier) &&
@@ -1768,6 +1872,8 @@ struct SurfaceOp FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
            VerifyField<int32_t>(verifier, VT_SWAPINTERVAL, 4) &&
            VerifyField<uint64_t>(verifier, VT_READSURFACE, 8) &&
            VerifyField<uint64_t>(verifier, VT_CONTEXT, 8) &&
+           VerifyField<uint64_t>(verifier, VT_SHAREGROUPTOKEN, 8) &&
+           VerifyField<uint32_t>(verifier, VT_CONTEXTFLAGS, 4) &&
            verifier.EndTable();
   }
 };
@@ -1809,6 +1915,12 @@ struct SurfaceOpBuilder {
   void add_context(uint64_t context) {
     fbb_.AddElement<uint64_t>(SurfaceOp::VT_CONTEXT, context, 0);
   }
+  void add_shareGroupToken(uint64_t shareGroupToken) {
+    fbb_.AddElement<uint64_t>(SurfaceOp::VT_SHAREGROUPTOKEN, shareGroupToken, 0);
+  }
+  void add_contextFlags(uint32_t contextFlags) {
+    fbb_.AddElement<uint32_t>(SurfaceOp::VT_CONTEXTFLAGS, contextFlags, 0);
+  }
   explicit SurfaceOpBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
         : fbb_(_fbb) {
     start_ = fbb_.StartTable();
@@ -1832,14 +1944,18 @@ inline ::flatbuffers::Offset<SurfaceOp> CreateSurfaceOp(
     int32_t height = 0,
     int32_t swapInterval = 0,
     uint64_t readSurface = 0,
-    uint64_t context = 0) {
+    uint64_t context = 0,
+    uint64_t shareGroupToken = 0,
+    uint32_t contextFlags = 0) {
   SurfaceOpBuilder builder_(_fbb);
+  builder_.add_shareGroupToken(shareGroupToken);
   builder_.add_context(context);
   builder_.add_readSurface(readSurface);
   builder_.add_nativeToken(nativeToken);
   builder_.add_surface(surface);
   builder_.add_display(display);
   builder_.add_seq(seq);
+  builder_.add_contextFlags(contextFlags);
   builder_.add_swapInterval(swapInterval);
   builder_.add_height(height);
   builder_.add_width(width);
@@ -2416,6 +2532,9 @@ struct CtrlEnvelope FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
   const MobileGL::Wire::SurfaceProgress *msg_as_SurfaceProgress() const {
     return msg_type() == MobileGL::Wire::CtrlMsg::SurfaceProgress ? static_cast<const MobileGL::Wire::SurfaceProgress *>(msg()) : nullptr;
   }
+  const MobileGL::Wire::PairBind *msg_as_PairBind() const {
+    return msg_type() == MobileGL::Wire::CtrlMsg::PairBind ? static_cast<const MobileGL::Wire::PairBind *>(msg()) : nullptr;
+  }
   template <bool B = false>
   bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
     return VerifyTableStart(verifier) &&
@@ -2480,6 +2599,10 @@ template<> inline const MobileGL::Wire::DataBind *CtrlEnvelope::msg_as<MobileGL:
 
 template<> inline const MobileGL::Wire::SurfaceProgress *CtrlEnvelope::msg_as<MobileGL::Wire::SurfaceProgress>() const {
   return msg_as_SurfaceProgress();
+}
+
+template<> inline const MobileGL::Wire::PairBind *CtrlEnvelope::msg_as<MobileGL::Wire::PairBind>() const {
+  return msg_as_PairBind();
 }
 
 struct CtrlEnvelopeBuilder {
@@ -2578,6 +2701,10 @@ inline bool VerifyCtrlMsg(::flatbuffers::VerifierTemplate<B> &verifier, const vo
     }
     case CtrlMsg::SurfaceProgress: {
       auto ptr = reinterpret_cast<const MobileGL::Wire::SurfaceProgress *>(obj);
+      return verifier.VerifyTable(ptr);
+    }
+    case CtrlMsg::PairBind: {
+      auto ptr = reinterpret_cast<const MobileGL::Wire::PairBind *>(obj);
       return verifier.VerifyTable(ptr);
     }
     default: return true;

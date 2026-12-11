@@ -30,12 +30,10 @@
 #include "Includes.h"
 #include <MG_Pipe/MGPipe.h>
 
-#if MOBILEGL_PIPE_PUSH
 #include <Config.h>
 #include <MG_Backend/MGPipe/PipeInputs.h>
 #include <MG_Impl/Pipe/PipeFill.h>
 #include <MG_State/GLState/Core.h>
-#endif
 
 #if !defined(_WIN32)
 #include <csignal>
@@ -68,7 +66,6 @@ namespace {
 #endif
     }
 
-#if MOBILEGL_PIPE_PUSH
     using GLContext = MG_State::GLState::GLContext;
 
     // A live frontend context for the filler to read (SanityTest's idiom), restored on the
@@ -76,28 +73,36 @@ namespace {
     class PipeInputsTest : public ::testing::Test {
     protected:
         void SetUp() override {
-            m_previous = Move(MG_State::pGLContext);
+            m_previous = MG_State::pGLContext.Take();
             MG_State::pGLContext = MakeUnique<GLContext>();
-            MGPipeSetPoisonOmission(nullptr, nullptr);
         }
-        void TearDown() override {
-            MGPipeSetPoisonOmission(nullptr, nullptr);
-            MG_State::pGLContext = Move(m_previous);
-        }
-        UniquePtr<GLContext> m_previous;
+        void TearDown() override { MG_State::pGLContext = Move(m_previous); }
+        SharedPtr<GLContext> m_previous;
     };
 
 #if MOBILEGL_PIPE_POISON
-    Bool Fresh(MGPipeInputField field) { return MGPipeInputFieldIsFresh(gPipeInputs.FilledState(), field); }
+    Bool Fresh(MGPipeInputField field) {
+        return MGPipeInputFieldIsFresh(gPipeInputs->FilledState(), field);
+    }
+
+    // Negative control B's omission, made here rather than by the library: fill `verb`, then put
+    // the stamp of `field` back to what it held before the fill. The value is copied and only the
+    // stamp is withheld, which is what a FillPoints.def row nobody wrote leaves behind.
+    void FillWithholdingTheStamp(MGPipeVerb verb, MGPipeInputField field) {
+        auto& filled = const_cast<MGPipeFilledState&>(gPipeInputs->FilledState());
+        const Uint64 before = filled.FilledGen[static_cast<SizeT>(field)];
+        MGPipeValidateForVerb(verb);
+        filled.FilledGen[static_cast<SizeT>(field)] = before;
+    }
 #endif
 
-    [[maybe_unused]] constexpr const char* kOmittedFatal ="Fatal{UnmigratedPipeInput, \"GetActiveTextureUnit@GenerateMipmap\"}";
-    [[maybe_unused]] constexpr const char* kOmissionKnob = "GenerateMipmap:GetActiveTextureUnit";
+    [[maybe_unused]] constexpr const char* kOmittedFatal =
+        "Fatal{UnmigratedPipeInput, \"GetActiveTextureUnit@GenerateMipmap\"}";
 
 #if MGTEST_HAVE_FORK
     struct ChildResult {
-        int Status = -1;   // waitpid's status; -1 when fork or waitpid failed
-        std::string Log;   // the lines the child appended to the log file
+        int Status = -1; // waitpid's status; -1 when fork or waitpid failed
+        std::string Log; // the lines the child appended to the log file
     };
 
     // Runs `body` in a forked child and returns its wait status and log delta. The child
@@ -121,8 +126,12 @@ namespace {
         return result;
     }
 
-    Bool DiedOfAbort(const ChildResult& r) { return WIFSIGNALED(r.Status) && WTERMSIG(r.Status) == SIGABRT; }
-    Bool ExitedWith(const ChildResult& r, int code) { return WIFEXITED(r.Status) && WEXITSTATUS(r.Status) == code; }
+    Bool DiedOfAbort(const ChildResult& r) {
+        return WIFSIGNALED(r.Status) && WTERMSIG(r.Status) == SIGABRT;
+    }
+    Bool ExitedWith(const ChildResult& r, int code) {
+        return WIFEXITED(r.Status) && WEXITSTATUS(r.Status) == code;
+    }
     std::string DescribeStatus(const ChildResult& r) {
         if (r.Status < 0) return "fork/waitpid failed";
         if (WIFEXITED(r.Status)) return "exited " + std::to_string(WEXITSTATUS(r.Status));
@@ -130,63 +139,13 @@ namespace {
         return "status " + std::to_string(r.Status);
     }
 #endif // MGTEST_HAVE_FORK
-#endif // MOBILEGL_PIPE_PUSH
 } // namespace
-
-#if !MOBILEGL_PIPE_PUSH
-
-TEST(PipeInputsTest,OmittingOneFieldForOneVerbLeavesExactlyThatFieldStale) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-TEST(PipeInputsTest,ReadingAnOmittedFieldAbortsNamingTheVerb) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-TEST(PipeInputsTest,ReadingAFilledFieldCompletes) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-TEST(PipeInputsTest,ReadingBeforeAnyFillAbortsNamingNoVerb) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-TEST(PipeInputsTest,CorruptedSnapshotFieldIsNamedWithItsSerial) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-TEST(PipeInputsTest,EveryVerbFillsItsClassAndNothingElse) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-TEST(PipeInputsTest,MutatedFieldIsNamedAtRead) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-TEST(PipeInputsTest,PoisonOmitKnobArmsTheOmission) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-TEST(PipeInputsTest,BadPoisonOmitKnobIsFatalNamingTheKnob) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-TEST(PipeInputsTest,VerifyCorruptKnobNamesTheFieldAtEntry) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-TEST(PipeInputsTest,BadVerifyCorruptKnobIsFatalNamingTheKnob) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-TEST(PipeInputsTest,VerifyFatalOffLogsTheDivergenceAndContinues) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-TEST(PipeInputsTest,AFrontendMutationInsideAVerbRefreshesThePushedField) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-TEST(PipeInputsTest,TheMutationNoticeRefreshesTheValueButNotTheStamp) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-TEST(PipeInputsTest,AFrontendMutationInsideAVerbDoesNotDivergeAtRead) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-
-#else // MOBILEGL_PIPE_PUSH
 
 // Negative control B, layer 1 (P1 brief D6 / G5): the omitted (verb, field) pair is the
 // ONLY thing that goes stale - every other bit of the verb class's mask is fresh, every
 // field outside it is not, and the verb after it neither heals the field (not in kDraw's
-// mask) nor loses one of its own.
+// mask) nor loses one of its own. The omission is the test's own (FillWithholdingTheStamp); a
+// verify build also checks the scope of the library's (MGPipeSetPoisonOmission).
 TEST_F(PipeInputsTest, OmittingOneFieldForOneVerbLeavesExactlyThatFieldStale) {
 #if !MOBILEGL_PIPE_POISON
     GTEST_SKIP() << "poison not compiled in (MOBILEGL_PIPE_POISON=0)";
@@ -195,12 +154,11 @@ TEST_F(PipeInputsTest, OmittingOneFieldForOneVerbLeavesExactlyThatFieldStale) {
     EXPECT_TRUE(Fresh(MGPipeInputField::GetActiveTextureUnit));
     EXPECT_TRUE(Fresh(MGPipeInputField::GetTextureUnitObject));
 
-    MGPipeSetPoisonOmission("GenerateMipmap", "GetActiveTextureUnit");
-    MGPipeValidateForVerb(MGPipeVerb::GenerateMipmap);
+    FillWithholdingTheStamp(MGPipeVerb::GenerateMipmap, MGPipeInputField::GetActiveTextureUnit);
     EXPECT_TRUE(Fresh(MGPipeInputField::GetTextureUnitObject));
     EXPECT_FALSE(Fresh(MGPipeInputField::GetActiveTextureUnit));
     // The value was still copied: only the stamp is withheld.
-    EXPECT_EQ(gPipeInputs.CurrentVerb(), MGPipeVerb::GenerateMipmap);
+    EXPECT_EQ(gPipeInputs->CurrentVerb(), MGPipeVerb::GenerateMipmap);
     // Exactly that field: a field is fresh iff its bit is in kTextureOp's mask and it is not
     // the omitted one.
     {
@@ -220,15 +178,33 @@ TEST_F(PipeInputsTest, OmittingOneFieldForOneVerbLeavesExactlyThatFieldStale) {
     // A sticky field stays fresh across every verb.
     EXPECT_TRUE(Fresh(MGPipeInputField::RecordError));
 
-    // And the omission is scoped to its verb: a different verb of the same class keeps it.
+    // And the omission is scoped to its fill: the next verb of the same class stamps it again.
     MGPipeValidateForVerb(MGPipeVerb::BindImageTexture);
     EXPECT_TRUE(Fresh(MGPipeInputField::GetActiveTextureUnit));
+
+#if MOBILEGL_PIPE_VERIFY && MGTEST_HAVE_FORK
+    // The library's own omission, the one the PoisonOmitted entries arm, stays armed across fills
+    // and is scoped to its VERB: a different verb of the same class keeps the stamp. In a child,
+    // because nothing disarms it.
+    const ChildResult r = RunInChild([] {
+        if (!MGPipeSetPoisonOmission("GenerateMipmap", "GetActiveTextureUnit")) ::_exit(3);
+        MGPipeValidateForVerb(MGPipeVerb::GenerateMipmap);
+        if (Fresh(MGPipeInputField::GetActiveTextureUnit)) ::_exit(4);
+        MGPipeValidateForVerb(MGPipeVerb::BindImageTexture);
+        if (!Fresh(MGPipeInputField::GetActiveTextureUnit)) ::_exit(5);
+    });
+    EXPECT_TRUE(ExitedWith(r, 0)) << DescribeStatus(r)
+                                  << " (3: the setter refused the names; 4: GenerateMipmap stamped the omitted "
+                                     "field; 5: BindImageTexture did not stamp it, so the omission matched the "
+                                     "class rather than the verb)\n"
+                                  << r.Log;
+#endif
 #endif
 }
 
 // Negative control B, layer 2 (G5): the read itself. The child fills GenerateMipmap with the
-// omission and reads gPipeInputs.GetActiveTextureUnit(); the parent expects SIGABRT and the
-// exact Fatal line, and that nothing else was fatal.
+// stamp of GetActiveTextureUnit withheld and reads gPipeInputs->GetActiveTextureUnit(); the
+// parent expects SIGABRT and the exact Fatal line, and that nothing else was fatal.
 TEST_F(PipeInputsTest, ReadingAnOmittedFieldAbortsNamingTheVerb) {
 #if !MOBILEGL_PIPE_POISON
     GTEST_SKIP() << "poison not compiled in (MOBILEGL_PIPE_POISON=0)";
@@ -237,13 +213,12 @@ TEST_F(PipeInputsTest, ReadingAnOmittedFieldAbortsNamingTheVerb) {
 #else
     ASSERT_FALSE(g_logPath.empty()) << "main() did not set MOBILEGL_LOG_FILE_PATH";
     const ChildResult r = RunInChild([] {
-        MGPipeSetPoisonOmission("GenerateMipmap", "GetActiveTextureUnit");
         MGPipeValidateForVerb(MGPipeVerb::DrawArrays);
-        (void)gPipeInputs.GetRenderStateParameters(); // a filled field of the preceding draw: must not abort
-        MGPipeValidateForVerb(MGPipeVerb::GenerateMipmap);
-        (void)gPipeInputs.GetTextureUnitObject(0); // the sibling field: filled, must not abort
-        (void)gPipeInputs.GetActiveTextureUnit();  // the omitted field: Fatal
-        ::_exit(3);                                // reached only if the poison failed
+        (void)gPipeInputs->GetRenderStateParameters(); // a filled field of the preceding draw: must not abort
+        FillWithholdingTheStamp(MGPipeVerb::GenerateMipmap, MGPipeInputField::GetActiveTextureUnit);
+        (void)gPipeInputs->GetTextureUnitObject(0); // the sibling field: filled, must not abort
+        (void)gPipeInputs->GetActiveTextureUnit();  // the omitted field: Fatal
+        ::_exit(3);                                 // reached only if the poison failed
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_NE(r.Log.find(kOmittedFatal), std::string::npos) << r.Log;
@@ -260,10 +235,10 @@ TEST_F(PipeInputsTest, ReadingAFilledFieldCompletes) {
     ASSERT_FALSE(g_logPath.empty()) << "main() did not set MOBILEGL_LOG_FILE_PATH";
     const ChildResult r = RunInChild([] {
         MGPipeValidateForVerb(MGPipeVerb::DrawArrays);
-        (void)gPipeInputs.GetRenderStateParameters();
+        (void)gPipeInputs->GetRenderStateParameters();
         MGPipeValidateForVerb(MGPipeVerb::GenerateMipmap);
-        (void)gPipeInputs.GetTextureUnitObject(0);
-        (void)gPipeInputs.GetActiveTextureUnit();
+        (void)gPipeInputs->GetTextureUnitObject(0);
+        (void)gPipeInputs->GetActiveTextureUnit();
     });
     ASSERT_TRUE(ExitedWith(r, 0)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_EQ(r.Log.find("Fatal{"), std::string::npos) << r.Log;
@@ -273,7 +248,7 @@ TEST_F(PipeInputsTest, ReadingAFilledFieldCompletes) {
 // The window before the first verb (P1 brief D6: "<Field>@<none>"). Nothing has filled this
 // process's block, so a backend-style read of a value field is Fatal naming no verb: the
 // serial and every stamp are 0, and 0 == 0 is not fresh. In a verify build the child also
-// sets the lane's knob first, the shape of a read reached from initialisation: the poison
+// sets the lane's knob first, the shape of a read reached from initialization: the poison
 // fires at MGP_INPUT_CHECK, before the read hook (armed only by the first fill) could matter.
 TEST_F(PipeInputsTest, ReadingBeforeAnyFillAbortsNamingNoVerb) {
 #if !MOBILEGL_PIPE_POISON
@@ -282,7 +257,7 @@ TEST_F(PipeInputsTest, ReadingBeforeAnyFillAbortsNamingNoVerb) {
     GTEST_SKIP() << "no fork() on this platform";
 #else
     ASSERT_FALSE(g_logPath.empty()) << "main() did not set MOBILEGL_LOG_FILE_PATH";
-    if (gPipeInputs.FilledState().CurrentVerbSerial != 0) {
+    if (gPipeInputs->FilledState().CurrentVerbSerial != 0) {
         GTEST_SKIP() << "another case already filled in this process; gtest_discover_tests runs each case alone";
     }
     MG_State::pGLContext->SetLineWidth(7.0f); // a live value the default storage (0) does not hold
@@ -290,60 +265,13 @@ TEST_F(PipeInputsTest, ReadingBeforeAnyFillAbortsNamingNoVerb) {
 #if MOBILEGL_PIPE_VERIFY
         MG_Config::Features.PipeVerify = true;
 #endif
-        (void)gPipeInputs.GetLineWidth(); // Fatal{UnmigratedPipeInput, "GetLineWidth@<none>"}
+        (void)gPipeInputs->GetLineWidth(); // Fatal{UnmigratedPipeInput, "GetLineWidth@<none>"}
         ::_exit(3);                        // reached only if the pre-fill window read as fresh
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_NE(r.Log.find("Fatal{UnmigratedPipeInput, \"GetLineWidth@<none>\"}"), std::string::npos) << r.Log;
     EXPECT_EQ(r.Log.find("PipeVerifyDiffer"), std::string::npos) << r.Log;
     EXPECT_EQ(r.Log.find("verify armed"), std::string::npos) << r.Log;
-#endif
-}
-
-// The MOBILEGL_PIPE_POISON_OMIT parser, through the Features field the loader fills: the
-// child sets the knob after its parent filled without it, and the first fill after that
-// parses it, logs the arming line and withholds the stamp exactly as the programmatic form.
-TEST_F(PipeInputsTest, PoisonOmitKnobArmsTheOmission) {
-#if !MOBILEGL_PIPE_POISON
-    GTEST_SKIP() << "poison not compiled in (MOBILEGL_PIPE_POISON=0)";
-#elif !MGTEST_HAVE_FORK
-    GTEST_SKIP() << "no fork() on this platform";
-#else
-    ASSERT_FALSE(g_logPath.empty()) << "main() did not set MOBILEGL_LOG_FILE_PATH";
-    MGPipeValidateForVerb(MGPipeVerb::DrawArrays); // the parent's parse saw an empty knob
-    const ChildResult r = RunInChild([] {
-        MG_Config::Features.PipePoisonOmit = kOmissionKnob;
-        MGPipeValidateForVerb(MGPipeVerb::GenerateMipmap);
-        (void)gPipeInputs.GetTextureUnitObject(0); // the sibling field: filled, must not abort
-        (void)gPipeInputs.GetActiveTextureUnit();  // the omitted field: Fatal
-        ::_exit(3);
-    });
-    ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
-    EXPECT_NE(r.Log.find("MGPipe: poison omission armed - GetActiveTextureUnit@GenerateMipmap"), std::string::npos)
-        << r.Log;
-    EXPECT_NE(r.Log.find(kOmittedFatal), std::string::npos) << r.Log;
-    EXPECT_EQ(r.Log.find("GetTextureUnitObject@"), std::string::npos) << r.Log;
-#endif
-}
-
-// An unknown verb in the knob is Fatal{PipeVerifyBadKnob} naming the knob and the value,
-// before any stamp is withheld.
-TEST_F(PipeInputsTest, BadPoisonOmitKnobIsFatalNamingTheKnob) {
-#if !MGTEST_HAVE_FORK
-    GTEST_SKIP() << "no fork() on this platform";
-#else
-    ASSERT_FALSE(g_logPath.empty()) << "main() did not set MOBILEGL_LOG_FILE_PATH";
-    const ChildResult r = RunInChild([] {
-        MG_Config::Features.PipePoisonOmit = "NoSuchVerb:GetActiveTextureUnit";
-        MGPipeValidateForVerb(MGPipeVerb::GenerateMipmap);
-        ::_exit(3);
-    });
-    ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
-    EXPECT_NE(r.Log.find("Fatal{PipeVerifyBadKnob, \"MOBILEGL_PIPE_POISON_OMIT=NoSuchVerb:GetActiveTextureUnit\": "
-                         "no such verb in kMGPipeVerbNames}"),
-              std::string::npos)
-        << r.Log;
-    EXPECT_EQ(r.Log.find("poison omission armed"), std::string::npos) << r.Log;
 #endif
 }
 
@@ -354,9 +282,9 @@ TEST_F(PipeInputsTest, CorruptedSnapshotFieldIsNamedWithItsSerial) {
 #if !MOBILEGL_PIPE_VERIFY
     GTEST_SKIP() << "verify not compiled in (MOBILEGL_PIPE_VERIFY=OFF)";
 #else
-    const Uint64 serialBefore = gPipeInputs.FilledState().CurrentVerbSerial;
+    const Uint64 serialBefore = gPipeInputs->FilledState().CurrentVerbSerial;
     MGPipeValidateForVerb(MGPipeVerb::DrawArrays);
-    const Uint64 serial = gPipeInputs.FilledState().CurrentVerbSerial;
+    const Uint64 serial = gPipeInputs->FilledState().CurrentVerbSerial;
     EXPECT_EQ(serial, serialBefore + 1);
     const MGPipeFieldMask& mask = kMGPipeClassFieldMask[static_cast<SizeT>(MGPipeVerbClass::kDraw)];
 
@@ -371,7 +299,7 @@ TEST_F(PipeInputsTest, CorruptedSnapshotFieldIsNamedWithItsSerial) {
     EXPECT_EQ(field, MGPipeInputField::GetRenderStateParameters);
     EXPECT_STREQ(kMGPipeInputFieldNames[static_cast<SizeT>(field)], "GetRenderStateParameters");
     // The serial the report would print is the fill's, and it stamped that field.
-    EXPECT_EQ(gPipeInputs.FilledState().FilledGen[static_cast<SizeT>(field)], serial);
+    EXPECT_EQ(gPipeInputs->FilledState().FilledGen[static_cast<SizeT>(field)], serial);
 
     // A forwarded field has nothing to corrupt, and the corruption of a field outside the
     // mask is not seen by a compare over that mask.
@@ -380,6 +308,78 @@ TEST_F(PipeInputsTest, CorruptedSnapshotFieldIsNamedWithItsSerial) {
     ASSERT_TRUE(MGPipeApplyVerifyCorruption(snapshot, MGPipeInputField::GetPixelStoreParameters));
     EXPECT_FALSE(MGPipeFieldMaskHas(mask, MGPipeInputField::GetPixelStoreParameters));
     EXPECT_TRUE(MGPipeVerifyInputs(gPipeInputs, snapshot, mask, &field));
+#endif
+}
+
+// The same control for EVERY field, which is where P13 W3c moved the capability cross-check the
+// residual block used to carry: two snapshots of one live context compare equal over all fields,
+// and corrupting any one field that has storage makes the compare name exactly that field. The
+// seven forwarded fields have no storage, so there is nothing to corrupt and nothing to compare.
+TEST_F(PipeInputsTest, EveryCorruptedFieldIsNamedByTheComparator) {
+#if !MOBILEGL_PIPE_VERIFY
+    GTEST_SKIP() << "verify not compiled in (MOBILEGL_PIPE_VERIFY=OFF)";
+#else
+    constexpr MGPipeFieldMask kEveryField{{~Uint64{0}, ~Uint64{0}}};
+    const auto name = [](MGPipeInputField field) {
+        return field == MGPipeInputField::kFieldCount ? "<none>" : kMGPipeInputFieldNames[static_cast<SizeT>(field)];
+    };
+    // A fresh block per snapshot: the snapshot copies only what the context holds (the binding
+    // points past the touched count keep their storage), so a reused block would carry one
+    // field's corruption into the next field's compare.
+    const auto snapshot = [&] {
+        auto block = MakeUnique<PipeInputs>();
+        SnapshotFromGLContext(*block, kEveryField);
+        return block;
+    };
+    const auto reference = snapshot();
+    MGPipeInputField named = MGPipeInputField::kFieldCount;
+    ASSERT_TRUE(MGPipeVerifyInputs(*reference, *snapshot(), kEveryField, &named))
+        << "two snapshots of one context differ at " << name(named);
+
+    SizeT corruptedFields = 0;
+    for (SizeT f = 0; f < kMGPipeInputFieldCount; ++f) {
+        const auto field = static_cast<MGPipeInputField>(f);
+        const auto corrupted = snapshot();
+        if (kMGPipeInputFieldSticky[f]) {
+            EXPECT_FALSE(MGPipeApplyVerifyCorruption(*corrupted, field)) << name(field) << " is forwarded";
+            continue;
+        }
+        ASSERT_TRUE(MGPipeApplyVerifyCorruption(*corrupted, field)) << name(field) << " has no storage to corrupt";
+        ++corruptedFields;
+        named = MGPipeInputField::kFieldCount;
+        EXPECT_FALSE(MGPipeVerifyInputs(*reference, *corrupted, kEveryField, &named))
+            << "the comparator does not see a corrupted " << name(field);
+        EXPECT_EQ(named, field) << "a corrupted " << name(field) << " was reported as " << name(named);
+    }
+    EXPECT_EQ(corruptedFields, kMGPipeInputFieldCount - kMGPipeForwardedFieldCount);
+
+#if MGTEST_HAVE_FORK
+    // And the capability field through the knob and each verb's own mask, at the verbs a clear,
+    // draw and readback frame crosses: every one whose class fills the field must report it at
+    // entry, and at least one must fill it.
+    ASSERT_FALSE(g_logPath.empty()) << "main() did not set MOBILEGL_LOG_FILE_PATH";
+    static constexpr MGPipeVerb kFrameVerbs[] = {MGPipeVerb::Clear, MGPipeVerb::DrawArrays, MGPipeVerb::ReadPixels};
+    const ChildResult r = RunInChild([] {
+        MG_Config::Features.PipeVerify = true;
+        MG_Config::Features.PipeVerifyFatal = false;
+        ::setenv("MOBILEGL_PIPE_VERIFY_CORRUPT", "IsCapabilityEnabled", 1);
+        for (const MGPipeVerb verb : kFrameVerbs)
+            MGPipeValidateForVerb(verb);
+    });
+    ASSERT_TRUE(ExitedWith(r, 0)) << DescribeStatus(r) << "\n" << r.Log;
+    SizeT filling = 0;
+    for (const MGPipeVerb verb : kFrameVerbs) {
+        const auto cls = static_cast<SizeT>(kMGPipeVerbClass[static_cast<SizeT>(verb)]);
+        const Bool fills = MGPipeFieldMaskHas(kMGPipeClassFieldMask[cls], MGPipeInputField::IsCapabilityEnabled);
+        filling += fills ? 1 : 0;
+        const std::string report = std::string("Fatal{PipeVerifyDiffer, \"IsCapabilityEnabled@") +
+                                   kMGPipeVerbNames[static_cast<SizeT>(verb)] + "\"";
+        EXPECT_EQ(r.Log.find(report) != std::string::npos, fills)
+            << report << (fills ? " missing" : " unexpected") << " in\n"
+            << r.Log;
+    }
+    EXPECT_GT(filling, 0u) << "no verb of a clear, draw and readback frame fills IsCapabilityEnabled";
+#endif
 #endif
 }
 
@@ -394,32 +394,32 @@ TEST_F(PipeInputsTest, MutatedFieldIsNamedAtRead) {
 #else
     ASSERT_FALSE(g_logPath.empty()) << "main() did not set MOBILEGL_LOG_FILE_PATH";
     MGPipeValidateForVerb(MGPipeVerb::Clear); // the parent armed nothing: Features.PipeVerify is false here
-    const Uint64 serial = gPipeInputs.FilledState().CurrentVerbSerial + 1; // the child's DrawArrays fill
+    const Uint64 serial = gPipeInputs->FilledState().CurrentVerbSerial + 1; // the child's DrawArrays fill
     const ChildResult r = RunInChild([] {
         MG_Config::Features.PipeVerify = true;
         MGPipeValidateForVerb(MGPipeVerb::DrawArrays);
-        const Float boundary = gPipeInputs.GetLineWidth(); // boundary == live: completes
-        (void)gPipeInputs.GetRenderStateParameters();
+        const Float boundary = gPipeInputs->GetLineWidth(); // boundary == live: completes
+        (void)gPipeInputs->GetRenderStateParameters();
         MG_State::pGLContext->SetLineWidth(boundary + 1.0f);
         if (MG_State::pGLContext->GetLineWidth() == boundary) ::_exit(7); // the mutation did not take
-        (void)gPipeInputs.GetLineWidth(); // the stored value is stale against the live one: Fatal
+        (void)gPipeInputs->GetLineWidth(); // the stored value is stale against the live one: Fatal
         ::_exit(3);
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
-    EXPECT_NE(r.Log.find("MGPipe: verify armed - 63 fields, 69 verbs, fatal=1"), std::string::npos) << r.Log;
+    EXPECT_NE(r.Log.find("MGPipe: verify armed - 63 fields, 71 verbs, fatal=1"), std::string::npos) << r.Log;
     EXPECT_NE(r.Log.find("MGPipe: verify read of GetLineWidth (index 0, 0) differs from the live context"),
               std::string::npos)
         << r.Log;
-    const std::string expected = "Fatal{PipeVerifyDiffer, \"GetLineWidth@DrawArrays\", verb=" + std::to_string(serial) +
-                                 ", where=read}";
+    const std::string expected =
+        "Fatal{PipeVerifyDiffer, \"GetLineWidth@DrawArrays\", verb=" + std::to_string(serial) + ", where=read}";
     EXPECT_NE(r.Log.find(expected), std::string::npos) << "expected " << expected << " in\n" << r.Log;
     EXPECT_EQ(r.Log.find("where=entry"), std::string::npos) << r.Log;
 #endif
 }
 
-// The MOBILEGL_PIPE_VERIFY_CORRUPT parser through Features: the fill after the child arms it
-// logs both arming lines and the entry compare names the corrupted field at that fill's
-// serial, where=entry.
+// The MOBILEGL_PIPE_VERIFY_CORRUPT knob through the environment, where the lanes set it: the
+// fill after the child sets it logs both arming lines and the entry compare names the
+// corrupted field at that fill's serial, where=entry.
 TEST_F(PipeInputsTest, VerifyCorruptKnobNamesTheFieldAtEntry) {
 #if !MOBILEGL_PIPE_VERIFY
     GTEST_SKIP() << "verify not compiled in (MOBILEGL_PIPE_VERIFY=OFF)";
@@ -428,18 +428,19 @@ TEST_F(PipeInputsTest, VerifyCorruptKnobNamesTheFieldAtEntry) {
 #else
     ASSERT_FALSE(g_logPath.empty()) << "main() did not set MOBILEGL_LOG_FILE_PATH";
     MGPipeValidateForVerb(MGPipeVerb::Clear);
-    const Uint64 serial = gPipeInputs.FilledState().CurrentVerbSerial + 1;
+    const Uint64 serial = gPipeInputs->FilledState().CurrentVerbSerial + 1;
     const ChildResult r = RunInChild([] {
         MG_Config::Features.PipeVerify = true;
-        MG_Config::Features.PipeVerifyCorrupt = "GetRenderStateParameters";
+        ::setenv("MOBILEGL_PIPE_VERIFY_CORRUPT", "GetRenderStateParameters", 1);
         MGPipeValidateForVerb(MGPipeVerb::DrawArrays);
         ::_exit(3);
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
-    EXPECT_NE(r.Log.find("MGPipe: verify armed - 63 fields, 69 verbs, fatal=1"), std::string::npos) << r.Log;
+    EXPECT_NE(r.Log.find("MGPipe: verify armed - 63 fields, 71 verbs, fatal=1"), std::string::npos) << r.Log;
     EXPECT_NE(r.Log.find("MGPipe: verify corruption armed - GetRenderStateParameters"), std::string::npos) << r.Log;
-    const std::string expected = "Fatal{PipeVerifyDiffer, \"GetRenderStateParameters@DrawArrays\", verb=" +
-                                 std::to_string(serial) + ", where=entry}";
+    const std::string expected =
+        "Fatal{PipeVerifyDiffer, \"GetRenderStateParameters@DrawArrays\", verb=" + std::to_string(serial) +
+        ", where=entry}";
     EXPECT_NE(r.Log.find(expected), std::string::npos) << "expected " << expected << " in\n" << r.Log;
 #endif
 }
@@ -455,7 +456,7 @@ TEST_F(PipeInputsTest, BadVerifyCorruptKnobIsFatalNamingTheKnob) {
     ASSERT_FALSE(g_logPath.empty()) << "main() did not set MOBILEGL_LOG_FILE_PATH";
     const ChildResult r = RunInChild([] {
         MG_Config::Features.PipeVerify = true;
-        MG_Config::Features.PipeVerifyCorrupt = "NoSuchField";
+        ::setenv("MOBILEGL_PIPE_VERIFY_CORRUPT", "NoSuchField", 1);
         MGPipeValidateForVerb(MGPipeVerb::DrawArrays);
         ::_exit(3);
     });
@@ -481,24 +482,26 @@ TEST_F(PipeInputsTest, VerifyFatalOffLogsTheDivergenceAndContinues) {
 #else
     ASSERT_FALSE(g_logPath.empty()) << "main() did not set MOBILEGL_LOG_FILE_PATH";
     MGPipeValidateForVerb(MGPipeVerb::Clear);
-    const Uint64 serial = gPipeInputs.FilledState().CurrentVerbSerial + 1;
+    const Uint64 serial = gPipeInputs->FilledState().CurrentVerbSerial + 1;
     const ChildResult r = RunInChild([] {
         MG_Config::Features.PipeVerify = true;
         MG_Config::Features.PipeVerifyFatal = false;
-        MG_Config::Features.PipeVerifyCorrupt = "GetRenderStateParameters";
+        ::setenv("MOBILEGL_PIPE_VERIFY_CORRUPT", "GetRenderStateParameters", 1);
         MGPipeValidateForVerb(MGPipeVerb::DrawArrays);
         MGPipeValidateForVerb(MGPipeVerb::DrawElements);
         std::exit(0);
     });
     ASSERT_TRUE(ExitedWith(r, 0)) << DescribeStatus(r) << "\n" << r.Log;
-    EXPECT_NE(r.Log.find("MGPipe: verify armed - 63 fields, 69 verbs, fatal=0"), std::string::npos) << r.Log;
+    EXPECT_NE(r.Log.find("MGPipe: verify armed - 63 fields, 71 verbs, fatal=0"), std::string::npos) << r.Log;
     EXPECT_NE(r.Log.find("MGPipe: verify summary - 2 divergence(s) survived MOBILEGL_PIPE_VERIFY_FATAL=0"),
               std::string::npos)
         << r.Log;
-    const std::string first = "Fatal{PipeVerifyDiffer, \"GetRenderStateParameters@DrawArrays\", verb=" +
-                              std::to_string(serial) + ", where=entry}";
-    const std::string second = "Fatal{PipeVerifyDiffer, \"GetRenderStateParameters@DrawElements\", verb=" +
-                               std::to_string(serial + 1) + ", where=entry}";
+    const std::string first =
+        "Fatal{PipeVerifyDiffer, \"GetRenderStateParameters@DrawArrays\", verb=" + std::to_string(serial) +
+        ", where=entry}";
+    const std::string second =
+        "Fatal{PipeVerifyDiffer, \"GetRenderStateParameters@DrawElements\", verb=" + std::to_string(serial + 1) +
+        ", where=entry}";
     EXPECT_NE(r.Log.find(first), std::string::npos) << "expected " << first << " in\n" << r.Log;
     EXPECT_NE(r.Log.find(second), std::string::npos) << "expected " << second << " in\n" << r.Log;
 #endif
@@ -520,8 +523,8 @@ TEST_F(PipeInputsTest, EveryVerbFillsItsClassAndNothingElse) {
                 << kMGPipeInputFieldNames[f] << " after " << kMGPipeVerbNames[v];
         }
     }
-    EXPECT_EQ(gPipeInputs.ContextIdentity(), static_cast<const void*>(MG_State::pGLContext.get()));
-    EXPECT_TRUE(gPipeInputs.IsLive());
+    EXPECT_EQ(gPipeInputs->ContextIdentity(), static_cast<const void*>(MG_State::pGLContext.get()));
+    EXPECT_TRUE(gPipeInputs->IsLive());
 #endif
 }
 
@@ -534,18 +537,18 @@ TEST_F(PipeInputsTest, EveryVerbFillsItsClassAndNothingElse) {
 TEST_F(PipeInputsTest, AFrontendMutationInsideAVerbRefreshesThePushedField) {
     auto& ctx = *MG_State::pGLContext;
     MGPipeValidateForVerb(MGPipeVerb::DrawArrays);
-    ASSERT_EQ(gPipeInputs.GetSamplingResolutionGeneration(), ctx.GetSamplingResolutionGeneration());
-    ASSERT_EQ(gPipeInputs.GetTextureBindGeneration(), ctx.GetTextureBindGeneration());
-    ASSERT_EQ(gPipeInputs.GetMaxTouchedTextureUnit(), ctx.GetMaxTouchedTextureUnit());
+    ASSERT_EQ(gPipeInputs->GetSamplingResolutionGeneration(), ctx.GetSamplingResolutionGeneration());
+    ASSERT_EQ(gPipeInputs->GetTextureBindGeneration(), ctx.GetTextureBindGeneration());
+    ASSERT_EQ(gPipeInputs->GetMaxTouchedTextureUnit(), ctx.GetMaxTouchedTextureUnit());
 
     // What UniformManager's fallback path does mid-draw: change a sampler object's filter,
     // which bumps the context-wide sampling-resolution generation (SamplerObject.cpp).
     const Uint64 samplingBefore = ctx.GetSamplingResolutionGeneration();
     auto sampler = MakeShared<MG_State::GLState::SamplerObject>(0u);
     sampler->SetMinFilter(sampler->GetMinFilter() == SamplerFilterMode::Nearest ? SamplerFilterMode::Linear
-                                                                               : SamplerFilterMode::Nearest);
+                                                                                : SamplerFilterMode::Nearest);
     ASSERT_NE(ctx.GetSamplingResolutionGeneration(), samplingBefore) << "the mutation did not move the counter";
-    EXPECT_EQ(gPipeInputs.GetSamplingResolutionGeneration(), ctx.GetSamplingResolutionGeneration());
+    EXPECT_EQ(gPipeInputs->GetSamplingResolutionGeneration(), ctx.GetSamplingResolutionGeneration());
 
     // And a bind reached from inside a verb moves both the bind generation and the
     // high-water mark of touched units (TextureState::NoteUnitTouched).
@@ -554,8 +557,8 @@ TEST_F(PipeInputsTest, AFrontendMutationInsideAVerbRefreshesThePushedField) {
     ctx.NoteTextureUnitTouched(unit);
     ASSERT_NE(ctx.GetTextureBindGeneration(), bindBefore) << "the bind did not move the counter";
     ASSERT_EQ(ctx.GetMaxTouchedTextureUnit(), unit);
-    EXPECT_EQ(gPipeInputs.GetTextureBindGeneration(), ctx.GetTextureBindGeneration());
-    EXPECT_EQ(gPipeInputs.GetMaxTouchedTextureUnit(), ctx.GetMaxTouchedTextureUnit());
+    EXPECT_EQ(gPipeInputs->GetTextureBindGeneration(), ctx.GetTextureBindGeneration());
+    EXPECT_EQ(gPipeInputs->GetMaxTouchedTextureUnit(), ctx.GetMaxTouchedTextureUnit());
 }
 
 // The notice refreshes the VALUE and never the stamp: a field this verb withheld the stamp
@@ -566,8 +569,7 @@ TEST_F(PipeInputsTest, TheMutationNoticeRefreshesTheValueButNotTheStamp) {
     GTEST_SKIP() << "poison not compiled in (MOBILEGL_PIPE_POISON=0)";
 #else
     auto& ctx = *MG_State::pGLContext;
-    MGPipeSetPoisonOmission("DrawArrays", "GetSamplingResolutionGeneration");
-    MGPipeValidateForVerb(MGPipeVerb::DrawArrays);
+    FillWithholdingTheStamp(MGPipeVerb::DrawArrays, MGPipeInputField::GetSamplingResolutionGeneration);
     ASSERT_FALSE(Fresh(MGPipeInputField::GetSamplingResolutionGeneration));
     ctx.BumpSamplingResolutionGeneration();
     EXPECT_FALSE(Fresh(MGPipeInputField::GetSamplingResolutionGeneration))
@@ -575,7 +577,6 @@ TEST_F(PipeInputsTest, TheMutationNoticeRefreshesTheValueButNotTheStamp) {
 
     // FenceSync is a kQuery verb: its mask holds no texture field at all, so the notice must
     // leave the generation unfilled and a read of it Fatal{UnmigratedPipeInput}.
-    MGPipeSetPoisonOmission(nullptr, nullptr);
     MGPipeValidateForVerb(MGPipeVerb::FenceSync);
     ASSERT_FALSE(Fresh(MGPipeInputField::GetSamplingResolutionGeneration));
     ctx.BumpSamplingResolutionGeneration();
@@ -600,7 +601,7 @@ TEST_F(PipeInputsTest, AFrontendMutationInsideAVerbDoesNotDivergeAtRead) {
     const ChildResult r = RunInChild([] {
         MG_Config::Features.PipeVerify = true;
         MGPipeValidateForVerb(MGPipeVerb::DrawArrays);
-        (void)gPipeInputs.GetSamplingResolutionGeneration(); // boundary == live: completes
+        (void)gPipeInputs->GetSamplingResolutionGeneration(); // boundary == live: completes
         auto& ctx = *MG_State::pGLContext;
         const Uint64 before = ctx.GetSamplingResolutionGeneration();
         auto sampler = MakeShared<MG_State::GLState::SamplerObject>(0u);
@@ -609,10 +610,10 @@ TEST_F(PipeInputsTest, AFrontendMutationInsideAVerbDoesNotDivergeAtRead) {
         if (ctx.GetSamplingResolutionGeneration() == before) {
             ::_exit(7); // the mutation did not take: the case would pass for the wrong reason
         }
-        (void)gPipeInputs.GetSamplingResolutionGeneration(); // Fatal{PipeVerifyDiffer} without the notice
+        (void)gPipeInputs->GetSamplingResolutionGeneration(); // Fatal{PipeVerifyDiffer} without the notice
         ctx.NoteTextureUnitTouched(ctx.GetMaxTouchedTextureUnit() + 1);
-        (void)gPipeInputs.GetTextureBindGeneration();
-        (void)gPipeInputs.GetMaxTouchedTextureUnit();
+        (void)gPipeInputs->GetTextureBindGeneration();
+        (void)gPipeInputs->GetMaxTouchedTextureUnit();
     });
     ASSERT_TRUE(ExitedWith(r, 0)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_NE(r.Log.find("MGPipe: verify armed"), std::string::npos) << r.Log;
@@ -620,8 +621,6 @@ TEST_F(PipeInputsTest, AFrontendMutationInsideAVerbDoesNotDivergeAtRead) {
     EXPECT_EQ(r.Log.find("PipeVerifyDiffer"), std::string::npos) << r.Log;
 #endif
 }
-
-#endif // MOBILEGL_PIPE_PUSH
 
 int main(int argc, char** argv) {
     // Before anything logs: MG_Util::Debug::InitFile() reads the variable once, on the first

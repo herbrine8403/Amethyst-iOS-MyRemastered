@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+# MobileGL - scripts/ci/fatal_census.py
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Licensed under the GNU Lesser General Public License v3.0:
+#   https://www.gnu.org/licenses/gpl-3.0.txt
+#   https://www.gnu.org/licenses/lgpl-3.0.txt
+# SPDX-License-Identifier: LGPL-3.0-only
+# End of Source File Header
+
 """The Fatal census gate (CONTRACT-P6 5.2, exit gate S7; perimeter widened by P7 wave 0).
 
 WHAT IT REFUSES: a `std::abort()` inside the SPLIT SERVER IMAGE that carries no family word, a
@@ -33,7 +41,7 @@ and integration harnesses drive the library rather than being it.
 THE SITES OF THE WIDENED PERIMETER, TRIAGED. The widening found 83; the same package routed
 five of them through Session::Fail and added one funnel of its own, so the floor the baseline
 records is 79 over 20 files. The triage is the argument for why the gate can be green with
-seventy-nine deaths inside it. The ENFORCEABLE artefact is the baseline's per-file map - this
+seventy-nine deaths inside it. The ENFORCEABLE artifact is the baseline's per-file map - this
 prose is why that map reads the way it does.
 
   (i)   INSIDE A SANCTIONED FUNNEL - 5 sites, and the only ones allowed to carry no marker. The
@@ -50,7 +58,7 @@ prose is why that map reads the way it does.
         They carry their family word today, which is the point of widening the perimeter: the
         census can SEE them now, and the ratchet makes retiring one visible.
   (iii) NAMED, BUT NOT SESSION-SCOPED - Init.cpp's ConsumerMaskLie pair, MagmaPipeArms.h's and
-        Managers.cpp's PipeLegacyMemosDisabled, DirectGLES.cpp:227's UnnamedIdentity,
+        Managers.cpp's PipeLegacyMemosDisabled, DirectGLES.cpp's former UnnamedIdentity,
         PipeFill.cpp's PipeVerify knob parser. Startup and role self-checks that predate the
         split: they die BEFORE a session exists, so routing them through SessionFail would
         publish a SessionFault to a peer that has not connected. They are named, which is what
@@ -58,7 +66,7 @@ prose is why that map reads the way it does.
 
 WHAT THE SAME PACKAGE RETIRED, so the numbers above can be checked: StagedShadow.h:115 and
 StagedTextureStore.h:344 now call SessionFail, and the three Magma wire funnels
-(WireFramebuffer.inc, UniformManager.cpp, WireDraw.inc) - through which all fifteen `@P7`
+(WireFramebuffer.cpp, UniformManager.cpp, WireDraw.cpp) - through which all fifteen `@P7`
 refusals die - go through MG_Pipe's MGPipeSessionFail seam. Those fifteen are now visible to
 every consumer of the funnel: a SessionFault frame for the peer, a SessionFaultCount() for exit
 gate S8, and a family word that FatalFamilies.def projects.
@@ -110,7 +118,8 @@ EXCLUDED_PARTS = ("MG_Test", "MG_Benchmark", "MG_IntegrationTest")
 SOURCE_SUFFIXES = (".cpp", ".h", ".inc")
 
 BASELINE = Path(__file__).with_name("fatal_census_baseline.json")
-FAMILIES_DEF = ROOT / "MobileGL" / "MG_Remote" / "FatalFamilies.def"
+# P13 W5: the vocabulary moved to MG_Pipe so the record arm can name its deaths without MG_Remote.
+FAMILIES_DEF = ROOT / "MobileGL" / "MG_Pipe" / "FatalFamilies.def"
 PROTOCOL_FBS = ROOT / "MobileGL" / "MG_Remote" / "Protocol" / "protocol.fbs"
 
 # The funnel's own files. WireLog.cpp's abort is reached only through WireLogFatal, and rule 2
@@ -125,6 +134,9 @@ FUNNEL_FILES = {
     # call, so it is exempt from both rules for the same reason WireLog is.
     "MobileGL/MG_Remote/FatalFunnel.cpp",
     "MobileGL/MG_Remote/FatalFunnel.h",
+    # P13 W5: the seam header declares MGPipeRecordFail / MGPipeRecordLatch; it has no abort and no
+    # call, and its declarations would otherwise read as calls with no family word.
+    "MobileGL/MG_Pipe/PipeSessionFail.h",
 }
 
 # THE ALLOW-LIST FOR FUNNELS THAT DO NOT GET A WHOLE FILE TO THEMSELVES (P7 wave 0). An unmarked
@@ -141,6 +153,10 @@ FUNNEL_SITES = {
          "the no-hook default of the backend session-fail seam (MG_Pipe/PipeSessionFail.h): the "
          "line it logs is the CALLER's, family word and all, and with MG_Remote's hook installed "
          "this abort is never reached at all"),
+        ("[[noreturn]] void RecordDeath(",
+         "P13 W5: the no-hook default of the record arm's fail seam (MGPipeRecordFail / "
+         "MGPipeRecordLatch): the line is the CALLER's, family word and all, and wherever MG_Remote "
+         "is linked FatalFunnel.cpp's static registration sends it through SessionFail instead"),
     ),
     "MobileGL/MG_Pipe/generated/PipeWire.inc": (
         ("MGPipeWireProtocolFatal",
@@ -180,21 +196,43 @@ SESSION_FAIL_CALL = re.compile(r"(?<![A-Za-z0-9_])SessionFail\s*\(")
 # word to FatalFamilies.def. Without this, converting a site from SessionFail to SessionLatch
 # would quietly take it out of the census.
 SESSION_LATCH_CALL = re.compile(r"(?<![A-Za-z0-9_])SessionLatch\s*\(")
+# P13 W5: the record arm's twins (MG_Pipe/PipeSessionFail.h), which reach SessionFail / SessionLatch
+# through FatalFunnel.cpp's registration and die alone without it - held to the same rule. A
+# definition (`void MGPipeRecordFail(` / `bool MGPipeRecordLatch(`) is not a call.
+RECORD_FAIL_CALL = re.compile(r"(?<![A-Za-z0-9_])(?<!void )(?<!bool )MGPipeRecord(?:Fail|Latch)\s*\(")
 FAMILY_ROW = re.compile(r"^\s*X\(([A-Za-z][A-Za-z0-9]*)\s*,", re.MULTILINE)
 REFUSE_ENUM = re.compile(r"enum\s+RefuseCode\s*:[^{]*\{(.*?)\}", re.DOTALL)
 ENUM_VALUE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9]*)\s*=", re.MULTILINE)
 
-# Two client-side declines that borrow the Refuse vocabulary for a refusal that never becomes a
+# Local declines that borrow the Refuse vocabulary for a refusal that never becomes a
 # wire Refuse frame, so no peer ever reads the word and no RefuseCode can carry it. Listed rather
 # than renamed: inventing enumerators for them would move `wireFingerprint`, which is a protocol
 # change and not a wave-0 instrument's to make. Recorded for the integrator.
 LOCAL_REFUSAL_WORDS = {
     "ProtocolMismatch":
-        "ClientSession.cpp:700/:718 - the CLIENT refusing a control/data transport pair locally, "
+        "ClientSession.cpp's StartSpawned - the CLIENT refusing a control/data transport pair locally, "
         "before any Hello is sent; there is no peer to send a Refuse frame to",
     "InitialCapsSnapshot":
-        "ClientSession.cpp:1292/:1302 - the CLIENT refusing a Welcome that carried no initial "
+        "ClientSession.cpp's FinishStartup - the CLIENT refusing a Welcome that carried no initial "
         "capabilities; the handshake has already been answered, so the decline is local",
+    "AdoptTierOnStream":
+        "Transport/AdoptTier.cpp (P11 A1) - either side refusing its OWN MOBILEGL_IPC_ADOPT_TIER=0/1 "
+        "on a stream data plane and running T2; the session goes on, so no Refuse frame is sent",
+    "AdoptTierClosed":
+        "Transport/AdoptTier.cpp (P11 B2) - the CLIENT refusing its own MOBILEGL_IPC_ADOPT_TIER=1 (T1 "
+        "was closed, ID-P11-1) and asking T2; the session goes on, so no Refuse frame is sent",
+    "AdoptT0Unavailable":
+        "ServerSession.cpp / ClientSession.cpp (P11 B2) - a session that asked T0 and cannot run it "
+        "(the server's allow switch, no AHardwareBuffer, a failed POST, no kCapAdoptT0) runs T2; one "
+        "line on each side, and the session goes on",
+    "AdoptT0NoStore":
+        "ServerSession.cpp / ClientSession.cpp (P11 B2) - one T0 map_persistent answered DECLINED "
+        "because its store never reached the server (the Offer's bounded wait, or no hop socket on "
+        "the client); that store runs T2 and the session goes on",
+    "Recover":
+        "ClientSession.cpp RecoverAfterDeviceLoss - the CLIENT declining to dial a fresh session after "
+        "a device loss (MOBILEGL_IPC_RECOVER=0, or a transport it cannot redial); the lost session is "
+        "already gone, so there is no peer to send a Refuse frame to",
 }
 
 
@@ -292,7 +330,7 @@ def unnamed_funnel_call_lines(lines):
     found = []
     for index, line in enumerate(lines):
         if not (WIRE_LOG_FATAL_CALL.search(line) or SESSION_FAIL_CALL.search(line) or
-                SESSION_LATCH_CALL.search(line)):
+                SESSION_LATCH_CALL.search(line) or RECORD_FAIL_CALL.search(line)):
             continue
         window = "\n".join(lines[index:index + kMarkerWindow])
         if not MARKER.search(window):
@@ -313,6 +351,11 @@ SELF_TEST_CASES = (
     ('WireLogFatal("MGPipe: no family word");', 1),
     ('MGPipeSessionLatch(family, format);', 0),
     ('MGPipeSessionFail(family, format);', 0),
+    ('MGPipeRecordFail(MGFatalFamily::ProtocolCorruption, "MGPipe: no family word");', 1),
+    ('MGPipeRecordLatch(MGFatalFamily::ProtocolCorruption, "MGPipe: no family word %d", x);', 1),
+    ('MGPipeRecordFail(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \\"w\\"}");', 0),
+    ('void MGPipeRecordFail(MGFatalFamily family, const char* fmt, ...) {', 0),
+    ('bool MGPipeRecordLatch(MGFatalFamily family, const char* fmt, ...) {', 0),
 )
 
 
@@ -467,7 +510,7 @@ def main():
     rowless = sorted(set(result["families"]) - declared_families())
     if rowless:
         failures.append(
-            "family word(s) with no row in MG_Remote/FatalFamilies.def: " + ", ".join(rowless) +
+            "family word(s) with no row in MG_Pipe/FatalFamilies.def: " + ", ".join(rowless) +
             ". A row is the family's projection onto the seven-value wire FatalCode (5.2's D2 "
             "ruling); a word with no row tells the peer nothing, and FatalCodeForFamily cannot "
             "compile a call that names it.")

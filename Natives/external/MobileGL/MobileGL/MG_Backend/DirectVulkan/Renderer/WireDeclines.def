@@ -58,7 +58,7 @@ MGL_WIRE_DECLINE(CurrentAttributePayload)
 MGL_WIRE_DECLINE(CurrentAttributeUpload)
 MGL_WIRE_DECLINE(BeginRenderPass)
 
-// ---- DispatchWireCompute ----------------------------------------------------------------
+// ---- DispatchWireCompute (and DispatchWireComputeIndirect, P8-SV) -------------------------
 MGL_WIRE_DECLINE(ComputeProgramLinkOrSpirv)
 MGL_WIRE_DECLINE(ComputeTextureResourcesUnprepared)
 MGL_WIRE_DECLINE(ComputePipelineUnavailable)
@@ -104,3 +104,33 @@ MGL_WIRE_DECLINE(ShapeCreateImageFailed)
 // Appended by the B3 review round: the preserve-copy arm of a reallocation was the one exit in
 // SyncWireTextureShape still leaving no trace at all.
 MGL_WIRE_DECLINE(ShapePreserveCopyFailed)
+
+// ---- VulkanRenderer::GenerateWireMipmap (P8-F) -----------------------------------------
+// `mipmap-shader-format-or-shape` was a Fatal on this arm and a decline on the monolith arm; it
+// is the monolith's decline now. Counted once per refused glGenerateMipmap, whose chain is left
+// as it was.
+MGL_WIRE_DECLINE(MipmapShaderFormatOrShape)
+
+// ---- VulkanRenderer::DrawWireIndirectNative (P8-D), in statement order -----------------------
+MGL_WIRE_DECLINE(IndirectBufferUnbound)
+MGL_WIRE_DECLINE(IndirectCommandRange)
+MGL_WIRE_DECLINE(IndirectCountRange)
+MGL_WIRE_DECLINE(IndirectIndexStore)
+
+// ---- P8-SV -------------------------------------------------------------------------------
+// VulkanRenderer::GenerateWireMipmap: a combined depth/stencil (or stencil-only) chain, which no
+// arm generates (CONTRACT-P7 §3.2). It logged but was never counted, so MGWIRE-DECLINES could
+// not see it. Counted once per refused glGenerateMipmap, whose chain is left as it was.
+MGL_WIRE_DECLINE(MipmapDepthStencilAspect)
+// VulkanRenderer::DispatchWireComputeIndirect, in statement order: the dispatch-indirect store
+// is missing, or the three group-count words lie outside it or are misaligned.
+MGL_WIRE_DECLINE(DispatchIndirectBufferUnbound)
+MGL_WIRE_DECLINE(DispatchIndirectRange)
+
+// ---- ProgramFactory::ScreenModuleForDriver ------------------------------------------------
+// One of the bound program's final modules fails SPIR-V validation, so no shader module of it was
+// created (VkProgramObject::invalidSpirvDeclined): SetupWireDraw refuses the draw, and the two
+// dispatch arms the dispatch. A driver handed the module could fault the GPU into device loss.
+// MOBILEGL_MAGMA_ALLOW_INVALID_SPIRV=1 builds the module anyway, and then neither row moves.
+MGL_WIRE_DECLINE(ProgramInvalidSpirv)
+MGL_WIRE_DECLINE(ComputeProgramInvalidSpirv)

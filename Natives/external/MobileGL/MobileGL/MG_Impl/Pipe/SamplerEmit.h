@@ -9,35 +9,14 @@
 #pragma once
 #include <Includes.h>
 
-// The CLIENT side of P4a's sampler family: the content-addressed sampler CSO cache, the
-// identity-addressed sampler view per texture object, and the two unit sets
-// set_sampler_views and bind_sampler_states. The third unit set, set_shader_images, is
-// ImageEmit.h's - the same subsystem bit, a different resolution.
-//
-// TWO THINGS THIS FILE OWNS THAT ARE EASY TO GET WRONG, both stated where the body will go:
-//   * SamplerParameters is 100 bytes with THREE BYTES OF TRAILING PADDING, so the CSO cache
-//     hashes and memcmp-confirms over a ZERO-INITIALISED canonical copy built field by field,
-//     never over the object's own bytes. Without that the 256-entry cache's hit rate is zero
-//     and nobody notices, because the pixels are right.
-//   * every emission goes through a VERSION-FIRST SKIP before it hashes anything: the sampler
-//     view latches (params version, shape version) per handle, and the two sets latch their
-//     SetHashSuppressor slots. A 192-entry walk per verb without a latch is not affordable.
-//
-// THIS FILE IS CREATED BY THE CONTRACT COMMIT AND FILLED BY THE PACKAGE THAT OWNS IT - see
-// FramebufferEmit.h for why, in full. kMGPipeWiredSamplerSubsystem below covers this file AND
-// ImageEmit.h: the three unit sets, the sampler CSO and the sampler view are ONE family and
-// one subsystem bit, because an operator switching samplers off has to get the whole family's
-// legacy arm rather than two thirds of it.
-//
-// WHAT THIS FILE IS THE CLIENT HALF OF, named so a reader can check it against the oracle:
-// DirectGLES' ResolveAndBindUnitTextures (the per-unit sampler-view resolution),
-// BindCurrentUnitSamplers (the per-unit sampler-object walk) and the program pass' sampler
-// override. TWO BACKEND POST-PROCESSINGS DELIBERATELY STAY ON THE SERVER and act on the
-// RESOLVED set: Espryt's raw-depth-fetch sampler substitution and Magma's feedback-loop
-// detection. Neither is reproduced here and neither may be.
-//
-// HEADER-ONLY, for the ownership reason Tracker.h and ResourceTracker.h both state.
-#if MOBILEGL_PIPE_PUSH
+// Client side of the sampler family: the content-addressed sampler CSO cache, one sampler view
+// per texture object (addressed by identity), and the unit sets set_sampler_views and
+// bind_sampler_states. set_shader_images is ImageEmit.h's, under the same subsystem bit.
+// It is the client half of DirectGLES' ResolveAndBindUnitTextures, BindCurrentUnitSamplers
+// and the program pass' sampler override (ARCHITECTURE.md §5.5). Espryt's raw-depth-fetch
+// sampler substitution and Magma's feedback-loop detection act on the resolved set and stay on
+// the server. Every emitter checks version latches before hashing anything.
+#include <MG_Impl/EGLImpl/EGLImpl.h>
 #include <MG_Impl/Pipe/SetHashSuppressor.h>
 #include <MG_Impl/Pipe/SlotAllocator.h>
 #include <MG_Impl/Pipe/Tracker.h>
@@ -59,60 +38,23 @@
 
 namespace MobileGL::MG_Pipe {
 
-    // WIRED. The sampler CSO, the sampler view and all three unit sets - set_shader_images
-    // included, whose emitter lives in ImageEmit.h - have bodies, so this file's family
-    // contributes its bit to kMGPipeWiredSubsystems. ONE bit for the whole family, because an
-    // operator switching samplers off has to get the whole family's legacy arm rather than two
-    // thirds of it.
-    //
-    // WHAT THE BIT DOES, and it really is a gate - c0b changed this and the note that used to
-    // say the opposite was true only against the contract commit. The validate point's
-    // `wants()` (PipeFill.cpp) now asks FOUR things: the bit maps to a subsystem, the
-    // operator's MOBILEGL_PIPE_PUSH mask carries it, `kMGPipeWiredSubsystems` carries it -
-    // i.e. this constant is non-zero - and the dirty bit fired. The birth hooks' own gate
-    // (`FamilyIsLive`) is the same pair one level in, so the client paths and the validate
-    // point cannot disagree. So an emitter with a body and this constant still 0 is called by
-    // nothing and emits nothing, and flipping the constant is what switches the family on.
-    //
-    // IT IS ALSO A COMPILE-TIME CONTRACT. While it is non-zero, PipeFill.cpp's `if constexpr`
-    // seam instantiates the forward to this family's entry points - EmitSamplerCso and
-    // EmitSamplerView below - so a missing or misspelled one is a build error in this file's
-    // own commit rather than a surprise at the merge.
-    //
-    // The A/B that switches this family off at RUNTIME is still the mask; this constant is
-    // what a build declares it emits for, and it feeds EmittedCallSuppliesTheWholeField's
-    // guard. ONE bit for the whole family, for the reason above.
+    // The subsystem bit this build emits for, covering the sampler CSO, the sampler view and all
+    // three unit sets (set_shader_images in ImageEmit.h included): one bit, so switching samplers
+    // off returns the whole family to the legacy path. PipeFill.cpp ORs it into
+    // kMGPipeWiredSubsystems, which the validate point's `wants()` tests; the birth hooks'
+    // FamilyIsLive tests this constant. While it is non-zero the ForwardWhenWired seam calls
+    // EmitSamplerCso / EmitSamplerView, so a misspelled entry point fails to build. The runtime
+    // switch is the MOBILEGL_PIPE_PUSH mask. Set it together with kMGPipeWiredTextureSubsystem.
     inline constexpr Uint64 kMGPipeWiredSamplerSubsystem = kMGPipeSubsystemSamplers;
 
-    // ---------------------------------------------------------------------------------
-    // D-F1: the canonical SamplerParameters copy, and why it is not a memcpy
-    // ---------------------------------------------------------------------------------
-    //
-    // sizeof(SamplerParameters) == 100 and its members occupy 97 of those bytes: six 4-byte
-    // enums, four Floats, two more 4-byte enums, three 16-byte colour vectors and the one-byte
-    // borderColorForm. Bytes 97, 98 and 99 are PADDING and no writer ever touches them.
-    //
-    // A cache that hashed or memcmp'd the object's own bytes would therefore read
-    // uninitialised memory. In practice SamplerObject value-initialises its member and never
-    // rewrites it, so in practice those bytes are stable - and "in practice" is not a
-    // contract. The whole point of a content-addressed cache is that a false MISS mints a
-    // fresh CSO per call: a 256-entry cache with a hit rate of zero, on a path nobody looks
-    // at, because the pixels are right either way.
-    //
-    // So every hash and every confirm runs over a copy that is memset to zero FIRST and then
-    // assigned field by field, which makes the padding deterministically zero on both sides of
-    // the comparison. The field list is MGP_FIELDS_SamplerParameters', in its order, and the
-    // verify build compares the same sixteen fields one at a time - without that
-    // PipeFields.def row the blob would be compared as bytes and G4 would be a coin flip.
-    //
-    // ONE COPY PER MINT ATTEMPT, never per draw: the version-first skip in the two emitters
-    // below decides whether to come here at all.
-    // THE PRIMITIVE TAKES AN OUT-PARAMETER, and that is not a style preference either. A
-    // returned SamplerParameters is copied, and a copy of a trivially copyable type leaves the
-    // padding UNSPECIFIED - so a canonicaliser that returned by value would hand its caller a
-    // value whose three trailing bytes are whatever the copy left there, which is the very
-    // thing this function exists to make deterministic. Every producer of canonical bytes in
-    // this file, and every consumer that stores them, goes through this and through memcpy.
+    // ---- Canonical SamplerParameters copy ----
+    // SamplerParameters is 100 bytes with 3 bytes of trailing padding no writer touches, so the
+    // CSO cache never hashes or compares an object's own bytes: a padding mismatch is a silent
+    // false miss (correct pixels, a fresh CSO per call). The copy is memset to zero, then
+    // assigned field by field in MGP_FIELDS_SamplerParameters' order. It is an out-parameter
+    // because returning by value copies and leaves the padding unspecified; canonical bytes are
+    // stored only with memcpy. It runs once per mint attempt; the emitters' version checks keep
+    // it off the per-draw path.
     inline void MGPipeCanonicaliseSamplerParameters(const SamplerParameters& src, SamplerParameters& canon) {
         static_assert(std::is_trivially_copyable_v<SamplerParameters>,
                       "the canonical copy is memset and then assigned field by field");
@@ -132,7 +74,7 @@ namespace MobileGL::MG_Pipe {
         canon.borderColor = src.borderColor;
         canon.borderColorI = src.borderColorI;
         canon.borderColorUI = src.borderColorUI;
-        // ALL FOUR BORDER-COLOUR MEMBERS CROSS, the form included. All three representations
+        // ALL FOUR BORDER-COLOR MEMBERS CROSS, the form included. All three representations
         // are always numerically populated, so the value alone cannot say which driver entry
         // point applies (glSamplerParameterIiv vs fv, or which VkBorderColor family), and both
         // of Espryt's redundancy filters compare all four. Dropping this one line is G7's
@@ -151,73 +93,51 @@ namespace MobileGL::MG_Pipe {
         return MGPipeHashSamplerParameters(canon);
     }
 
-    // ---------------------------------------------------------------------------------
-    // D-F1: the content-addressed sampler CSO cache, capacity 256
-    // ---------------------------------------------------------------------------------
-    //
-    // Unlike P3a's vertex-elements CSO, content addressing is RIGHT here: a SamplerObject is a
-    // pure 100-byte value with no driver-side per-object binding state, two identical samplers
-    // can share one CSO with no extra work on either side, and Espryt's BackendSamplerObject
-    // is a driver name plus a parameter shadow - nothing a second frontend object would have
-    // to re-establish.
-    //
-    // THE LOOKUP IS CsoCache.h's, one for one: hash, probe, and CONFIRM WITH A MEMCMP before
-    // reusing a handle, because a bare 64-bit equality would alias two different sampler
-    // states onto one CSO and that is silent wrong filtering with no gate that can see it.
-    //
-    // WHAT KEEPS A LIVE HANDLE OUT OF THE LRU's REACH IS A REFERENCE COUNT, not the capacity
-    // (ID-17). The capacity argument - "one pass acquires at most kMGPipeMaxTextureUnits == 192
-    // CSOs and touches every one of them, so LRU can only evict an entry from an EARLIER pass"
-    // - closes the INTRA-PASS case only, and the case that matters is the other one: a
-    // MGPTextureParams record published in an earlier pass names its texture's BuiltinSampler
-    // for as long as that texture's parameters do not move, the applier deliberately does not
-    // resolve that handle, and an eviction is not a parameter change, so nothing re-emits and
-    // nobody refuses. With more than 256 distinct live sampler values - a CTS sampler sweep, a
-    // scene with many filter/wrap/border combinations - the rarely-touched built-in samplers
-    // are the FIRST victims.
-    //
-    // So every Acquire takes a REFERENCE and Release drops one; LRU considers only entries
-    // whose count is 0; and when every entry is pinned the cache MINTS BEYOND CAPACITY and
-    // counts it (Counters::OverCapacityMints). Growing is the safe direction - a slot too many
-    // costs memory, a handle pulled out from under a live record costs correctness - and the
-    // count is a recorded number rather than a gate, so a workload that pins more than 256
-    // values is visible instead of being wrong.
-    //
-    // WHO HOLDS A REFERENCE: package B's EmitTextureParams for a texture's built-in sampler
-    // (released when the texture dies or when a parameter change makes it re-acquire), and
-    // this file's own bind_sampler_states for every CSO a unit is currently bound to. Anything
-    // that acquires a handle it will still name after it returns must hold one.
-    //
-    // THE CAPACITY ITSELF IS STILL A SIZING BOUND worth asserting: a cache that could not hold
-    // one whole emission pass would over-capacity-mint on every single pass, which is a
-    // silently unbounded cache rather than a 256-entry one.
-    //
-    // THE SLOT IS ALLOCATED WITHOUT A LIFETIME ID, deliberately: a content-addressed CSO
-    // belongs to a VALUE and not to a frontend object, so ~SamplerObject must not free it -
-    // another live SamplerObject may hold the same value. MGPipeEmitSamplerCsoDestroyAndFree
-    // resolves nothing for such an id and correctly frees nothing; the only death path for
-    // these slots is the LRU eviction below, which is client-side and therefore
-    // backend-neutral on day one.
-    //
-    // PACKAGE D MUST BE TOLD, and it is the one consequence of that choice that reaches the
-    // server: NotifyStateObjectDestroyed(SamplerCso, lifetimeId) arrives from ~SamplerObject
-    // with NO HANDLE BEHIND IT, every time. A backend must NOT key a sampler twin on a
-    // SamplerObject's lifetime id. The twin's life is create_sampler_state -> the LRU's
-    // delete_sampler_state and nothing else.
+    // ---- Content-addressed sampler CSO cache ----
+    // A SamplerObject is a pure value with no per-object driver binding state, so equal samplers
+    // share one CSO. Lookup is CsoCache.h's: hash, probe, then memcmp before reusing a handle.
+    // Eviction safety comes from reference counts, not capacity: LRU evicts only unreferenced
+    // entries and the cache mints past capacity when all are pinned. Slots carry no lifetime id,
+    // so ~SamplerObject frees nothing and a backend must not key a sampler twin on a
+    // SamplerObject's lifetime id. Holders and the full rule: ARCHITECTURE.md §2.3.1.
     inline constexpr SizeT kMGPipeSamplerCsoCacheCapacity = 256;
     static_assert(kMGPipeSamplerCsoCacheCapacity > kMGPipeMaxTextureUnits,
                   "a cache that cannot hold one whole emission pass would mint over capacity on "
                   "every pass; correctness against eviction is the reference count, not this bound");
 
+    // P14 (docs/Disaggregated/design/11-state-ownership.md): THE SHARE GROUP A RECORD EMITTED NOW
+    // LANDS IN. The server files object records - create_sampler_state's among them - per
+    // {session, share group}, under the context the stream is bound to. That is the stream's own
+    // answer and not the calling thread's: a GL entry point rebinds to the caller first
+    // (GLStreamScope), but an EGL operation does not, and eglCreateContext's birth hooks mint.
+    // Without a stream (a monolith, a unit case) the caller's GLContext is the answer. Group
+    // tokens are minted once and never reused (EGLState::CreateContext), which is what makes them
+    // usable as an identity; 0 is "no EGL context", the server's "no context" applier.
+    inline Uint64 MGPipeCurrentShareGroupToken() {
+#if MOBILEGL_BUILD_DISAGGREGATED
+        Uint64 bound = 0;
+        if (MG_Impl::EGLImpl::StreamBoundShareGroupToken(&bound)) return bound;
+#endif
+        const auto& context = MG_State::pGLContext;
+        if (!context) return 0;
+        const auto& group = context->GetShareGroup();
+        return group ? group->GetToken() : 0;
+    }
+
+    // How many share groups one entry remembers having published into. Forgetting one is always
+    // safe - the next Acquire there re-issues the create on the same handle, which the applier
+    // takes as a serial bump - so this bounds memory, not correctness.
+    inline constexpr SizeT kMGPipeSamplerCsoPublishedGroups = 8;
+
     class MGPipeSamplerCsoCache {
     public:
         struct Counters {
-            Uint64 Mints = 0;       // create_sampler_state emissions
+            Uint64 Mints = 0; // create_sampler_state emissions
             Uint64 Acquisitions = 0;
-            Uint64 Hits = 0;        // a probe that found a live entry and passed the memcmp
-            Uint64 Collisions = 0;  // a hash hit the memcmp REJECTED - the reason it exists
-            Uint64 Evictions = 0;   // LRU evictions, each one a delete_sampler_state
-            Uint64 Releases = 0;    // reference drops
+            Uint64 Hits = 0;       // a probe that found a live entry and passed the memcmp
+            Uint64 Collisions = 0; // a hash hit the memcmp REJECTED - the reason it exists
+            Uint64 Evictions = 0;  // LRU evictions, each one a delete_sampler_state
+            Uint64 Releases = 0;   // reference drops
             // Mints made with the cache already full and EVERY entry referenced. A recorded
             // number and not a gate (ID-17): growing past 256 is the safe direction, and this
             // is what makes it visible instead of silent.
@@ -231,7 +151,7 @@ namespace MobileGL::MG_Pipe {
             // never shrinks back.
             Uint64 OverCapacityMints = 0;
             // A RELEASE THIS CACHE COULD NOT ACCOUNT FOR. UnknownReleases: the handle names no
-            // entry here (a stale handle from before a ResetForTest, a handle of another kind
+            // entry here (a stale handle from before a ForgetSession, a handle of another kind
             // passed by mistake, a handle whose entry was already evicted). UnderflowedReleases:
             // the entry was found with a count already 0. Both are contract violations by a
             // HOLDER and are counted rather than absorbed, because the pin they steal is
@@ -244,26 +164,18 @@ namespace MobileGL::MG_Pipe {
             // choice structurally guarantees it stays 0; it is what would say so in a shipped
             // build if a second caller of Evict ever appeared.
             Uint64 ReferencedEvictions = 0;
+            // create_sampler_state RE-ISSUED on an existing handle because the bound share group
+            // had not been sent it - see AcquireCanonical.
+            Uint64 GroupPublishes = 0;
         };
 
-        // The handle for `params`' value, AND A REFERENCE ON IT. Mints and emits
-        // create_sampler_state on a miss and emits delete_sampler_state for whatever it evicts
-        // to make room. `payloadBytes` accumulates what went on the wire.
-        //
-        // EVERY Acquire TAKES A REFERENCE and every caller owes exactly one Release for it
-        // (ID-17). A caller that only wants a transient handle still has to release it, and a
-        // caller that keeps naming the handle in a published record must hold its reference for
-        // as long as that record stands - that is what stops the LRU pulling the handle out
-        // from under it, because an eviction is not a parameter change and nothing re-emits.
-        //
-        // THIS IS ALSO PACKAGE B's SEAM. MGPTextureParams::BuiltinSampler names the CSO that
-        // carries the SamplerParameters of the SamplerObject every ITextureObject owns, and a
-        // null handle there is Fatal{ProtocolCorruption} rather than "no sampler". TextureEmit.h
-        // acquires it from here - taking a reference it holds until the texture dies or a
-        // parameter change makes it re-acquire, at which point it releases the previous handle -
-        // so the texture's built-in sampler and a glBindSampler'd sampler object with the same
-        // value share one CSO and one server-side twin, which is exactly the sharing that makes
-        // content addressing the right answer for this kind.
+        // The handle for `params`' value, with a reference on it. On a miss it mints and emits
+        // create_sampler_state, and emits delete_sampler_state for any entry it evicts;
+        // `payloadBytes` accumulates the wire bytes. Every Acquire owes exactly one Release, and
+        // a caller that names the handle in a published record holds it for as long as the
+        // record stands. TextureEmit.h acquires MGPTextureParams::BuiltinSampler here (a null
+        // handle there is Fatal{ProtocolCorruption}), so a texture's built-in sampler and a
+        // bound sampler object with the same value share one CSO and one server twin.
         MGPipeHandle Acquire(const SamplerParameters& params, Uint64& payloadBytes) {
             SamplerParameters canon;
             MGPipeCanonicaliseSamplerParameters(params, canon);
@@ -277,11 +189,12 @@ namespace MobileGL::MG_Pipe {
         // named for it proves something else. It hashes nothing and simply uses the hash it is
         // given; production code has no reason to call it.
         //
-        // THE THREE MEMBERS A CONSUMER MUST NOT CALL are this one, ResetForTest() (which frees
-        // every slot the cache holds and drops their publication latches) and ResetCounters().
-        // Package B's seam is Acquire / Release / RefCountOf / RecordIsPublished / Size /
-        // GetCounters and nothing else - the class is public because it is header-only, not
-        // because all nine members are for callers.
+        // The members a consumer must not call are this one and ResetCounters(); ForgetSession()
+        // (which frees every slot the cache holds and drops their publication latches) belongs to
+        // the end of a session (MGPipeForgetEndedSession) and to unit fixtures. Package B's seam
+        // is Acquire / Release / RefCountOf / RecordIsPublished / Size / GetCounters and nothing
+        // else - the class is public because it is header-only, not because all nine members are
+        // for callers.
         MGPipeHandle AcquireWithForcedHashForTest(const SamplerParameters& params, Uint64 forcedHash,
                                                   Uint64& payloadBytes) {
             SamplerParameters canon;
@@ -343,7 +256,8 @@ namespace MobileGL::MG_Pipe {
             return false;
         }
 
-        // A unit test's fixture, and nothing else. NOT called from the validate point's
+        // A session that replaced an ended one (MGPipeForgetEndedSession: the fresh server holds
+        // none of these records), and a unit test's fixture. NOT called from the validate point's
         // FreshlyPrimed arm: MGPipeApplierReset is a make-current and does NOT drop object
         // records, so a sampler CSO the applier holds outlives a context switch. Dropping the
         // cache there would leak the applier's record and re-mint a value it already has.
@@ -352,7 +266,7 @@ namespace MobileGL::MG_Pipe {
         // delete_sampler_state behind them, so a latch left standing would make a future death
         // helper - on the recycled slot at the same generation - emit a delete for a record
         // that never existed, which is the refusal the applier counts.
-        void ResetForTest() {
+        void ForgetSession() {
             for (const Entry& entry : m_entries) {
                 MGPipeNoteHandleUnpublished(MGPipeKind::SamplerCso, entry.Cso);
                 MGPipeSlots().Free(MGPipeKind::SamplerCso, entry.Cso);
@@ -376,7 +290,47 @@ namespace MobileGL::MG_Pipe {
             // THE CANONICAL BYTES, not the caller's. This is the memcmp's other operand and it
             // has to have the same deterministic padding the probe's copy has.
             SamplerParameters Params{};
+            // THE SHARE GROUPS whose object records hold this handle's create_sampler_state
+            // (MGPipeCurrentShareGroupToken). The entry is process-wide but the applier's record
+            // is per group, so a hit from a group not listed here re-issues the create before
+            // the caller names the handle there. Full -> the oldest is overwritten.
+            Uint64 PublishedGroups[kMGPipeSamplerCsoPublishedGroups] = {};
+            Uint32 PublishedGroupCount = 0;
+            Uint32 NextPublishedGroup = 0;
         };
+
+        static Bool IsPublishedIn(const Entry& entry, Uint64 group) {
+            for (Uint32 i = 0; i < entry.PublishedGroupCount; ++i) {
+                if (entry.PublishedGroups[i] == group) return true;
+            }
+            return false;
+        }
+
+        static void NotePublishedIn(Entry& entry, Uint64 group) {
+            if (IsPublishedIn(entry, group)) return;
+            if (entry.PublishedGroupCount < kMGPipeSamplerCsoPublishedGroups) {
+                entry.PublishedGroups[entry.PublishedGroupCount++] = group;
+                return;
+            }
+            entry.PublishedGroups[entry.NextPublishedGroup] = group;
+            entry.NextPublishedGroup = (entry.NextPublishedGroup + 1) % kMGPipeSamplerCsoPublishedGroups;
+        }
+
+        // The create Mint sends, re-issued on an entry that already exists: same handle, same
+        // canonical bytes.
+        void EmitCreate(Entry& entry, Uint64& payloadBytes) {
+            MGPSamplerDesc desc{};
+            desc.Cso = entry.Cso;
+            desc.Parameters.Seg = kMGHostSpanSegNone;
+            desc.Parameters.Offset = 0;
+            desc.Parameters.Size = 0;
+            MGPipeRouteCreateSamplerState(desc, &entry.Params);
+            NotePublishedIn(entry, MGPipeCurrentShareGroupToken());
+            payloadBytes += sizeof(MGPSamplerDesc) + sizeof(SamplerParameters);
+            if (MG_Util::PipeStats::Enabled()) {
+                MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::CsoBlobBytes, sizeof(SamplerParameters));
+            }
+        }
 
         MGPipeHandle AcquireCanonical(Uint64 hash, const SamplerParameters& canon, Uint64& payloadBytes) {
             ++m_counters.Acquisitions;
@@ -397,6 +351,17 @@ namespace MobileGL::MG_Pipe {
                 m_entries[i].LastUsed = ++m_clock;
                 ++m_entries[i].RefCount;
                 ++m_counters.Hits;
+                // A HIT IS ONLY A HIT IN THE GROUPS THAT WERE SENT THE CREATE. Two non-shared
+                // contexts asking for one value get one handle, but the server holds the record
+                // in the first one's share group only; naming the handle from the second (a
+                // set_texture_params, a bind_sampler_states) resolved to nothing there and the
+                // texture sampled with default parameters. The re-issue lands the record in this
+                // group under the same handle, which is safe because the slot space is
+                // process-wide: another group's table holding it is wider, never aliased.
+                if (!IsPublishedIn(m_entries[i], MGPipeCurrentShareGroupToken())) {
+                    EmitCreate(m_entries[i], payloadBytes);
+                    ++m_counters.GroupPublishes;
+                }
                 return m_entries[i].Cso;
             }
             return Mint(hash, canon, payloadBytes);
@@ -457,6 +422,7 @@ namespace MobileGL::MG_Pipe {
             // call and the bytes it stores are provably the bytes the memcmp will confirm
             // against later.
             MGPipeRouteCreateSamplerState(desc, &m_entries.back().Params);
+            NotePublishedIn(m_entries.back(), MGPipeCurrentShareGroupToken());
             // THE CREATE ACTUALLY WENT OUT, so the publication latch is taken here and nowhere
             // else (contract-v2 §3.1). It is what the six death helpers read, and without it a
             // delete_sampler_state can never go out for this kind.
@@ -465,8 +431,7 @@ namespace MobileGL::MG_Pipe {
             ++m_counters.Mints;
             payloadBytes += sizeof(MGPSamplerDesc) + sizeof(SamplerParameters);
             if (MG_Util::PipeStats::Enabled()) {
-                MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::CsoBlobBytes,
-                                             sizeof(SamplerParameters));
+                MG_Util::PipeStats::AddBytes(MG_Util::PipeStats::ByteClass::CsoBlobBytes, sizeof(SamplerParameters));
             }
             return cso;
         }
@@ -491,7 +456,15 @@ namespace MobileGL::MG_Pipe {
             // only then does the slot go back. There is no NotifyStateObjectDestroyed step
             // here - a content-addressed CSO has no frontend object whose death is being
             // announced, which is precisely why this eviction is the only death path it has.
-            MGPipeRouteDeleteSamplerState(handle);
+            //
+            // THE DELETE ENDS THE HANDLE IN EVERY SHARE GROUP IT WAS PUBLISHED TO, not only the
+            // bound one: the applier drops a sampler CSO from every group of its session
+            // (MGPipeApplyDeleteSamplerState), because the handle this frees is one identity for
+            // the whole session. So it is sent whenever ANY group was sent the create - and not
+            // at all for an entry no group holds, which the applier would count as a refusal.
+            if (m_entries[index].PublishedGroupCount != 0) {
+                MGPipeRouteDeleteSamplerState(handle);
+            }
             // AND THE LATCH GOES WITH THE DELETE. This is the "an emitter that drops a record
             // for its own reasons calls MGPipeNoteHandleUnpublished" half of the publication
             // protocol (contract-v2 §3.1): the record is gone, so a death helper reaching this
@@ -528,7 +501,7 @@ namespace MobileGL::MG_Pipe {
     // ---------------------------------------------------------------------------------
     //
     // GL binds one texture per unit PER TARGET; which one the shader actually samples depends
-    // on the sampler uniform's TYPE. Gallium's one-view-per-slot is the resolved form, so the
+    // on the sampler uniform's TYPE. One sampler view per slot is the resolved form, so the
     // resolution moves to the client and the record carries the answer rather than the inputs.
     //
     // This is DirectGLES' SamplerUniformTextureTarget, moved to the side of the boundary that
@@ -537,6 +510,9 @@ namespace MobileGL::MG_Pipe {
     // sample this unit".
     inline MobileGL::TextureTarget MGPipeSamplerUniformTextureTarget(GLenum uniformType) {
         switch (uniformType) {
+        // GL_OES_EGL_image_external: the unit's external binding, whose texture is a 2D one below.
+        case GL_SAMPLER_EXTERNAL_OES:
+            return TextureTarget::External;
         case GL_SAMPLER_1D:
         case GL_INT_SAMPLER_1D:
         case GL_UNSIGNED_INT_SAMPLER_1D:
@@ -642,8 +618,7 @@ namespace MobileGL::MG_Pipe {
                         if (unit > m_resolution.MaxImageUnit) m_resolution.MaxImageUnit = unit;
                         continue;
                     }
-                    const TextureTarget target =
-                        MGPipeSamplerUniformTextureTarget(program->GetUniformType(location));
+                    const TextureTarget target = MGPipeSamplerUniformTextureTarget(program->GetUniformType(location));
                     if (target == TextureTarget::Unknown) continue;
                     // FIRST WRITER WINS, which is DirectGLES' arbitration read forwards: when
                     // two sampler uniforms of different types share a unit the binding placed
@@ -687,7 +662,7 @@ namespace MobileGL::MG_Pipe {
     // XXH64 over the tail entries, with Start and Count mixed in through MGPipeMixShutter -
     // the VertexInputEmit shape, and for its reason: the hash must cover EVERY input the
     // record carries, or a record whose one changed field is outside the tail gets suppressed.
-    // Both tails are built into zero-initialised staging arrays, so no padding byte enters
+    // Both tails are built into zero-initialized staging arrays, so no padding byte enters
     // either hash.
     inline Uint64 MGPipeSamplerViewSetContentHash(const MGPBoundView* entries, Uint32 start, Uint32 count) {
         Uint64 hash = XXH64(entries, static_cast<SizeT>(count) * sizeof(MGPBoundView), 0);
@@ -713,27 +688,17 @@ namespace MobileGL::MG_Pipe {
         using ITextureObject = MG_State::GLState::ITextureObject;
         using SamplerObject = MG_State::GLState::SamplerObject;
 
-        // set_sampler_views: the PROGRAM-RESOLVED set only, one entry per unit, no stage
-        // dimension. Start is 0 and Count is GetMaxTouchedTextureUnit() + 1 clamped to the
-        // wire bound - the high-water mark is directly the count argument and is not
-        // re-derived.
-        //
-        // WHAT A UNIT'S ENTRY MEANS, and all three cases are legal rather than holes:
-        //   the program resolves no target here   -> View and Texture both null
-        //   it resolves one, nothing is bound     -> View and Texture both null
-        //   it resolves one and a texture is bound-> Texture is that object's handle and View
-        //                                            is its sampler-view CSO
-        // An UNDEFINED DEFAULT texture (name 0 with no image) and a texture that
-        // SAMPLES AS INCOMPLETE are both dropped to null here, which is the resolution
-        // DirectGLES performs by leaving the native target unbound: an incomplete texture
-        // samples (0,0,0,1) and the driver cannot work that out for itself, because the
-        // backend storage is immutable and never saw the level the application redefined at
-        // the wrong size.
+        // set_sampler_views: the program-resolved set, one entry per unit, no stage dimension.
+        // Start is 0; Count is GetMaxTouchedTextureUnit() + 1, clamped to the wire bound. An
+        // entry is null when the program samples nothing at the unit, nothing is bound, the
+        // bound texture is the undefined default texture, or it samples as incomplete;
+        // otherwise it names the texture and its sampler-view CSO. Nulling an incomplete
+        // texture matches DirectGLES leaving the native target unbound: it must sample
+        // (0,0,0,1), and the backend's immutable storage never saw the redefined level.
         Uint64 EmitSamplerViews(GLContext& ctx) {
             const Int maxTouched = ctx.GetMaxTouchedTextureUnit();
             const Uint32 count =
-                maxTouched < 0 ? 0u
-                               : Min(static_cast<Uint32>(maxTouched) + 1u, kMGPipeMaxTextureUnits);
+                maxTouched < 0 ? 0u : Min(static_cast<Uint32>(maxTouched) + 1u, kMGPipeMaxTextureUnits);
 
             // The join is the EMITTER's, deliberately, and it is the same GetProgramForDraw()
             // the verb is about to make anyway: the tracker's own shutters read
@@ -763,11 +728,12 @@ namespace MobileGL::MG_Pipe {
                 // the completeness answer depends on which one applies - a mipmap mode of None
                 // makes a single-level texture complete that would otherwise sample black.
                 const auto& unitSampler = textureUnit.GetSamplerObject();
-                const SamplerObject* effective =
-                    unitSampler ? unitSampler.get() : texture->GetSamplerObject().get();
+                const SamplerObject* effective = unitSampler ? unitSampler.get() : texture->GetSamplerObject().get();
                 if (MG_State::GLState::SamplesAsIncompleteTexture(texture.get(), effective)) continue;
 
-                entry.Texture = MGPipeSlots().Acquire(MGPipeKind::Texture, texture->GetLifetimeId());
+                entry.Texture =
+                    MGPipeSlots().AcquireHinted(MGPipeKind::Texture, texture->GetLifetimeId(),
+                                                texture->PipeHandleHint(ITextureObject::PipeHintKind::Texture));
                 // D-A4: a texture the sampler-view resolution names in an emitted MGPBoundView
                 // is SAMPLER-bound from then on (sticky; the texture emitter's contract door,
                 // since this header is included BY TextureEmit.h). One early-out per unit per
@@ -792,52 +758,29 @@ namespace MobileGL::MG_Pipe {
             return bytes + sizeof(MGPSamplerViews) + static_cast<Uint64>(count) * sizeof(MGPBoundView);
         }
 
-        // bind_sampler_states: the unit's sampler CSO, or the null handle when the unit has no
-        // sampler object - the texture's built-in sampler then applies, exactly as today.
-        //
-        // NOT program-resolved, and that asymmetry with the view set above is deliberate: a
-        // sampler object is bound to a UNIT and applies to whatever the unit holds, so its set
-        // is the plain per-unit walk BindCurrentUnitSamplers already does. A redundant re-bind
-        // of the same sampler object emits nothing at all, which is the whole point of the
-        // suppressor slot: GetTextureBindGeneration() bumps on a redundant re-bind - 26.2
-        // rebinds the same sampler at every texture-unit switch - so without it this would be
-        // a several-hundred-byte variable-length record per batch.
-        // A BOUND SAMPLER STATE HOLDS A REFERENCE ON ITS CSO FOR AS LONG AS IT IS BOUND
-        // (ID-17). The set the applier holds is "the last set as received" and outlives the
-        // pass that sent it, so a handle in it must not become the LRU's victim; the reference
-        // is what makes that true. The reconciliation below walks the unit array once: Acquire
-        // has already taken a reference for every unit in the new set, so a unit whose handle
-        // did not move gives that duplicate back, a unit whose handle moved gives back the one
-        // it used to hold, and a unit that fell outside the window gives back its own.
-        //
-        // ITS COST IS NOT "ONE EXTRA ARRAY WALK" and the ID-19 budget entry says so. Each
-        // Release of a NON-NULL handle is itself a linear scan of the whole cache, sitting
-        // beside an Acquire probe that is another, so a pass in which K units hold sampler CSOs
-        // costs 2 * K * O(cacheSize) handle comparisons - up to ~98 000 at K == 192 with a full
-        // cache, and unbounded above that because the over-capacity path lets the cache grow
-        // past 256. In Minecraft-shaped workloads K is typically 0: no unit has a SamplerObject
-        // bound, so Acquire is never called and Release(null) returns immediately. The workload
-        // that has both a large K and a large cache is a CTS sampler sweep. c0d moved the
-        // firing rate underneath this as well - bit 13's shutter now mixes
-        // GetTextureBindGeneration(), so this runs on EVERY texture bind at any unit and not
-        // only on a parameter change, and the set-hash suppressor below stops the record going
-        // out but not these two scans, which happen first. The per-unit (sampler lifetime id,
-        // ctx.GetSamplingResolutionGeneration()) latch recorded under ID-19 as C-m2 removes
-        // BOTH scans, not one.
+        // bind_sampler_states: each unit's sampler CSO, or null when the unit has no sampler
+        // object and the texture's built-in sampler applies. Not program-resolved: a sampler
+        // object applies to whatever its unit holds, as in BindCurrentUnitSamplers. A bound
+        // handle keeps a cache reference while bound, because the applier's set outlives this
+        // pass. Cost: Acquire and each non-null Release scan the whole cache, 2 * K * cache size
+        // per pass for K units with sampler objects (usually 0 in Minecraft, large in CTS sampler
+        // sweeps), on every texture bind; the set-hash suppressor skips only the record. A
+        // per-unit (sampler lifetime id, sampling resolution generation) latch would avoid both.
         Uint64 EmitSamplerStates(GLContext& ctx) {
             const Int maxTouched = ctx.GetMaxTouchedTextureUnit();
             const Uint32 count =
-                maxTouched < 0 ? 0u
-                               : Min(static_cast<Uint32>(maxTouched) + 1u, kMGPipeMaxTextureUnits);
+                maxTouched < 0 ? 0u : Min(static_cast<Uint32>(maxTouched) + 1u, kMGPipeMaxTextureUnits);
 
             Uint64 bytes = 0;
             MGPipeSamplerCsoCache& cache = MGPipeSamplerCsoCacheInstance();
             for (Uint32 unit = 0; unit < count; ++unit) {
                 const auto& sampler = ctx.GetTextureUnitObject(static_cast<Int>(unit)).GetSamplerObject();
-                m_states[unit] =
-                    sampler ? cache.Acquire(sampler->GetAllSamplerParameters(), bytes) : kMGPipeNullHandle;
+                m_states[unit] = sampler ? cache.Acquire(sampler->GetAllSamplerParameters(), bytes) : kMGPipeNullHandle;
             }
-            for (Uint32 unit = 0; unit < kMGPipeMaxTextureUnits; ++unit) {
+            // Units at and past m_stateRefsEnd hold no reference and get none, so the sweep stops
+            // there: a texture bind fires this emitter, and the full 192-unit table is mostly empty.
+            const Uint32 sweep = count > m_stateRefsEnd ? count : m_stateRefsEnd;
+            for (Uint32 unit = 0; unit < sweep; ++unit) {
                 const MGPipeHandle held = m_stateRefs[unit];
                 const MGPipeHandle now = unit < count ? m_states[unit] : kMGPipeNullHandle;
                 if (held == now) {
@@ -849,6 +792,7 @@ namespace MobileGL::MG_Pipe {
                 cache.Release(held);
                 m_stateRefs[unit] = now;
             }
+            m_stateRefsEnd = count;
 
             const Uint64 hash = MGPipeSamplerStateSetContentHash(m_states.data(), 0, count);
             if (!MGPipeSetHashSuppressorInstance().ShouldEmit(MGPipeSuppressorSlot::BindSamplerStates, hash)) {
@@ -884,7 +828,8 @@ namespace MobileGL::MG_Pipe {
         MGPipeHandle AcquireSamplerView(const ITextureObject& texture, MGPipeHandle textureHandle,
                                         Uint64& payloadBytes) {
             const MGPipeHandle handle =
-                MGPipeSlots().Acquire(MGPipeKind::SamplerViewCso, texture.GetLifetimeId());
+                MGPipeSlots().AcquireHinted(MGPipeKind::SamplerViewCso, texture.GetLifetimeId(),
+                                            texture.PipeHandleHint(ITextureObject::PipeHintKind::SamplerView));
             const SizeT slot = handle.Slot;
             if (slot >= m_viewLatch.size()) m_viewLatch.resize(slot + 1);
             ViewLatch& latch = m_viewLatch[slot];
@@ -903,7 +848,7 @@ namespace MobileGL::MG_Pipe {
             // and not the storage owner's, which is the whole point of the call; for an
             // ordinary texture it is simply its format.
             m_lastView.InternalFormat = static_cast<Uint32>(texture.GetFormat());
-            m_lastView.Target = static_cast<Uint8>(texture.GetTarget());
+            m_lastView.Target = static_cast<Uint8>(MGPipeWireTextureTarget(texture.GetTarget()));
             // THE FOUR RESTRICTIONS COME FROM ONE PLACE. TextureObjectBase leaves all four at
             // 0 for an ordinary texture and glTextureView writes them for a view, and a view
             // always has NumLevels >= 1 - so a zero here unambiguously means "no restriction,
@@ -933,27 +878,12 @@ namespace MobileGL::MG_Pipe {
             return handle;
         }
 
-        // ---- THE TWO CONTRACT ENTRY POINTS THIS FAMILY OWES (contract-v2 §3.4) ----
-        //
-        // PipeFill.cpp's birth hooks forward here through an `if constexpr` seam keyed on
-        // kMGPipeWiredSamplerSubsystem, so while that constant is non-zero these two must
-        // exist and be spelled exactly like this or the build fails in this file's own commit.
-        // The hook has already applied BOTH gates (the operator's mask and the wired constant);
-        // what belongs here is the family's HANDLE RULE and its publication, which the contract
-        // deliberately does not pick for us because the three families disagree about identity.
-        //
-        // MINTING A SAMPLER CSO AT CONSTRUCTION TIME CONTENT-ADDRESSES THE DEFAULT PARAMETERS,
-        // and that is correct rather than wasteful: the cache dedupes, so a thousand
-        // freshly-created SamplerObjects share ONE create_sampler_state, and the moment the
-        // application sets a parameter the next acquire content-addresses the new value and
-        // this object simply stops naming the default entry. It is one create_sampler_state per
-        // distinct default-valued sampler, not one per object.
-        //
-        // THE REFERENCE THIS TAKES IS DROPPED IMMEDIATELY. A birth is not a standing record: no
-        // MGPTextureParams and no bind_sampler_states names this handle yet, so pinning the
-        // entry here would keep the default-parameter value un-evictable for the life of the
-        // process for no reader's benefit. Whoever later names the handle in a record takes its
-        // own reference through its own Acquire.
+        // ---- Birth hooks, forwarded from PipeFill.cpp ----
+        // ForwardWhenWired calls these after FamilyIsLive passes, so the names must match.
+        // EmitSamplerCso content-addresses the new object's default parameters, so all
+        // default-valued samplers share one create_sampler_state. Its reference is released at
+        // once: a birth names the handle in no record, and pinning it would keep the default
+        // value unevictable; whoever later names the handle takes its own reference.
         void EmitSamplerCso(SamplerObject& sampler) {
             Uint64 bytes = 0;
             MGPipeSamplerCsoCache& cache = MGPipeSamplerCsoCacheInstance();
@@ -968,8 +898,7 @@ namespace MobileGL::MG_Pipe {
         // because a birth is not a validate-point emission and has no payload budget to report.
         void EmitSamplerView(ITextureObject& texture) {
             Uint64 bytes = 0;
-            const MGPipeHandle textureHandle =
-                MGPipeSlots().Acquire(MGPipeKind::Texture, texture.GetLifetimeId());
+            const MGPipeHandle textureHandle = MGPipeSlots().Acquire(MGPipeKind::Texture, texture.GetLifetimeId());
             AcquireSamplerView(texture, textureHandle, bytes);
         }
 
@@ -1025,6 +954,7 @@ namespace MobileGL::MG_Pipe {
                 cache.Release(held);
                 held = kMGPipeNullHandle;
             }
+            m_stateRefsEnd = 0;
         }
 
         void ResetCounters() { m_viewSets = m_stateSets = m_viewCreates = 0; }
@@ -1034,9 +964,7 @@ namespace MobileGL::MG_Pipe {
         const MGPSamplerViews& LastSamplerViews() const { return m_lastViews; }
         const Array<MGPBoundView, kMGPipeMaxTextureUnits>& LastBoundViews() const { return m_views; }
         const MGPSamplerStates& LastSamplerStates() const { return m_lastStates; }
-        const Array<MGPipeHandle, kMGPipeMaxTextureUnits>& LastSamplerStateHandles() const {
-            return m_states;
-        }
+        const Array<MGPipeHandle, kMGPipeMaxTextureUnits>& LastSamplerStateHandles() const { return m_states; }
         const MGPSamplerView& LastCreatedView() const { return m_lastView; }
         Uint64 ViewSetCount() const { return m_viewSets; }
         Uint64 StateSetCount() const { return m_stateSets; }
@@ -1063,6 +991,8 @@ namespace MobileGL::MG_Pipe {
         // state at every pass, while this one is the pin the applier's standing set is entitled
         // to and it only moves when a unit's CSO really does.
         Array<MGPipeHandle, kMGPipeMaxTextureUnits> m_stateRefs{};
+        // Every m_stateRefs entry at or past this index is null.
+        Uint32 m_stateRefsEnd = 0;
         MGPSamplerViews m_lastViews{};
         MGPSamplerStates m_lastStates{};
         MGPSamplerView m_lastView{};
@@ -1083,4 +1013,3 @@ namespace MobileGL::MG_Pipe {
         return *emitter;
     }
 } // namespace MobileGL::MG_Pipe
-#endif // MOBILEGL_PIPE_PUSH

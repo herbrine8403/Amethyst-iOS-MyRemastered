@@ -8,16 +8,14 @@
 
 #pragma once
 #include <MG_Pipe/MGPipe.h>
-#if MOBILEGL_PIPE_PUSH
 #include <MG_Impl/Pipe/PipeFill.h>
-#endif
 
 namespace MobileGL::MG_Test {
     // "This test is standing inside verb X."
     //
     // A unit test that constructs a GLContext by hand and then calls a BACKEND helper
     // directly enters through no GL entry point, so no MGP_FILL ever fires (P1 brief D7) and
-    // in a push build the PipeInputs block the helper's MGB_CTX reads is empty and unstamped:
+    // in a push build the PipeInputs block the helper's gPipeInputs reads is empty and unstamped:
     // its first accessor read is Fatal{UnmigratedPipeInput, "Field@<none>"}. The test is
     // right and the poison is right - what was missing is the verb, and this object is how a
     // test states it. Constructing it runs the real filler for `verb`, exactly the call
@@ -32,7 +30,7 @@ namespace MobileGL::MG_Test {
     //     scope ends. That matters when the suite runs as one process (a developer running
     //     the test binary directly, rather than one ctest entry per case): without it, one
     //     case's declaration would cover a later case that forgot to make one;
-    //   - it is a no-op in the pull build, where MGB_CTX is the live context and there is
+    //   - it is a no-op in the pull build, where gPipeInputs is the live context and there is
     //     nothing to fill, so the pull build stays byte-identical.
     //
     // Place it the way MGP_FILL is placed in production (P1 brief D7): immediately BEFORE the
@@ -42,15 +40,9 @@ namespace MobileGL::MG_Test {
     // drives a helper of a DIFFERENT verb class opens a nested scope for it.
     class ScopedPipeVerb {
     public:
-        explicit ScopedPipeVerb([[maybe_unused]] MG_Pipe::MGPipeVerb verb)
-#if MOBILEGL_PIPE_PUSH
-            : m_verb(verb) {
+        explicit ScopedPipeVerb([[maybe_unused]] MG_Pipe::MGPipeVerb verb) : m_verb(verb) {
             MG_Pipe::MGPipeValidateForVerb(m_verb);
         }
-#else
-        {
-        }
-#endif
 
         ScopedPipeVerb(const ScopedPipeVerb&) = delete;
         ScopedPipeVerb& operator=(const ScopedPipeVerb&) = delete;
@@ -58,13 +50,8 @@ namespace MobileGL::MG_Test {
         // A second verb of the same kind begins: re-fill and re-stamp, so a helper driven
         // again after the test moved frontend state sees the new values, the way the next GL
         // entry point's MGP_FILL would.
-        void Renew() {
-#if MOBILEGL_PIPE_PUSH
-            MG_Pipe::MGPipeValidateForVerb(m_verb);
-#endif
-        }
+        void Renew() { MG_Pipe::MGPipeValidateForVerb(m_verb); }
 
-#if MOBILEGL_PIPE_PUSH
         // Leaving bumps the serial and puts the current verb back to "none": every field
         // this scope stamped goes stale, and a later test that forgets its own declaration
         // aborts with "<Field>@<none>" rather than with the name of a verb it never issued.
@@ -74,6 +61,5 @@ namespace MobileGL::MG_Test {
 
     private:
         MG_Pipe::MGPipeVerb m_verb;
-#endif
     };
 } // namespace MobileGL::MG_Test

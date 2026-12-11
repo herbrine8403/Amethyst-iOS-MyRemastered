@@ -33,13 +33,13 @@
 //      MOBILEGL_TRANSPORT=inproc` (review finding M-5).
 //   2. `ClientSession::Active() != nullptr`. c0 made this one deliberately return null rather
 //      than Fatal, because "does a session exist" has a legitimate "no" - it is the monolith
-//      answer (ClientSession.cpp:31). So it is exactly "a client session exists in this process",
+//      answer (ClientSession::Active's definition). So it is exactly "a client session exists in this process",
 //      and no amount of editing stub MESSAGES makes a null pointer non-null.
 //   3. `ImplementedVerbCount() > 0`. c0's stub returns 0; the contract gives this function the
 //      job of making "a table that silently lost an emitter" distinguishable from "a table that
 //      never had one" (EmitTables.h). Zero means there is no emitter to test.
 //
-// And one BEHAVIOURAL fact, which is the half that says the run went through the wire rather than
+// And one BEHAVIORAL fact, which is the half that says the run went through the wire rather than
 // merely that it could have: `ClientSession::Active()->Encoder().EmitSeq()`, the highest record
 // ordinal this client has produced. A scenario that armed, drew, and emitted nothing has a
 // sequence that did not move, and that is the shape of an emit table that resolves the transport
@@ -63,13 +63,22 @@ namespace MGITest {
         bool transportResolved = false;
         // The resolved transport, for a message: "monolith", "inproc", "spawn", "unix", "pipe".
         std::string transportName = "monolith";
+        // P13 W4: MG_Config::DataArmIsRecord() - false in a build without the peek (and without
+        // MG_Remote), which stays on the frontend arm until W5, and for Magma's monolith until
+        // its single flip.
+        bool dataArmIsRecord = false;
         // ClientSession::Active() != nullptr.
         bool sessionActive = false;
-        // ImplementedVerbCount(), out of kRemoteEmitSlotCount (71).
+        // ImplementedVerbCount(), out of kRemoteEmitSlotCount (73).
         unsigned int implementedVerbs = 0;
         unsigned int totalVerbSlots = 0;
         // The encoder's highest produced record ordinal, or 0 when there is no session.
         unsigned long long emitSeq = 0;
+        // ClientSession::PeerServerPid(), the pid the server stated in its Welcome (0 without a
+        // session), and this process's own (0 when unknown), so a lane can tell a server thread
+        // here from a server process elsewhere.
+        unsigned long long peerServerPid = 0;
+        unsigned long long selfPid = 0;
         // Real session state/watermarks. Only the client thread reads this snapshot;
         // the scheduling observer below reads producerParked separately.
         bool runAheadArmed = false;
@@ -88,7 +97,6 @@ namespace MGITest {
         unsigned long long retiredSeq = 0;
         unsigned long long presentAckSerial = 0;
         unsigned long long presentCreditWaits = 0;
-
 
         // ---- the wire producer's ledger, for exit gates E3(e) and R-10's proof obligation ---
         //
@@ -119,6 +127,26 @@ namespace MGITest {
         unsigned long long cmdWrapPads = 0;
         unsigned long long cmdBytesWritten = 0;
         unsigned long long stageReclaimWaits = 0;
+
+        // ---- P9 (W1, CONTRACT-P9.md §1): the pack-buffer readback's two proofs -------------
+        //
+        // replyPostings: records this client published on a row that carries a reply slot
+        // (ClientSession::ReplyPostings, always counted - it is the create window's clock, not a
+        // stats counter). A read into a pack buffer that moves it went through the reply form.
+        // packBufferReadbackMarks: GpuWritePending's row-4 producer count - the buffers a pack
+        // read marked GPU-written. The reply form marks nothing, so the pair tells the two forms
+        // apart from both sides.
+        unsigned long long replyPostings = 0;
+        unsigned long long packBufferReadbackMarks = 0;
+
+        // ---- P10 (CONTRACT-P10.md §1): what the fence polls cost ----------------------------
+        // EmitTables.h FencePollCounters, verbatim: polls answered with no record, zero-timeout
+        // polls escalated to a round trip, every fence answer that crossed, and the server's
+        // kEventFenceSignaled reports consumed.
+        unsigned long long fenceLocalAnswers = 0;
+        unsigned long long fenceEscalations = 0;
+        unsigned long long fenceRoundTrips = 0;
+        unsigned long long fenceServerReports = 0;
     };
 
     SplitRuntimeState PeekSplitRuntime();
@@ -135,7 +163,6 @@ namespace MGITest {
     // Observe completion for assertions about an emitted frame; does not emit a
     // GL command or change the production wait rule.
     bool WaitForSplitAppliedForTesting(unsigned long long seq, unsigned int timeoutMs = 5000);
-
 
     // Empty when this process is a real split run that can be asserted about; otherwise the
     // reason to GTEST_SKIP() with, naming the first fact that is not true and the package that

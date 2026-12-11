@@ -20,6 +20,7 @@
 #include <MG_Remote/Client/ClientSession.h>
 #include <MG_Remote/FatalFunnel.h>
 #include <MG_Remote/Protocol/generated/protocol_generated.h>
+#include <MG_Remote/Server/InProcessServer.h>
 #include <MG_Remote/Server/ServerLoop.h>
 #include <MG_Remote/Server/ServerSpawn.h>
 #include <MG_Remote/Transport/ILink.h>
@@ -31,9 +32,11 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -47,6 +50,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -115,7 +119,8 @@ namespace {
 
         inline Uint32 Count(const std::string& haystack, const std::string& needle) {
             Uint32 n = 0;
-            for (auto at = haystack.find(needle); at != std::string::npos; at = haystack.find(needle, at + 1)) ++n;
+            for (auto at = haystack.find(needle); at != std::string::npos; at = haystack.find(needle, at + 1))
+                ++n;
             return n;
         }
 
@@ -168,6 +173,68 @@ namespace {
             }
         };
 
+        // A forked child's "I got there" to the test that forked it: the child writes one byte, the
+        // test waits for it. Made before the fork; the test drops its copy of the child's end right
+        // after it, so a child that exits without signaling ends the wait too.
+        class ReadyPipe {
+        public:
+            ReadyPipe() {
+                if (::pipe(m_fds) != 0) m_fds[0] = m_fds[1] = -1;
+            }
+            ~ReadyPipe() {
+                Close(0);
+                Close(1);
+            }
+            ReadyPipe(const ReadyPipe&) = delete;
+            ReadyPipe& operator=(const ReadyPipe&) = delete;
+
+            void Signal() {
+                const char byte = 1;
+                if (m_fds[1] >= 0 && ::write(m_fds[1], &byte, 1) != 1) std::perror("ReadyPipe::Signal");
+                Close(1);
+            }
+            void ParentSide() { Close(1); }
+            bool Wait(int timeoutMs) {
+                pollfd pfd{m_fds[0], POLLIN, 0};
+                char byte = 0;
+                return ::poll(&pfd, 1, timeoutMs) > 0 && ::read(m_fds[0], &byte, 1) == 1;
+            }
+
+        private:
+            void Close(int end) {
+                if (m_fds[end] >= 0) ::close(m_fds[end]);
+                m_fds[end] = -1;
+            }
+            int m_fds[2] = {-1, -1};
+        };
+
+        // The session-targeted device-loss knob aimed through a file (MG_Pipe/PipeSessionFail.h):
+        // a server started with Value() in MOBILEGL_DEBUG_INJECT_DEVICE_LOST_PID loses nobody until
+        // Aim writes the target's pid, so the loss comes after a point the test chose, not after a
+        // delay its target may not keep up with.
+        class DeviceLossKnobFile {
+        public:
+            explicit DeviceLossKnobFile(const std::string& label)
+                : m_path("/tmp/mgl-loss-knob-" + label + "-" + std::to_string(::getpid())) {
+                std::error_code ec;
+                std::filesystem::remove(m_path, ec);
+            }
+            ~DeviceLossKnobFile() {
+                std::error_code ec;
+                std::filesystem::remove(m_path, ec);
+            }
+            std::string Value() const { return "file:" + m_path; }
+            void Aim(pid_t target) const {
+                const std::string staging = m_path + ".new";
+                std::ofstream(staging) << target;
+                std::error_code ec;
+                std::filesystem::rename(staging, m_path, ec); // whole, never half-written
+            }
+
+        private:
+            std::string m_path;
+        };
+
         // The exec'd `--serve` supervisor (the fork-per-session shape), on a fresh loopback port.
         inline bool LaunchSupervisor(const std::string& label, ServerProcess* server) {
             server->logBase = "/tmp/mgl-p12-" + label + "-" + std::to_string(::getpid()) + ".log";
@@ -197,6 +264,68 @@ namespace {
         }
 
         // ------------------------------------------------------------------------------------
+        // The in-process display server (MultiSessionTest, ClientRecoveryTest): a fork of this test
+        // running mobilegl_server_serve_inprocess on a thread, on a UNIX endpoint. One process serves
+        // every session, so a session that ends - a device loss among them - leaves it serving.
+        // ------------------------------------------------------------------------------------
+
+        [[noreturn]] inline void RunUnixInProcessServerProcess(const std::string& endpoint,
+                                                               const std::string& logBase) {
+            ::setenv("MOBILEGL_LOG_FILE_PATH", logBase.c_str(), 1);
+            ::setenv("MOBILEGL_IPC_ROLE", "server", 1);
+            ::setenv("MOBILEGL_IPC_DIAL", "no", 1);
+            for (const char* name : {"MOBILEGL_TRANSPORT", "MOBILEGL_IPC_SERVER_PATH", "MOBILEGL_IPC_RING_MB",
+                                     "MOBILEGL_IPC_STAGE_MB", "MOBILEGL_IPC_CONTROL", "MOBILEGL_IPC_SURFACE",
+                                     "MOBILEGL_IPC_INPROC_MAX_SESSIONS", "MOBILEGL_BACKEND_TYPE"})
+                ::unsetenv(name);
+            sigset_t stop;
+            sigemptyset(&stop);
+            sigaddset(&stop, SIGTERM);
+            pthread_sigmask(SIG_BLOCK, &stop, nullptr);
+            std::atomic<bool> returned{false};
+            std::atomic<int> served{-1};
+            std::thread server([&] {
+                served.store(mobilegl_server_serve_inprocess(endpoint.c_str()));
+                returned.store(true);
+            });
+            bool stopping = false;
+            while (!returned.load()) {
+                timespec slice{0, 100 * 1000 * 1000};
+                if (sigtimedwait(&stop, nullptr, &slice) == SIGTERM && !stopping) {
+                    stopping = true;
+                    mobilegl_server_stop_inprocess();
+                }
+            }
+            server.join();
+            std::fflush(nullptr);
+            ::_exit(stopping && served.load() == 0 ? 0 : 100 + (served.load() & 0x7f));
+        }
+
+        inline bool LaunchUnixInProcessServer(ServerProcess* server, const std::string& label) {
+            server->endpoint = "@mgl-multi-" + label + "-" + std::to_string(::getpid());
+            server->logBase = "/tmp/mgl-multi-" + label + "-" + std::to_string(::getpid()) + ".log";
+            ::setenv("MOBILEGL_LOG_FILE_PATH", server->logBase.c_str(), 1);
+            PinHeadlessEgl();
+            Debug::TruncateRoleLogs(server->logBase.c_str());
+            std::fflush(nullptr);
+            const pid_t pid = ::fork();
+            if (pid < 0) return false;
+            if (pid == 0) RunUnixInProcessServerProcess(server->endpoint, server->logBase);
+            server->pid = pid;
+            bool listening = false;
+            (void)WaitFor(
+                [&] {
+                    if (server->Log().find("listening on") != std::string::npos) return listening = true;
+                    return server->WaitExit(0) && server->pid <= 0;
+                },
+                10000);
+            // The listener takes the native address; the client's control selector includes its
+            // transport prefix (bare @name is not a supported MOBILEGL_IPC_CONTROL spelling).
+            if (listening) server->endpoint = "unix:" + server->endpoint;
+            return listening;
+        }
+
+        // ------------------------------------------------------------------------------------
         // Forked peers (PeerLatchTest's RunPeer, trimmed)
         // ------------------------------------------------------------------------------------
 
@@ -211,7 +340,9 @@ namespace {
             char note[256] = {};
         };
 
-        inline void Note(PeerReport& r, const char* text) { std::snprintf(r.note, sizeof(r.note), "%s", text); }
+        inline void Note(PeerReport& r, const char* text) {
+            std::snprintf(r.note, sizeof(r.note), "%s", text);
+        }
 
         using PeerBody = std::function<void(Remote::Client::ClientSession&, PeerReport&)>;
 
@@ -240,8 +371,10 @@ namespace {
                 const MobileGLResult started = client.StartSpawned();
                 r.started = started == MOBILEGL_OK ? 1 : 0;
                 r.serverPid = client.PeerServerPid();
-                if (r.started) body(client, r);
-                else std::snprintf(r.note, sizeof(r.note), "start rc=%d", static_cast<int>(started));
+                if (r.started)
+                    body(client, r);
+                else
+                    std::snprintf(r.note, sizeof(r.note), "start rc=%d", static_cast<int>(started));
                 if (stopCleanly && r.started) client.Stop();
                 const ssize_t wrote = ::write(fds[1], &r, sizeof(r));
                 (void)wrote;
@@ -314,23 +447,39 @@ namespace {
         }
 
         // The client's virtual EGL handles (EGLImpl mints small integers; ServerLoopEglTest's shape).
-        inline EGLDisplay Dpy() { return reinterpret_cast<EGLDisplay>(static_cast<std::uintptr_t>(0x1)); }
-        inline EGLSurface Surf() { return reinterpret_cast<EGLSurface>(static_cast<std::uintptr_t>(0x1)); }
-        inline EGLContext Ctx() { return reinterpret_cast<EGLContext>(static_cast<std::uintptr_t>(0x1)); }
+        inline EGLDisplay Dpy() {
+            return reinterpret_cast<EGLDisplay>(static_cast<std::uintptr_t>(0x1));
+        }
+        inline EGLSurface Surf() {
+            return reinterpret_cast<EGLSurface>(static_cast<std::uintptr_t>(0x1));
+        }
+        inline EGLContext Ctx() {
+            return reinterpret_cast<EGLContext>(static_cast<std::uintptr_t>(0x1));
+        }
 
         inline bool BringUpEgl(PeerReport& r) {
             EGLint major = -1;
             EGLint minor = -1;
-            if (!Remote::Server::ServerInitializeEGLDisplay(Dpy(), &major, &minor)) return Note(r, "no EGL display"), false;
+            if (!Remote::Server::ServerInitializeEGLDisplay(Dpy(), &major, &minor))
+                return Note(r, "no EGL display"), false;
             if (!Remote::Server::ServerCreateEGLPbufferSurface(Surf(), 8, 8)) return Note(r, "no pbuffer"), false;
-            if (!Remote::Server::ServerMakeEGLCurrent(Dpy(), Surf(), Surf(), Ctx())) return Note(r, "no make-current"), false;
+            if (!Remote::Server::ServerMakeEGLCurrent(Dpy(), Surf(), Surf(), Ctx()))
+                return Note(r, "no make-current"), false;
             r.egl = 1;
             return true;
         }
 
-        // A HEALTHY SESSION: one record applied and, with headless EGL, a green clear read back -
-        // PeerLatchTest's session B, verbatim in what it sends.
-        inline void HealthySession(Remote::Client::ClientSession& client, PeerReport& r) {
+        // A HEALTHY SESSION: one record applied and, with headless EGL, a clear read back -
+        // PeerLatchTest's session B, verbatim in what it sends. P14 S2: the clear's color is
+        // HealthySessionWithColor's parameter so a suite that runs several sessions can tell whose
+        // read-back it is reading; HealthySession keeps the two-argument shape every existing
+        // caller takes its address of.
+        //
+        // THE PACKING IS THE READ-BACK'S OWN, A<<24|B<<16|G<<8|R - a GL_RGBA/GL_UNSIGNED_BYTE
+        // texel little-endian in a Uint32, which is how PeerReport::pixel comes back and how every
+        // expectation on it is written (green (0,1,0,1) is 0xFF00FF00). Decoding it in the other
+        // order would clear the complement of the color the caller asked for.
+        inline void HealthySessionWithColor(Remote::Client::ClientSession& client, PeerReport& r, Uint32 rgba) {
             P::MGPMemoryBarrier barrier{};
             barrier.Bits = 0x2000u;
             r.applied = Emit(client, P::MGPWireOp::MemoryBarrier, &barrier, sizeof(barrier)) ? 1 : 0;
@@ -343,7 +492,8 @@ namespace {
             framebuffer.Width = framebuffer.Height = 8;
             framebuffer.Layers = framebuffer.Samples = 1;
             framebuffer.FixedSampleLocations = 1;
-            for (auto& drawBuffer : framebuffer.DrawBuffers) drawBuffer = -1;
+            for (auto& drawBuffer : framebuffer.DrawBuffers)
+                drawBuffer = -1;
             framebuffer.DrawBuffers[0] = 0;
             framebuffer.ContentHash = 1;
             P::MGPPixelPackState pack{};
@@ -356,7 +506,8 @@ namespace {
             const P::MGPipeHandle unboundSampler = P::kMGPipeNullHandle;
             const P::MGPContextValues context{};
             MobileGL::RenderStateParameters params{};
-            for (auto& mask : params.ColorMasks) mask = MobileGL::BoolVec4(true, true, true, true);
+            for (auto& mask : params.ColorMasks)
+                mask = MobileGL::BoolVec4(true, true, true, true);
             std::vector<Uint8> pipelineBytes(P::kMGPipePipelineChunkBytes, 0);
             P::MGPipeGatherPipelineBytes(params, pipelineBytes.data());
             P::MGPRenderStateDesc cso{};
@@ -373,7 +524,8 @@ namespace {
                 return Note(r, "the render state was not applied");
             if (!Emit(client, P::MGPWireOp::SetFramebufferState, &framebuffer, sizeof(framebuffer)) ||
                 !Emit(client, P::MGPWireOp::SetPixelPackState, &pack, sizeof(pack)) ||
-                !Emit(client, P::MGPWireOp::SetSamplerViews, &views, sizeof(views), &unboundView, sizeof(unboundView)) ||
+                !Emit(client, P::MGPWireOp::SetSamplerViews, &views, sizeof(views), &unboundView,
+                      sizeof(unboundView)) ||
                 !Emit(client, P::MGPWireOp::BindSamplerStates, &samplers, sizeof(samplers), &unboundSampler,
                       sizeof(unboundSampler)) ||
                 !Emit(client, P::MGPWireOp::SetContextValues, &context, sizeof(context)))
@@ -384,8 +536,10 @@ namespace {
             clear.DrawBufferIndex = 0;
             clear.BufferMask = GL_COLOR_BUFFER_BIT;
             clear.ValueClass = P::kMGPipeClearValueClassFloat;
-            const float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
-            std::memcpy(clear.ColorValue, green, sizeof(green));
+            const float color[4] = {
+                static_cast<float>(rgba & 0xFFu) / 255.0f, static_cast<float>((rgba >> 8) & 0xFFu) / 255.0f,
+                static_cast<float>((rgba >> 16) & 0xFFu) / 255.0f, static_cast<float>((rgba >> 24) & 0xFFu) / 255.0f};
+            std::memcpy(clear.ColorValue, color, sizeof(color));
             if (!Emit(client, P::MGPWireOp::Clear, &clear, sizeof(clear))) return Note(r, "clear not applied");
             P::MGPReadbackInfo read{};
             read.Res = P::kMGPipeNullHandle;
@@ -401,6 +555,12 @@ namespace {
             r.status = status;
             if (seq == Remote::Wire::kInvalidSeq || replySize != sizeof(texel)) return Note(r, "no read-back");
             std::memcpy(&r.pixel, texel, sizeof(r.pixel));
+        }
+
+        // The green every existing caller asked for, with the two-argument signature a
+        // `std::function<void(ClientSession&, PeerReport&)>` can be built from.
+        inline void HealthySession(Remote::Client::ClientSession& client, PeerReport& r) {
+            HealthySessionWithColor(client, r, 0xFF00FF00u);
         }
     } // namespace P12
 

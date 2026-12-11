@@ -18,18 +18,19 @@
 
 #include <Config.h>
 #include <MG_State/GLState/BufferState/BufferObject.h>
+#include <MG_Pipe/PipeApply.h>
 #include <MG_State/GLState/Core.h>
 #include <MG_State/GLState/TextureState/TextureObjectBuffer.h>
 #include <MG_State/GLState/TextureState/TextureState.h>
 #include <MG_Util/Metrics/PipeStats.h>
 
-#if MOBILEGL_PIPE_PUSH
 #include <MG_Backend/DirectGLES/Managers.h>
-#endif
 
 #if MOBILEGL_BUILD_DISAGGREGATED
 #include <MG_Remote/Client/GpuWritePending.h>
-#include <MG_Remote/Client/PersistentMapTracker.h>
+#include <MG_State/GLState/BufferState/PersistentMapTracker.h>
+#include <MG_Remote/Client/AdoptTierChoice.h>
+#include <MG_Remote/Transport/AdoptTier.h>
 #endif
 
 using namespace MobileGL;
@@ -37,24 +38,46 @@ using namespace MobileGL;
 namespace {
 
 #if MOBILEGL_BUILD_DISAGGREGATED
+    using MG_Record::GpuWriteProducer;
+    using MG_Record::PersistentMapTracker;
     using MG_State::GLState::BufferObject;
-    using MG_Remote::Client::GpuWriteProducer;
-    using MG_Remote::Client::PersistentMapTracker;
 
     // A backend that MINTS a persistent mapping, for the one case that needs the adopted arm
-    // (TheAdoptedArmIsNotAMemberAndItIsTheChainRowThatSaysSo). Only AcquirePersistentMap is
-    // filled in: the frontend null-checks every op individually, and a table with one live
-    // member is the smallest thing that makes AcquireMemoryRange's legacy adoption arm fire.
-    // The storage is the CASE's, not this table's - AdoptPersistentMap keeps the pointer and
-    // never owns it - so the base travels through a file-scope variable the case sets and
-    // clears around the one acquisition it wants minted.
+    // (TheAdoptedArmIsNotAMemberAndItIsTheChainRowThatSaysSo): a resource op table (P13: the
+    // only buffer op table there is) whose one live member is MapPersistent. The storage is the
+    // CASE's, not this table's - AdoptPersistentMap keeps the pointer and never owns it - so the
+    // base travels through a file-scope variable the case sets and clears.
     void* g_mintedPersistentBase = nullptr;
-    void* MintPersistentMap(BufferObject&) { return g_mintedPersistentBase; }
-    const MG_State::GLState::BufferBackendOps g_mintingBufferOps = [] {
-        MG_State::GLState::BufferBackendOps ops{};
-        ops.AcquirePersistentMap = &MintPersistentMap;
+    void* MintPersistentMap(MG_Pipe::MGPipeHandle, Uint64, const void*) {
+        return g_mintedPersistentBase;
+    }
+    const MG_Pipe::MGPipeResourceOps g_mintingResourceOps = [] {
+        MG_Pipe::MGPipeResourceOps ops{};
+        ops.MapPersistent = &MintPersistentMap;
         return ops;
     }();
+
+    struct ScopedMintingOps {
+        ScopedMintingOps() : m_ops(MG_Pipe::MGPipeGetResourceOps()) {
+            MG_Pipe::MGPipeSetResourceOps(&g_mintingResourceOps);
+        }
+        ~ScopedMintingOps() { MG_Pipe::MGPipeSetResourceOps(m_ops); }
+        const MG_Pipe::MGPipeResourceOps* m_ops;
+    };
+
+    // Buffer creation, mapping and destruction use synchronous monolith records.
+    struct ScopedMonolithResources {
+        ScopedMonolithResources() : m_transport(MG_Config::Transport), m_push(MG_Config::Features.PipePush) {
+            MG_Config::Transport = MG_Config::TransportMode::Monolith;
+            MG_Config::Features.PipePush |= MG_Pipe::kMGPipeSubsystemResources;
+        }
+        ~ScopedMonolithResources() {
+            MG_Config::Features.PipePush = m_push;
+            MG_Config::Transport = m_transport;
+        }
+        MG_Config::TransportMode m_transport;
+        Uint64 m_push;
+    };
 
     // Everything in this package is gated on `Transport != Monolith`, so every case has to
     // put the process into a split configuration and put it back. A fixture rather than a
@@ -65,29 +88,26 @@ namespace {
     protected:
         void SetUp() override {
             m_transport = MG_Config::Transport;
-            m_blockKb = MG_Config::Ipc.PersistentBlockKb;
             m_adoptTier = MG_Config::Ipc.AdoptTier;
             m_pipeStats = MG_Config::Features.PipeStats;
-            m_context = Move(MG_State::pGLContext);
+            m_context = MG_State::pGLContext.Take();
             MG_State::pGLContext = MakeUnique<MG_State::GLState::GLContext>();
             MG_Config::Transport = MG_Config::TransportMode::InProcess;
-            MG_Config::Ipc.PersistentBlockKb = 64;
             MG_Config::Ipc.AdoptTier = 2;
             MG_Config::Features.PipeStats = true;
             MG_Util::PipeStats::Init();
             PersistentMapTracker::Instance().ClearForTest();
-            MG_Remote::Client::ResetProducerMarkCountsForTest();
+            MG_Record::ResetProducerMarkCountsForTest();
         }
         void TearDown() override {
             // Belt and braces for the one case that installs a minting backend: a table left
             // behind would make the NEXT case's acquisition land in the adopted arm, and every
             // membership assertion in this file would then be about a different code path.
-            MG_State::GLState::SetBufferBackendOps(nullptr);
             g_mintedPersistentBase = nullptr;
+            MG_Remote::Transport::ForgetAdoptTierSettlementForTest();
             PersistentMapTracker::Instance().ClearForTest();
             MG_State::pGLContext = Move(m_context);
             MG_Config::Transport = m_transport;
-            MG_Config::Ipc.PersistentBlockKb = m_blockKb;
             MG_Config::Ipc.AdoptTier = m_adoptTier;
             MG_Config::Features.PipeStats = m_pipeStats;
             MG_Util::PipeStats::Init();
@@ -100,17 +120,16 @@ namespace {
         }
 
         MG_Config::TransportMode m_transport = MG_Config::TransportMode::Monolith;
-        Uint32 m_blockKb = 64;
         Uint32 m_adoptTier = 2;
         Bool m_pipeStats = false;
-        UniquePtr<MG_State::GLState::GLContext> m_context;
+        SharedPtr<MG_State::GLState::GLContext> m_context;
     };
 #endif
 
-#define MGL_SPLIT_ONLY_OR_SKIP()                                                                   \
-    do {                                                                                           \
-        GTEST_SKIP() << "the client-side GPU-write set and the persistent-map push exist only in "  \
-                        "a MOBILEGL_BUILD_DISAGGREGATED build";                                    \
+#define MGL_SPLIT_ONLY_OR_SKIP()                                                                                       \
+    do {                                                                                                               \
+        GTEST_SKIP() << "the client-side GPU-write set and the persistent-map push exist only in "                     \
+                        "a MOBILEGL_BUILD_DISAGGREGATED build";                                                        \
     } while (0)
 
 } // namespace
@@ -121,38 +140,37 @@ namespace {
 
 #if MOBILEGL_BUILD_DISAGGREGATED
 
-// Row 0 - DirectGLES.cpp:570 / UniformManager.cpp:1231.
+// Row 0 - SyncBufferBindingPointsByRecord (DirectGLES.cpp) / ResolveStorageBufferDescriptor (UniformManager.cpp).
 TEST_F(SplitBufferSet, Row0EverySsboBindingPointIsMarkedByADraw) {
     auto ssbo = MakeBuffer(11u, 256);
     MG_State::pGLContext->GetBufferBindingPoint(BufferTarget::ShaderStorage, 0).Bind(ssbo);
     MG_State::pGLContext->TouchBufferBindingPoint(BufferTarget::ShaderStorage, 0);
 
-    MG_Remote::Client::MarkGpuWritesForDraw();
+    MG_Record::MarkGpuWritesForDraw();
 
-    EXPECT_EQ(MG_Remote::Client::ProducerMarkCount(GpuWriteProducer::ShaderStorageBinding), 1u)
+    EXPECT_EQ(MG_Record::ProducerMarkCount(GpuWriteProducer::ShaderStorageBinding), 1u)
         << "a draw with an SSBO bound must mark it: the shader writes into the driver's buffer, "
            "behind the shadow glMapBuffer and glGetBufferSubData read";
 }
 
-// Row 1 - DirectGLES.cpp:618. The point of a counter is that the shader increments it.
+// Row 1 - SyncAtomicCounterBuffers (DirectGLES.cpp). The point of a counter is that the shader increments it.
 TEST_F(SplitBufferSet, Row1EveryBoundAtomicCounterIsMarkedByADraw) {
     auto counter = MakeBuffer(12u, 64);
     MG_State::pGLContext->GetBufferBindingPoint(BufferTarget::AtomicCounter, 0).Bind(counter);
     MG_State::pGLContext->TouchBufferBindingPoint(BufferTarget::AtomicCounter, 0);
 
-    MG_Remote::Client::MarkGpuWritesForDraw();
+    MG_Record::MarkGpuWritesForDraw();
 
-    EXPECT_EQ(MG_Remote::Client::ProducerMarkCount(GpuWriteProducer::AtomicCounterBinding), 1u);
+    EXPECT_EQ(MG_Record::ProducerMarkCount(GpuWriteProducer::AtomicCounterBinding), 1u);
 }
 
-// Row 2's DISCRIMINATOR - DirectGLES.cpp:2354-2357. This is the one row whose backend twin is
+// Row 2's DISCRIMINATOR - IsWritableImageBufferView (DirectGLESTextures.cpp). This is the one row whose backend twin is
 // narrow on purpose, so the narrowness is what the case is about: a GL_READ_ONLY image binding
 // must NOT be marked, or the next map waits on and re-reads a dispatch that cannot have changed
 // a byte of it.
 TEST_F(SplitBufferSet, Row2OnlyAWritableImageBufferTextureCounts) {
     MG_State::GLState::ImageTextureBinding empty{};
-    EXPECT_FALSE(MG_Remote::Client::ImageUnitIsAWritableBufferTexture(empty))
-        << "an unbound image unit is not a GPU write";
+    EXPECT_FALSE(MG_Record::ImageUnitIsAWritableBufferTexture(empty)) << "an unbound image unit is not a GPU write";
 
     auto texture = MakeShared<MG_State::GLState::TextureObjectBuffer>(7u);
     auto backing = MakeBuffer(13u, 128);
@@ -161,13 +179,13 @@ TEST_F(SplitBufferSet, Row2OnlyAWritableImageBufferTextureCounts) {
     MG_State::GLState::ImageTextureBinding readOnly{};
     readOnly.Texture = texture;
     readOnly.Access = GL_READ_ONLY;
-    EXPECT_FALSE(MG_Remote::Client::ImageUnitIsAWritableBufferTexture(readOnly))
+    EXPECT_FALSE(MG_Record::ImageUnitIsAWritableBufferTexture(readOnly))
         << "a GL_READ_ONLY image binding is left alone by the backend twin and must be left "
            "alone here";
 
     MG_State::GLState::ImageTextureBinding writable = readOnly;
     writable.Access = GL_READ_WRITE;
-    EXPECT_TRUE(MG_Remote::Client::ImageUnitIsAWritableBufferTexture(writable));
+    EXPECT_TRUE(MG_Record::ImageUnitIsAWritableBufferTexture(writable));
 }
 
 // Row 2's WALK, through the image unit the context actually holds.
@@ -185,14 +203,14 @@ TEST_F(SplitBufferSet, Row2AWritableImageBufferTextureIsMarkedByADraw) {
     binding.Access = GL_WRITE_ONLY;
     MG_State::pGLContext->NoteImageUnitTouched(0);
 
-    MG_Remote::Client::MarkGpuWritesForDraw();
+    MG_Record::MarkGpuWritesForDraw();
 
-    EXPECT_EQ(MG_Remote::Client::ProducerMarkCount(GpuWriteProducer::WritableImageBufferTexture), 1u);
+    EXPECT_EQ(MG_Record::ProducerMarkCount(GpuWriteProducer::WritableImageBufferTexture), 1u);
 
     binding = MG_State::GLState::ImageTextureBinding{};
 }
 
-// Row 2's BOUND, and it is the half an optimisation is allowed to get wrong in exactly one
+// Row 2's BOUND, and it is the half an optimization is allowed to get wrong in exactly one
 // direction (P5d round 3, package C). The sweep used to be MAX_TEXTURE_IMAGE_UNITS wide on every
 // draw - 2.15% self of the GL thread on the Minecraft inproc profile, in a workload with no image
 // binding anywhere - and is now bounded by the frontend's image-unit high-water mark.
@@ -215,76 +233,56 @@ TEST_F(SplitBufferSet, Row2TheSweepIsBoundedByTheImageUnitHighWaterMark) {
     binding.Texture = texture;
     binding.Access = GL_READ_WRITE;
 
-    MG_Remote::Client::MarkGpuWritesForDraw();
-    EXPECT_EQ(MG_Remote::Client::ProducerMarkCount(GpuWriteProducer::WritableImageBufferTexture), 0u)
+    MG_Record::MarkGpuWritesForDraw();
+    EXPECT_EQ(MG_Record::ProducerMarkCount(GpuWriteProducer::WritableImageBufferTexture), 0u)
         << "the mark has never moved, so the sweep must not walk a single unit";
 
     MG_State::pGLContext->NoteImageUnitTouched(kUnit);
-    MG_Remote::Client::MarkGpuWritesForDraw();
-    EXPECT_EQ(MG_Remote::Client::ProducerMarkCount(GpuWriteProducer::WritableImageBufferTexture), 1u)
+    MG_Record::MarkGpuWritesForDraw();
+    EXPECT_EQ(MG_Record::ProducerMarkCount(GpuWriteProducer::WritableImageBufferTexture), 1u)
         << "a unit at the mark is inside the walk";
 
     binding = MG_State::GLState::ImageTextureBinding{};
 }
 
-// Row 3 - VulkanRenderer.cpp:11618. With no capture active there is nothing to mark, and that
-// gate is the half worth pinning: a mark taken with no active capture would mark whatever the
-// binding points happened to hold from a previous one.
+// Row 3 - BeginWireXfbCaptureForDraw() in WireDraw.cpp, which VulkanRenderer::BeginXfbCaptureForDraw()
+// calls. With no capture active there is nothing to mark, and that gate is the half worth pinning: a mark
+// taken with no active capture would mark whatever the binding points happened to hold from a previous one.
 TEST_F(SplitBufferSet, Row3TransformFeedbackTargetsAreOnlyMarkedWhileACaptureIsActive) {
     auto target = MakeBuffer(15u, 256);
     MG_State::pGLContext->GetBufferBindingPoint(BufferTarget::TransformFeedback, 0).Bind(target);
     MG_State::pGLContext->TouchBufferBindingPoint(BufferTarget::TransformFeedback, 0);
 
     ASSERT_FALSE(MG_State::pGLContext->IsTransformFeedbackActive());
-    MG_Remote::Client::MarkGpuWritesForDraw();
-    EXPECT_EQ(MG_Remote::Client::ProducerMarkCount(GpuWriteProducer::TransformFeedbackCapture), 0u);
+    MG_Record::MarkGpuWritesForDraw();
+    EXPECT_EQ(MG_Record::ProducerMarkCount(GpuWriteProducer::TransformFeedbackCapture), 0u);
 
     // The marking itself, driven at the row rather than through the capture state machine.
-    MG_Remote::Client::MarkBufferForProducer(target, GpuWriteProducer::TransformFeedbackCapture);
-    EXPECT_EQ(MG_Remote::Client::ProducerMarkCount(GpuWriteProducer::TransformFeedbackCapture), 1u);
+    MG_Record::MarkBufferForProducer(target, GpuWriteProducer::TransformFeedbackCapture);
+    EXPECT_EQ(MG_Record::ProducerMarkCount(GpuWriteProducer::TransformFeedbackCapture), 1u);
 }
 
 // Row 4 - P5's own: glReadPixels into a bound GL_PIXEL_PACK_BUFFER.
 TEST_F(SplitBufferSet, Row4AReadPixelsIntoAPackPboMarksThePbo) {
-    MG_Remote::Client::MarkReadPixelsPackBuffer();
-    EXPECT_EQ(MG_Remote::Client::ProducerMarkCount(GpuWriteProducer::ReadPixelsPackBuffer), 0u)
+    MG_Record::MarkReadPixelsPackBuffer();
+    EXPECT_EQ(MG_Record::ProducerMarkCount(GpuWriteProducer::ReadPixelsPackBuffer), 0u)
         << "a read into client memory binds no PBO and must mark nothing";
 
     auto pbo = MakeBuffer(16u, 1024);
     MG_State::pGLContext->GetBufferBindingSlot(BufferTarget::PixelPack).Bind(pbo);
-    MG_Remote::Client::MarkReadPixelsPackBuffer();
-    EXPECT_EQ(MG_Remote::Client::ProducerMarkCount(GpuWriteProducer::ReadPixelsPackBuffer), 1u);
+    MG_Record::MarkReadPixelsPackBuffer();
+    EXPECT_EQ(MG_Record::ProducerMarkCount(GpuWriteProducer::ReadPixelsPackBuffer), 1u);
 }
 
 // Row 5 - P5's own: glEndTransformFeedback, in place of the unbounded ClientWaitSync.
 TEST_F(SplitBufferSet, Row5EndTransformFeedbackMarksTheCaptureTargets) {
     auto target = MakeBuffer(17u, 256);
     ASSERT_FALSE(MG_State::pGLContext->IsTransformFeedbackActive());
-    MG_Remote::Client::MarkEndTransformFeedbackCaptureTargets();
-    EXPECT_EQ(MG_Remote::Client::ProducerMarkCount(GpuWriteProducer::EndTransformFeedbackCapture), 0u);
+    MG_Record::MarkEndTransformFeedbackCaptureTargets();
+    EXPECT_EQ(MG_Record::ProducerMarkCount(GpuWriteProducer::EndTransformFeedbackCapture), 0u);
 
-    MG_Remote::Client::MarkBufferForProducer(target, GpuWriteProducer::EndTransformFeedbackCapture);
-    EXPECT_EQ(MG_Remote::Client::ProducerMarkCount(GpuWriteProducer::EndTransformFeedbackCapture), 1u);
-}
-
-// THE GATE ITSELF. On the monolith path the six backend sites are still the only producers and
-// a second marker would be new behaviour (D-J) - and rows 4 and 5 would remove a stall that
-// monolith is entitled to keep.
-TEST_F(SplitBufferSet, TheWholeSetIsInertOnTheMonolithPath) {
-    MG_Config::Transport = MG_Config::TransportMode::Monolith;
-    auto ssbo = MakeBuffer(18u, 256);
-    MG_State::pGLContext->GetBufferBindingPoint(BufferTarget::ShaderStorage, 0).Bind(ssbo);
-    MG_State::pGLContext->TouchBufferBindingPoint(BufferTarget::ShaderStorage, 0);
-
-    MG_Remote::Client::MarkGpuWritesForDraw();
-    MG_Remote::Client::MarkGpuWritesForDispatch();
-    MG_Remote::Client::MarkReadPixelsPackBuffer();
-    MG_Remote::Client::MarkEndTransformFeedbackCaptureTargets();
-
-    for (SizeT row = 0; row < static_cast<SizeT>(GpuWriteProducer::Count); ++row) {
-        EXPECT_EQ(MG_Remote::Client::ProducerMarkCount(static_cast<GpuWriteProducer>(row)), 0u)
-            << "row " << row << " fired with Transport == Monolith";
-    }
+    MG_Record::MarkBufferForProducer(target, GpuWriteProducer::EndTransformFeedbackCapture);
+    EXPECT_EQ(MG_Record::ProducerMarkCount(GpuWriteProducer::EndTransformFeedbackCapture), 1u);
 }
 
 // =====================================================================================
@@ -298,8 +296,7 @@ TEST_F(SplitBufferSet, MembershipIsSyncPersistentMappedRangesOwnEarlyOutChain) {
     auto buffer = MakeBuffer(20u, 4096);
     EXPECT_FALSE(PersistentMapTracker::IsLivePersistentMap(*buffer)) << "not mapped";
 
-    buffer->AcquireMemoryRange(Range1D{0, 4096},
-                               BufferMappingAccessBit::Write | BufferMappingAccessBit::Persistent);
+    buffer->AcquireMemoryRange(Range1D{0, 4096}, BufferMappingAccessBit::Write | BufferMappingAccessBit::Persistent);
     ASSERT_FALSE(buffer->IsBackendPersistentMapped())
         << "the acquisition was minted, so this is the adopted arm and not the one under test";
     EXPECT_TRUE(PersistentMapTracker::IsLivePersistentMap(*buffer));
@@ -311,8 +308,7 @@ TEST_F(SplitBufferSet, MembershipIsSyncPersistentMappedRangesOwnEarlyOutChain) {
 
     // FLUSH_EXPLICIT is the early-out that is easiest to lose: the application announces its
     // own writes with glFlushMappedBufferRange, which already crosses as resource_flush_range.
-    buffer->AcquireMemoryRange(Range1D{0, 4096}, BufferMappingAccessBit::Write |
-                                                     BufferMappingAccessBit::Persistent |
+    buffer->AcquireMemoryRange(Range1D{0, 4096}, BufferMappingAccessBit::Write | BufferMappingAccessBit::Persistent |
                                                      BufferMappingAccessBit::FlushExplicit);
     EXPECT_FALSE(PersistentMapTracker::IsLivePersistentMap(*buffer));
     EXPECT_EQ(PersistentMapTracker::Instance().MemberCount(), 0u);
@@ -345,24 +341,24 @@ TEST_F(SplitBufferSet, TheAdoptedArmIsNotAMemberAndItIsTheChainRowThatSaysSo) {
     Vector<Uint8> minted(kSize, static_cast<Uint8>(0));
     g_mintedPersistentBase = minted.data();
 
-    auto adopted = MakeBuffer(27u, kSize);
     auto declined = MakeBuffer(28u, kSize);
 
     // The declined twin first, with no backend ops at all: same flags, same size, same call.
-    declined->AcquireMemoryRange(Range1D{0, kSize},
-                                 BufferMappingAccessBit::Write | BufferMappingAccessBit::Persistent);
+    declined->AcquireMemoryRange(Range1D{0, kSize}, BufferMappingAccessBit::Write | BufferMappingAccessBit::Persistent);
     ASSERT_FALSE(declined->IsBackendPersistentMapped());
     ASSERT_TRUE(PersistentMapTracker::IsLivePersistentMap(*declined))
         << "the emulated arm IS a member - if this fails the two halves are not comparable and the "
            "assertion below proves nothing";
 
+    // Replacing the backend ops revokes resident mappings. Keep the minting ops
+    // installed until the adopted buffer has been tested and destroyed.
+    const ScopedMintingOps minting;
+    SharedPtr<BufferObject> adopted;
     {
-        MG_State::GLState::SetBufferBackendOps(&g_mintingBufferOps);
-        MG_Config::Transport = MG_Config::TransportMode::Monolith;
+        const ScopedMonolithResources monolith;
+        adopted = MakeBuffer(27u, kSize);
         adopted->AcquireMemoryRange(Range1D{0, kSize},
                                     BufferMappingAccessBit::Write | BufferMappingAccessBit::Persistent);
-        MG_Config::Transport = MG_Config::TransportMode::InProcess;
-        MG_State::GLState::SetBufferBackendOps(nullptr);
     }
     ASSERT_TRUE(adopted->IsBackendPersistentMapped())
         << "the backend declined the mint, so there is no adopted arm here to ask about";
@@ -382,7 +378,7 @@ TEST_F(SplitBufferSet, TheAdoptedArmIsNotAMemberAndItIsTheChainRowThatSaysSo) {
 
     // The SET agrees with the predicate, asked through the production entry point rather than by
     // reading a member: NoteMapStateChanged is what every one of the five maintenance events
-    // calls, and it must refuse to enrol an adopted store.
+    // calls, and it must refuse to enroll an adopted store.
     PersistentMapTracker::Instance().NoteMapStateChanged(*adopted);
     EXPECT_EQ(PersistentMapTracker::Instance().MemberCount(), 1u)
         << "only the declined twin: enrolling an adopted store would make the push read its "
@@ -390,7 +386,7 @@ TEST_F(SplitBufferSet, TheAdoptedArmIsNotAMemberAndItIsTheChainRowThatSaysSo) {
 
     // ...and the consequence, which is the one that would actually corrupt something.
     const Uint64 before = MG_Util::PipeStats::TotalBytes(MG_Util::PipeStats::ByteClass::PersistentMapPush);
-    MG_Remote::Client::PushPersistentMapsBeforeVerb();
+    MG_Record::PushPersistentMapsBeforeVerb();
     EXPECT_EQ(MG_Util::PipeStats::TotalBytes(MG_Util::PipeStats::ByteClass::PersistentMapPush) - before,
               static_cast<Uint64>(kSize))
         << "the declined twin's 4096 bytes and nothing else: the adopted buffer must contribute no "
@@ -401,7 +397,10 @@ TEST_F(SplitBufferSet, TheAdoptedArmIsNotAMemberAndItIsTheChainRowThatSaysSo) {
     // being redefined, and a persistent map the application holds outlives every unmap by
     // definition (PipeResource.h:121-127). It is dropped here with the mapping still adopted,
     // which is also the shape ~BufferObject has to survive.
-    adopted.reset();
+    {
+        const ScopedMonolithResources monolith;
+        adopted.reset();
+    }
     g_mintedPersistentBase = nullptr;
 }
 
@@ -409,12 +408,11 @@ TEST_F(SplitBufferSet, TheAdoptedArmIsNotAMemberAndItIsTheChainRowThatSaysSo) {
 TEST_F(SplitBufferSet, ThePushCutsTheMappedSpanIntoBlocksAndMovesPmap) {
     constexpr SizeT kSize = 4u * 64u * 1024u; // exactly four 64 KiB blocks
     auto buffer = MakeBuffer(21u, kSize);
-    buffer->AcquireMemoryRange(Range1D{0, kSize},
-                               BufferMappingAccessBit::Write | BufferMappingAccessBit::Persistent);
+    buffer->AcquireMemoryRange(Range1D{0, kSize}, BufferMappingAccessBit::Write | BufferMappingAccessBit::Persistent);
     ASSERT_TRUE(PersistentMapTracker::IsLivePersistentMap(*buffer));
 
     const Uint64 before = MG_Util::PipeStats::TotalBytes(MG_Util::PipeStats::ByteClass::PersistentMapPush);
-    MG_Remote::Client::PushPersistentMapsBeforeVerb();
+    MG_Record::PushPersistentMapsBeforeVerb();
 
     EXPECT_EQ(PersistentMapTracker::Instance().BlocksPushed(), 4u)
         << "a 256 KiB span at a 64 KiB block size is four records, not one";
@@ -431,9 +429,8 @@ TEST_F(SplitBufferSet, ThePushCutsTheMappedSpanIntoBlocksAndMovesPmap) {
 TEST_F(SplitBufferSet, TheLastBlockIsTheRemainderAndNotAWholeBlock) {
     constexpr SizeT kSize = 64u * 1024u + 7u;
     auto buffer = MakeBuffer(22u, kSize);
-    buffer->AcquireMemoryRange(Range1D{0, kSize},
-                               BufferMappingAccessBit::Write | BufferMappingAccessBit::Persistent);
-    MG_Remote::Client::PushPersistentMapsBeforeVerb();
+    buffer->AcquireMemoryRange(Range1D{0, kSize}, BufferMappingAccessBit::Write | BufferMappingAccessBit::Persistent);
+    MG_Record::PushPersistentMapsBeforeVerb();
     EXPECT_EQ(PersistentMapTracker::Instance().BlocksPushed(), 2u);
     EXPECT_EQ(PersistentMapTracker::Instance().BytesPushed(), static_cast<Uint64>(kSize));
     buffer->ReleaseMemory(false);
@@ -450,8 +447,7 @@ TEST_F(SplitBufferSet, BothEdgesOfAWriteMapPublishOneStateRecord) {
     EXPECT_FALSE(buffer->HasLiveHostWritesForWire());
 
     const Uint64 beforeMap = buffer->GetChangeSerial();
-    buffer->AcquireMemoryRange(Range1D{0, kSize},
-                               BufferMappingAccessBit::Write | BufferMappingAccessBit::Persistent);
+    buffer->AcquireMemoryRange(Range1D{0, kSize}, BufferMappingAccessBit::Write | BufferMappingAccessBit::Persistent);
     EXPECT_TRUE(buffer->HasLiveHostWritesForWire());
     EXPECT_EQ(buffer->GetChangeSerial(), beforeMap + 1)
         << "the rising edge published nothing, so the server cannot know a host writer is live "
@@ -463,37 +459,6 @@ TEST_F(SplitBufferSet, BothEdgesOfAWriteMapPublishOneStateRecord) {
     EXPECT_EQ(buffer->GetChangeSerial(), beforeUnmap + 2)
         << "the unmap's own NotifyFlushMappedRange plus the falling-edge state record: without "
            "the second the record stays dirty for the buffer's life";
-}
-
-// E3(a)'s NEGATIVE CONTROL: 0 disables the push, it does not mean "one unlimited block" - and
-// it disables the STATE RECORDS with it. An earlier cut skipped the blocks and still shipped a
-// whole buffer at unmap, so a scenario that unmapped before reading back went green and the
-// control was dead.
-TEST_F(SplitBufferSet, AZeroBlockSizeTurnsThePushOffRatherThanMakingItUnlimited) {
-    MG_Config::Ipc.PersistentBlockKb = 0;
-    constexpr SizeT kSize = 128u * 1024u;
-    auto buffer = MakeBuffer(23u, kSize);
-
-    const Uint64 beforeMap = buffer->GetChangeSerial();
-    buffer->AcquireMemoryRange(Range1D{0, kSize},
-                               BufferMappingAccessBit::Write | BufferMappingAccessBit::Persistent);
-    ASSERT_TRUE(PersistentMapTracker::IsLivePersistentMap(*buffer));
-    EXPECT_EQ(buffer->GetChangeSerial(), beforeMap)
-        << "the rising-edge state record went out with the push disabled";
-
-    const Uint64 before = MG_Util::PipeStats::TotalBytes(MG_Util::PipeStats::ByteClass::PersistentMapPush);
-    MG_Remote::Client::PushPersistentMapsBeforeVerb();
-    EXPECT_EQ(PersistentMapTracker::Instance().BlocksPushed(), 0u);
-    EXPECT_EQ(MG_Util::PipeStats::TotalBytes(MG_Util::PipeStats::ByteClass::PersistentMapPush), before)
-        << "MOBILEGL_IPC_PERSISTENT_BLOCK_KB=0 must ship nothing, so that "
-           "PersistentCoherentMapScenario goes red under it";
-
-    const Uint64 beforeUnmap = buffer->GetChangeSerial();
-    buffer->ReleaseMemory(/*landStagedWrites=*/true);
-    EXPECT_EQ(buffer->GetChangeSerial(), beforeUnmap + 1)
-        << "with the push off the unmap must emit only its own NotifyFlushMappedRange - a "
-           "falling-edge record here delivers a whole buffer the control exists to withhold, "
-           "and a negative control that still delivers the bytes is not a control";
 }
 
 // The set does not keep a pointer to a dead buffer.
@@ -531,19 +496,86 @@ TEST_F(SplitBufferSet, UnderSplitTheWritebackClearsThePendingFlagAndNotTheReques
     // And with no readback route at all - no size, or a backend that registered no resource
     // ops - SyncGpuWrites must clear rather than block for ever. That is the ONE case
     // monolith's unconditional clear covers that a writeback cannot.
-    EXPECT_FALSE(MG_Remote::Client::BufferWritebackIsReachable(*buffer));
+    EXPECT_FALSE(MG_Record::BufferWritebackIsReachable(*buffer));
     buffer->SyncGpuWrites();
     EXPECT_FALSE(buffer->HasOutstandingGpuWrite());
 }
 
-// R-6's tier gate. T2 is the only tier P5 implements; the other two are a NAMED refusal and
-// their spelling exists now so the P11 negative control has one.
-TEST_F(SplitBufferSet, OnlyAdoptTierTwoIsImplemented) {
+// A writeback the client never asked for (a capture's end) drains whenever the client next
+// waits, which can be after a later record marked the same buffer written again. Only a
+// writeback produced by a record AFTER the mark's may retire it; an older one lands its bytes
+// and leaves the mark standing, so the next read still reconciles with the newer write.
+TEST_F(SplitBufferSet, AnOlderWritebackCannotRetireANewerGpuWriteMark) {
+    auto buffer = MakeBuffer(27u, 96);
+    Vector<Uint8> capture(96, static_cast<Uint8>(0x11));
+
+    // The capture closed at record 4; a dispatch emitted after record 6 re-marked the buffer.
+    buffer->MarkGpuWrittenAfter(6);
+    buffer->WritebackFromBackend(DataPtr{capture.data(), capture.size()}, 0, /*producedAtSeq=*/4);
+    EXPECT_TRUE(buffer->HasOutstandingGpuWrite())
+        << "the capture's writeback predates the dispatch and cannot vouch for its write";
+    buffer->WritebackFromBackend(DataPtr{capture.data(), capture.size()}, 0, /*producedAtSeq=*/6);
+    EXPECT_TRUE(buffer->HasOutstandingGpuWrite()) << "record 6 is the mark's own seq, not after it";
+
+    // The readback the next read emits is a later record, and it does retire the mark.
+    buffer->WritebackFromBackend(DataPtr{capture.data(), capture.size()}, 0, /*producedAtSeq=*/7);
+    EXPECT_FALSE(buffer->HasOutstandingGpuWrite());
+
+    // An unordered (synchronous) writeback keeps the old rule.
+    buffer->MarkGpuWrittenAfter(9);
+    buffer->WritebackFromBackend(DataPtr{capture.data(), capture.size()}, 0);
+    EXPECT_FALSE(buffer->HasOutstandingGpuWrite());
+
+    // A server-announced mark is drained in channel order, so it keeps the standing stamp: the
+    // readback the client emitted after its own mark at 10 still answers it.
+    buffer->MarkGpuWrittenAfter(10);
+    buffer->MarkGpuWrittenInChannelOrder();
+    buffer->WritebackFromBackend(DataPtr{capture.data(), capture.size()}, 0, /*producedAtSeq=*/11);
+    EXPECT_FALSE(buffer->HasOutstandingGpuWrite());
+}
+
+// The tier gate in P11 B2's shape (CONTRACT-P11 §1 and B2). 0 / 1 are SETTLED AT THE HANDSHAKE by
+// the data plane rather than discovered at the first map_persistent: a stream refuses them by name
+// and runs T2 on either side; over shared segments a client with 0 ASKS T0 (0), with 1 is refused
+// by name and asks T2, and a server serves by the client's ask (its own knob answers 2). None of
+// them dies any more (ID-P11-14). The at-use check trusts a settled session and still dies by
+// name for a map_persistent no handshake settled. The session halves are RemoteClientAdoptT0.*
+// and AdoptTierStreamTest.
+TEST_F(SplitBufferSet, TheAdoptTierIsSettledAtTheHandshakeAndNeverFatal) {
+    namespace Tier = MG_Remote::Transport;
     EXPECT_TRUE(MG_Remote::Client::AdoptTierIsEmulate());
-    MG_Config::Ipc.AdoptTier = 0;
-    EXPECT_DEATH(MG_Remote::Client::AdoptTierIsEmulate(), "");
-    MG_Config::Ipc.AdoptTier = 1;
-    EXPECT_DEATH(MG_Remote::Client::AdoptTierIsEmulate(), "");
+    for (const Uint32 tier : {0u, 1u}) {
+        SCOPED_TRACE(tier);
+        MG_Config::Ipc.AdoptTier = tier;
+        Tier::ForgetAdoptTierSettlementForTest();
+        EXPECT_DEATH(MG_Remote::Client::AdoptTierIsEmulate(), "UnimplementedAdoptTier.*no handshake settled");
+        Tier::ForgetAdoptTierSettlementForTest();
+        EXPECT_EQ(Tier::SettleAdoptTierAtHandshake(false, Tier::AdoptTierSide::Client), tier == 0 ? 0u : 2u);
+        EXPECT_EQ(Tier::AdoptTierAskFor(false), tier == 0 ? 0u : 2u);
+        EXPECT_EQ(Tier::AdoptTierAskFor(true), 2u);
+        EXPECT_TRUE(MG_Remote::Client::AdoptTierIsEmulate());
+        for (const auto side : {Tier::AdoptTierSide::Client, Tier::AdoptTierSide::Server}) {
+            Tier::ForgetAdoptTierSettlementForTest();
+            EXPECT_EQ(Tier::SettleAdoptTierAtHandshake(true, side), 2u);
+            EXPECT_TRUE(MG_Remote::Client::AdoptTierIsEmulate());
+        }
+        Tier::ForgetAdoptTierSettlementForTest();
+        EXPECT_EQ(Tier::SettleAdoptTierAtHandshake(false, Tier::AdoptTierSide::Server), 2u);
+        EXPECT_TRUE(MG_Remote::Client::AdoptTierIsEmulate());
+    }
+    // UNSET (the default since 2026-09-29): a T0 ask of its own kind over shared segments, 2 over a
+    // stream, and a session-free caller runs T2 quietly instead of dying - it never named a tier.
+    MG_Config::Ipc.AdoptTier = MG_Config::kAdoptTierUnset;
+    Tier::ForgetAdoptTierSettlementForTest();
+    EXPECT_TRUE(MG_Remote::Client::AdoptTierIsEmulate());
+    EXPECT_EQ(Tier::AdoptTierAskFor(false), Tier::kAdoptAskT0Default);
+    EXPECT_EQ(Tier::AdoptTierAskFor(true), 2u);
+    EXPECT_EQ(Tier::SettleAdoptTierAtHandshake(false, Tier::AdoptTierSide::Client), Tier::kAdoptAskT0Default);
+    for (const auto side : {Tier::AdoptTierSide::Client, Tier::AdoptTierSide::Server}) {
+        Tier::ForgetAdoptTierSettlementForTest();
+        EXPECT_EQ(Tier::SettleAdoptTierAtHandshake(true, side), 2u);
+    }
+    EXPECT_TRUE(MG_Remote::Client::AdoptTierIsEmulate());
     MG_Config::Ipc.AdoptTier = 2;
 }
 
@@ -587,10 +619,10 @@ TEST_F(SplitBufferSet, ASubPageMapIsOneProtectedPageAndAWriteThroughItFaults) {
 
     // Fresh state ships everything once, then re-arms; with nothing written a second push
     // ships nothing (and, with no edges, hashes nothing).
-    MG_Remote::Client::PushPersistentMapsBeforeVerb();
+    MG_Record::PushPersistentMapsBeforeVerb();
     EXPECT_EQ(PersistentMapTracker::Instance().BlocksPushed(), 1u);
     EXPECT_EQ(PersistentMapTracker::Instance().BytesPushed(), static_cast<Uint64>(kSize));
-    MG_Remote::Client::PushPersistentMapsBeforeVerb();
+    MG_Record::PushPersistentMapsBeforeVerb();
     EXPECT_EQ(PersistentMapTracker::Instance().BlocksPushed(), 1u);
 
     // The one page IS protected: a write through the application's pointer faults into the
@@ -600,7 +632,7 @@ TEST_F(SplitBufferSet, ASubPageMapIsOneProtectedPageAndAWriteThroughItFaults) {
     mapped[kSize - 1] = 0x5A;
     EXPECT_GT(PersistentMapTracker::FaultEpochForTest(), epochBefore)
         << "the sub-page map's page was not protected: the write did not fault";
-    MG_Remote::Client::PushPersistentMapsBeforeVerb();
+    MG_Record::PushPersistentMapsBeforeVerb();
     EXPECT_EQ(PersistentMapTracker::Instance().BlocksPushed(), 2u);
     EXPECT_EQ(PersistentMapTracker::Instance().BytesPushed(), static_cast<Uint64>(2 * kSize))
         << "the push is clamped to [begin, end) even though the protected page is wider";
@@ -670,6 +702,36 @@ TEST_F(SplitBufferSet, AShadowThatFailsThePageGranularTestKeepsTheInwardAlignmen
     store[extent - 1] = 1;
 }
 
+// P13 W5: THE MPROTECT ARM'S KILL SWITCH REACHES THE TRACKER. MOBILEGL_PIPE_PERSISTENT_MPROTECT=0
+// (Config.h RecordArmTable::PersistentMprotect) is for hosts whose own SIGSEGV use the chained
+// handler has not met - FCL is a JVM. Off, a new map is refused by the arm (the hash scan serves
+// it) even after the handler went in; back on, the same registration is tracked again.
+TEST_F(SplitBufferSet, TheMprotectSwitchSendsEveryNewMapToTheHashScan) {
+    if (!PersistentMapTracker::MprotectArmAvailableForTest()) {
+        GTEST_SKIP() << "no mprotect arm on this host (handler not installable, or the kernel "
+                        "page is not the tracker's 4 KB); the hash arm serves every map here";
+    }
+    MG_State::GLState::MapAlignedData store(2u * 4096u);
+    const SizeT extent = MG_State::GLState::ShadowAllocationBytesFor(store.capacity());
+    constexpr Uint64 kId = ~0ull - 11u;
+
+    const Uint32 saved = MG_Config::RecordArm.PersistentMprotect;
+    MG_Config::RecordArm.PersistentMprotect = 0;
+    EXPECT_FALSE(PersistentMapTracker::MprotectArmAvailableForTest());
+    EXPECT_EQ(PersistentMapTracker::TrackForTest(kId, store.data(), 0, 2u * 4096u, extent), nullptr)
+        << "the switch is off and the arm still took a new map";
+    MG_Config::RecordArm.PersistentMprotect = saved;
+
+    // The positive control: the same registration, switch back on, is the arm's.
+    ASSERT_TRUE(PersistentMapTracker::MprotectArmAvailableForTest());
+    const auto* slot = PersistentMapTracker::TrackForTest(kId, store.data(), 0, 2u * 4096u, extent);
+    ASSERT_NE(slot, nullptr);
+    EXPECT_EQ(slot->pageCount, 2u);
+    PersistentMapTracker::UntrackForTest(kId);
+    store[0] = 1;
+    store[extent - 1] = 1;
+}
+
 // THE DRAIN THE EPOCH SKIP RESTS ON. A fault marks a page and moves the epoch; the next
 // draw's walk consumes the epoch. If that walk pushed only the buffers the draw bound, a
 // faulted map the draw did NOT bind would be left marked, writable and unable to move the
@@ -687,10 +749,9 @@ TEST_F(SplitBufferSet, AFaultedMapTheDrawDidNotBindStillShipsBeforeTheDrawThatDo
     constexpr SizeT kSize = 4096; // one page, one block each
     auto a = MakeBuffer(29u, kSize);
     auto b = MakeBuffer(30u, kSize);
-    auto* aMapped = static_cast<Uint8*>(a->AcquireMemoryRange(
-        Range1D{0, kSize}, BufferMappingAccessBit::Write | BufferMappingAccessBit::Persistent));
-    b->AcquireMemoryRange(Range1D{0, kSize},
-                          BufferMappingAccessBit::Write | BufferMappingAccessBit::Persistent);
+    auto* aMapped = static_cast<Uint8*>(
+        a->AcquireMemoryRange(Range1D{0, kSize}, BufferMappingAccessBit::Write | BufferMappingAccessBit::Persistent));
+    b->AcquireMemoryRange(Range1D{0, kSize}, BufferMappingAccessBit::Write | BufferMappingAccessBit::Persistent);
     ASSERT_NE(aMapped, nullptr);
     ASSERT_NE(PersistentMapTracker::TrackedSlotForTest(*a), nullptr)
         << "both maps must be on the mprotect arm, or the epoch is not what decides";
@@ -739,31 +800,67 @@ TEST_F(SplitBufferSet, AFaultedMapTheDrawDidNotBindStillShipsBeforeTheDrawThatDo
 // pull and push name lists line for line and G14 allows build-split to ADD names but never to
 // remove one, so a case that exists only where it can run would break both gates for a reason
 // that has nothing to do with what it tests. It skips instead, and says why.
-TEST(SplitBufferSet, Row0EverySsboBindingPointIsMarkedByADraw) { MGL_SPLIT_ONLY_OR_SKIP(); }
-TEST(SplitBufferSet, Row1EveryBoundAtomicCounterIsMarkedByADraw) { MGL_SPLIT_ONLY_OR_SKIP(); }
-TEST(SplitBufferSet, Row2OnlyAWritableImageBufferTextureCounts) { MGL_SPLIT_ONLY_OR_SKIP(); }
-TEST(SplitBufferSet, Row2AWritableImageBufferTextureIsMarkedByADraw) { MGL_SPLIT_ONLY_OR_SKIP(); }
-TEST(SplitBufferSet, Row2TheSweepIsBoundedByTheImageUnitHighWaterMark) { MGL_SPLIT_ONLY_OR_SKIP(); }
+TEST(SplitBufferSet, Row0EverySsboBindingPointIsMarkedByADraw) {
+    MGL_SPLIT_ONLY_OR_SKIP();
+}
+TEST(SplitBufferSet, Row1EveryBoundAtomicCounterIsMarkedByADraw) {
+    MGL_SPLIT_ONLY_OR_SKIP();
+}
+TEST(SplitBufferSet, Row2OnlyAWritableImageBufferTextureCounts) {
+    MGL_SPLIT_ONLY_OR_SKIP();
+}
+TEST(SplitBufferSet, Row2AWritableImageBufferTextureIsMarkedByADraw) {
+    MGL_SPLIT_ONLY_OR_SKIP();
+}
+TEST(SplitBufferSet, Row2TheSweepIsBoundedByTheImageUnitHighWaterMark) {
+    MGL_SPLIT_ONLY_OR_SKIP();
+}
 TEST(SplitBufferSet, Row3TransformFeedbackTargetsAreOnlyMarkedWhileACaptureIsActive) {
     MGL_SPLIT_ONLY_OR_SKIP();
 }
-TEST(SplitBufferSet, Row4AReadPixelsIntoAPackPboMarksThePbo) { MGL_SPLIT_ONLY_OR_SKIP(); }
-TEST(SplitBufferSet, Row5EndTransformFeedbackMarksTheCaptureTargets) { MGL_SPLIT_ONLY_OR_SKIP(); }
-TEST(SplitBufferSet, TheWholeSetIsInertOnTheMonolithPath) { MGL_SPLIT_ONLY_OR_SKIP(); }
-TEST(SplitBufferSet, MembershipIsSyncPersistentMappedRangesOwnEarlyOutChain) { MGL_SPLIT_ONLY_OR_SKIP(); }
-TEST(SplitBufferSet, TheAdoptedArmIsNotAMemberAndItIsTheChainRowThatSaysSo) { MGL_SPLIT_ONLY_OR_SKIP(); }
-TEST(SplitBufferSet, ThePushCutsTheMappedSpanIntoBlocksAndMovesPmap) { MGL_SPLIT_ONLY_OR_SKIP(); }
-TEST(SplitBufferSet, TheLastBlockIsTheRemainderAndNotAWholeBlock) { MGL_SPLIT_ONLY_OR_SKIP(); }
-TEST(SplitBufferSet, BothEdgesOfAWriteMapPublishOneStateRecord) { MGL_SPLIT_ONLY_OR_SKIP(); }
-TEST(SplitBufferSet, AZeroBlockSizeTurnsThePushOffRatherThanMakingItUnlimited) { MGL_SPLIT_ONLY_OR_SKIP(); }
-TEST(SplitBufferSet, ADestroyedBufferLeavesTheSet) { MGL_SPLIT_ONLY_OR_SKIP(); }
-TEST(SplitBufferSet, UnderSplitTheWritebackClearsThePendingFlagAndNotTheRequest) { MGL_SPLIT_ONLY_OR_SKIP(); }
-TEST(SplitBufferSet, OnlyAdoptTierTwoIsImplemented) { MGL_SPLIT_ONLY_OR_SKIP(); }
-TEST(SplitBufferSet, ASubPageMapIsOneProtectedPageAndAWriteThroughItFaults) { MGL_SPLIT_ONLY_OR_SKIP(); }
+TEST(SplitBufferSet, Row4AReadPixelsIntoAPackPboMarksThePbo) {
+    MGL_SPLIT_ONLY_OR_SKIP();
+}
+TEST(SplitBufferSet, Row5EndTransformFeedbackMarksTheCaptureTargets) {
+    MGL_SPLIT_ONLY_OR_SKIP();
+}
+
+TEST(SplitBufferSet, MembershipIsSyncPersistentMappedRangesOwnEarlyOutChain) {
+    MGL_SPLIT_ONLY_OR_SKIP();
+}
+TEST(SplitBufferSet, TheAdoptedArmIsNotAMemberAndItIsTheChainRowThatSaysSo) {
+    MGL_SPLIT_ONLY_OR_SKIP();
+}
+TEST(SplitBufferSet, ThePushCutsTheMappedSpanIntoBlocksAndMovesPmap) {
+    MGL_SPLIT_ONLY_OR_SKIP();
+}
+TEST(SplitBufferSet, TheLastBlockIsTheRemainderAndNotAWholeBlock) {
+    MGL_SPLIT_ONLY_OR_SKIP();
+}
+TEST(SplitBufferSet, BothEdgesOfAWriteMapPublishOneStateRecord) {
+    MGL_SPLIT_ONLY_OR_SKIP();
+}
+TEST(SplitBufferSet, ADestroyedBufferLeavesTheSet) {
+    MGL_SPLIT_ONLY_OR_SKIP();
+}
+TEST(SplitBufferSet, UnderSplitTheWritebackClearsThePendingFlagAndNotTheRequest) {
+    MGL_SPLIT_ONLY_OR_SKIP();
+}
+TEST(SplitBufferSet, AnOlderWritebackCannotRetireANewerGpuWriteMark) {
+    MGL_SPLIT_ONLY_OR_SKIP();
+}
+TEST(SplitBufferSet, TheAdoptTierIsSettledAtTheHandshakeAndNeverFatal) {
+    MGL_SPLIT_ONLY_OR_SKIP();
+}
+TEST(SplitBufferSet, ASubPageMapIsOneProtectedPageAndAWriteThroughItFaults) {
+    MGL_SPLIT_ONLY_OR_SKIP();
+}
 TEST(SplitBufferSet, AShadowThatFailsThePageGranularTestKeepsTheInwardAlignmentAndItsEdges) {
     MGL_SPLIT_ONLY_OR_SKIP();
 }
-TEST(SplitBufferSet, AFaultedMapTheDrawDidNotBindStillShipsBeforeTheDrawThatDoes) { MGL_SPLIT_ONLY_OR_SKIP(); }
+TEST(SplitBufferSet, AFaultedMapTheDrawDidNotBindStillShipsBeforeTheDrawThatDoes) {
+    MGL_SPLIT_ONLY_OR_SKIP();
+}
 
 #endif // MOBILEGL_BUILD_DISAGGREGATED
 
@@ -775,7 +872,6 @@ TEST(SplitBufferSet, AFaultedMapTheDrawDidNotBindStillShipsBeforeTheDrawThatDoes
 // (a SEG_STAGE snapshot that no longer matches the queued range).
 // =====================================================================================
 
-#if MOBILEGL_PIPE_PUSH
 namespace {
     using MobileGL::MG_Backend::DirectGLES::BufferImpl::InvalidateFlushAccessFor;
     using MobileGL::MG_Backend::DirectGLES::BufferImpl::kEsprytInvalidateRangeMinBytes;
@@ -783,24 +879,24 @@ namespace {
 } // namespace
 
 TEST(EsprytFlushLadder, AWholeBufferRangeOrphansTheStore) {
-    EXPECT_EQ(InvalidateFlushAccessFor(0, kStore, 0, kStore, kStore, kStore),
+    EXPECT_EQ(InvalidateFlushAccessFor(0, kStore, 0, kStore, kStore, kStore, false),
               static_cast<GLbitfield>(GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT));
 }
 
 TEST(EsprytFlushLadder, ALargePartialRangeInvalidatesExactlyThatRange) {
     const SizeT start = 4096;
     const SizeT end = start + kEsprytInvalidateRangeMinBytes;
-    EXPECT_EQ(InvalidateFlushAccessFor(start, end, start, end, kStore, kStore),
+    EXPECT_EQ(InvalidateFlushAccessFor(start, end, start, end, kStore, kStore, false),
               static_cast<GLbitfield>(GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_RANGE_BIT));
 }
 
 TEST(EsprytFlushLadder, ASmallPartialRangeFallsThroughToTheStagingRing) {
-    EXPECT_EQ(InvalidateFlushAccessFor(4096, 4096 + 64, 4096, 4096 + 64, kStore, kStore), 0u)
+    EXPECT_EQ(InvalidateFlushAccessFor(4096, 4096 + 64, 4096, 4096 + 64, kStore, kStore, false), 0u)
         << "below the threshold the map WAITS out the WAR hazard on the CPU instead of "
            "substituting pages, which is the whole reason tier 2 exists";
 }
 
-// THE EDGE THAT HAS ALREADY DRAWN BLOOD (Managers.cpp:1125-1128): widening the map past the
+// THE EDGE THAT HAS ALREADY DRAWN BLOOD (FlushPendingRangesFrom, ManagersBuffers.cpp): widening the map past the
 // queued range clobbered GPU-written data - an SSBO counter beside the app's SubData - with
 // the stale shadow, SILENTLY. Under split the same shape arrives with a different cause: the
 // server may hold no pointer into the client's shadow (R-11), so `hostBase` becomes a
@@ -810,27 +906,75 @@ TEST(EsprytFlushLadder, AMapWiderThanTheQueuedRangeRefusesTierOne) {
     const SizeT queuedStart = 4096;
     const SizeT queuedEnd = queuedStart + kEsprytInvalidateRangeMinBytes;
     // Page-aligned outward, the exact widening the in-tree note records.
-    EXPECT_EQ(InvalidateFlushAccessFor(queuedStart, queuedEnd, 0, queuedEnd + 4096, kStore, kStore), 0u)
+    EXPECT_EQ(InvalidateFlushAccessFor(queuedStart, queuedEnd, 0, queuedEnd + 4096, kStore, kStore, false), 0u)
         << "a widened INVALIDATE_RANGE declares bytes dead that the shadow is not about to "
            "rewrite, and overwrites whatever the GPU put there";
     // And narrower, which is the same corruption read the other way round: bytes left
     // unwritten inside a range that has just been declared dead.
-    EXPECT_EQ(InvalidateFlushAccessFor(queuedStart, queuedEnd, queuedStart, queuedEnd - 8, kStore, kStore), 0u);
+    EXPECT_EQ(InvalidateFlushAccessFor(queuedStart, queuedEnd, queuedStart, queuedEnd - 8, kStore, kStore, false), 0u);
 }
 
 TEST(EsprytFlushLadder, AnEmptyRangeIsNeverTierOne) {
-    EXPECT_EQ(InvalidateFlushAccessFor(4096, 4096, 4096, 4096, kStore, kStore), 0u);
+    EXPECT_EQ(InvalidateFlushAccessFor(4096, 4096, 4096, 4096, kStore, kStore, false), 0u);
 }
-#else
-// The same five names in a pull build, for the G2/G14 reason above: the ladder's push arm
-// (FlushPendingRangesFrom) is the only one that carries this decision as a function - the pull
-// arm's FlushPendingRangesNow is byte-frozen against 5cb826b0 (ID-15) and may not grow one.
-#define MGL_PUSH_ONLY_OR_SKIP()                                                                    \
-    GTEST_SKIP() << "the three-tier ladder's push arm (FlushPendingRangesFrom) is what carries "    \
-                    "InvalidateFlushAccessFor; a pull build compiles the frozen arm instead"
-TEST(EsprytFlushLadder, AWholeBufferRangeOrphansTheStore) { MGL_PUSH_ONLY_OR_SKIP(); }
-TEST(EsprytFlushLadder, ALargePartialRangeInvalidatesExactlyThatRange) { MGL_PUSH_ONLY_OR_SKIP(); }
-TEST(EsprytFlushLadder, ASmallPartialRangeFallsThroughToTheStagingRing) { MGL_PUSH_ONLY_OR_SKIP(); }
-TEST(EsprytFlushLadder, AMapWiderThanTheQueuedRangeRefusesTierOne) { MGL_PUSH_ONLY_OR_SKIP(); }
-TEST(EsprytFlushLadder, AnEmptyRangeIsNeverTierOne) { MGL_PUSH_ONLY_OR_SKIP(); }
-#endif // MOBILEGL_PIPE_PUSH
+
+// dev f973008c's rule on the push arm (P8-MF): Adreno 830 loses an upload-ring copy still queued
+// on a store when a partial range-invalidating map of that store overtakes it, so a partial range
+// waits behind the copy on the ring. The whole-buffer orphan-map is exempt.
+TEST(EsprytFlushLadder, APartialRangeDoesNotOvertakeAQueuedRingCopy) {
+    const SizeT start = 4096;
+    const SizeT end = start + kEsprytInvalidateRangeMinBytes;
+    EXPECT_EQ(InvalidateFlushAccessFor(start, end, start, end, kStore, kStore, true), 0u)
+        << "a range-invalidating map of a store with a queued ring copy loses the copy on Adreno 830";
+    EXPECT_EQ(InvalidateFlushAccessFor(0, kStore, 0, kStore, kStore, kStore, true),
+              static_cast<GLbitfield>(GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT))
+        << "the whole-buffer orphan-map rewrites every byte from the shadow the copies were taken from";
+}
+
+// P15: the small-store write rename. A partial range of a small store is drained as the whole
+// store - tier 1's orphan-map - instead of one upload-ring copy job per range, but only while the
+// host bytes are the store byte for byte, and only while the bytes nobody asked for stay small.
+namespace {
+    using MobileGL::MG_Backend::DirectGLES::BufferImpl::kEsprytWholeStoreRenameMaxBytes;
+    using MobileGL::MG_Backend::DirectGLES::BufferImpl::kEsprytWholeStoreRenameMaxExtraBytes;
+    using MobileGL::MG_Backend::DirectGLES::BufferImpl::WholeStoreRenameApplies;
+} // namespace
+
+TEST(EsprytFlushLadder, ASmallStoreWhoseHostBytesAreTheStoreIsRenamedWhole) {
+    // Minecraft's immediate-mode shape: 96 of a 288-byte vertex store, from offset 0.
+    EXPECT_TRUE(WholeStoreRenameApplies(288, 288, 96, true, false, true));
+    EXPECT_TRUE(WholeStoreRenameApplies(kEsprytWholeStoreRenameMaxBytes, kEsprytWholeStoreRenameMaxBytes,
+                                        kEsprytWholeStoreRenameMaxBytes - kEsprytWholeStoreRenameMaxExtraBytes, true,
+                                        false, true));
+    // And the renamed range is one tier 1 takes as the whole-buffer orphan-map, with or without a
+    // ring copy still queued on the store.
+    EXPECT_EQ(InvalidateFlushAccessFor(0, 288, 0, 288, 288, 288, true),
+              static_cast<GLbitfield>(GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT));
+}
+
+TEST(EsprytFlushLadder, ARenameThatWouldMoveTooManyUnaskedBytesKeepsItsQueuedRanges) {
+    EXPECT_FALSE(WholeStoreRenameApplies(kEsprytWholeStoreRenameMaxBytes + 1, kEsprytWholeStoreRenameMaxBytes + 1,
+                                         kEsprytWholeStoreRenameMaxBytes + 1, true, false, true))
+        << "above the store bound the queue is drained as it stands";
+    // The 1.21.5 trace's other shape: 128 bytes into a 53 KiB index store.
+    EXPECT_FALSE(WholeStoreRenameApplies(53824, 53824, 128, true, false, true))
+        << "rewriting 53 KiB for a 128-byte write moves more bytes than the copy job it saves";
+    EXPECT_FALSE(
+        WholeStoreRenameApplies(16384, 16384, 16384 - kEsprytWholeStoreRenameMaxExtraBytes - 1, true, false, true));
+    EXPECT_FALSE(WholeStoreRenameApplies(0, 0, 0, true, false, true));
+    EXPECT_FALSE(WholeStoreRenameApplies(288, 288, 0, true, false, true)) << "nothing queued, nothing to rename";
+}
+
+// The refusals are the widening rule: the rename rewrites bytes outside the queued ranges, which
+// is exact only when the host copy holds them.
+TEST(EsprytFlushLadder, AStoreHoldingBytesTheHostCopyDoesNotIsNeverRenamed) {
+    EXPECT_FALSE(WholeStoreRenameApplies(288, 288, 96, true, true, true))
+        << "a shader-written (or coherent, imported, resident-written) store would get the stale "
+           "host bytes back over what the GPU put there";
+    EXPECT_FALSE(WholeStoreRenameApplies(288, 288, 96, false, false, true))
+        << "under split a staged copy that does not cover the store has no bytes for the rest of it";
+    EXPECT_FALSE(WholeStoreRenameApplies(288, 576, 96, true, false, true))
+        << "a store the frontend has already resized is a respecify, not a rename";
+    EXPECT_FALSE(WholeStoreRenameApplies(288, 288, 96, true, false, false))
+        << "without tier 1's map the whole store would only be a bigger ring copy";
+}

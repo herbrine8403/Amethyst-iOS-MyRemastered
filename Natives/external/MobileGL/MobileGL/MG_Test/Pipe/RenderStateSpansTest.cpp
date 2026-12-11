@@ -60,14 +60,12 @@
 #include "Includes.h"
 #include <MG_Pipe/MGPipe.h>
 
-#if MOBILEGL_PIPE_PUSH
 #include <MG_Backend/MGPipe/PipeInputs.h>
 #include <MG_Pipe/MGPipeRenderStateSpans.h>
 #include <MG_Pipe/PipeApply.h>
 #include <MG_State/GLState/Core.h>
 #include <MG_State/GLState/RenderState/RenderState.h>
 #include <MG_Test/ScopedPipeVerb.h>
-#endif
 
 using namespace MobileGL;
 using namespace MobileGL::MG_Pipe;
@@ -94,7 +92,6 @@ namespace {
 #endif
     }
 
-#if MOBILEGL_PIPE_PUSH
     using MG_State::GLState::RenderState;
     using GLContext = MG_State::GLState::GLContext;
 
@@ -111,7 +108,7 @@ namespace {
         SizeT Size;
     };
 
-#define MGP_RS_MEMBER_ROW(name) \
+#define MGP_RS_MEMBER_ROW(name)                                                                                        \
     Member{#name, offsetof(RenderStateParameters, name), sizeof(RenderStateParameters::name)},
     constexpr Member kMembers[] = {MGP_FIELDS_RenderStateParameters(MGP_RS_MEMBER_ROW)};
 #undef MGP_RS_MEMBER_ROW
@@ -137,7 +134,9 @@ namespace {
         return OverlapWith(kMGPipeDynamicChunks, kMGPipeDynamicChunkCount, offset, size) == size;
     }
 
-    Bool IsWhollyPipeline(SizeT offset, SizeT size) { return PipelineBytesOf(offset, size) == size; }
+    Bool IsWhollyPipeline(SizeT offset, SizeT size) {
+        return PipelineBytesOf(offset, size) == size;
+    }
 
     // ---------------------------------------------------------------------------------
     // D5's 25 kDraw derivations against the frontend getters they were transcribed from.
@@ -149,60 +148,60 @@ namespace {
     // ---------------------------------------------------------------------------------
     void ExpectDerivedDrawFieldsMatch(GLContext& ctx, const char* tag) {
         SCOPED_TRACE(tag);
-        EXPECT_EQ(gPipeInputs.GetBlendColor(), ctx.GetBlendColor());
+        EXPECT_EQ(gPipeInputs->GetBlendColor(), ctx.GetBlendColor());
         for (Uint i = 0; i < kMGMaxDrawBuffers; ++i) {
             BlendEquation gotColor{}, gotAlpha{}, wantColor{}, wantAlpha{};
-            gPipeInputs.GetBlendEquationIndexed(i, gotColor, gotAlpha);
+            gPipeInputs->GetBlendEquationIndexed(i, gotColor, gotAlpha);
             ctx.GetBlendEquationIndexed(i, wantColor, wantAlpha);
             EXPECT_EQ(gotColor, wantColor) << "blend equation " << i;
             EXPECT_EQ(gotAlpha, wantAlpha) << "blend equation " << i;
 
             BlendFactor gotSrcRGB{}, gotDstRGB{}, gotSrcA{}, gotDstA{};
             BlendFactor wantSrcRGB{}, wantDstRGB{}, wantSrcA{}, wantDstA{};
-            gPipeInputs.GetBlendFuncIndexed(i, gotSrcRGB, gotDstRGB, gotSrcA, gotDstA);
+            gPipeInputs->GetBlendFuncIndexed(i, gotSrcRGB, gotDstRGB, gotSrcA, gotDstA);
             ctx.GetBlendFuncIndexed(i, wantSrcRGB, wantDstRGB, wantSrcA, wantDstA);
             EXPECT_EQ(gotSrcRGB, wantSrcRGB) << "blend func " << i;
             EXPECT_EQ(gotDstRGB, wantDstRGB) << "blend func " << i;
             EXPECT_EQ(gotSrcA, wantSrcA) << "blend func " << i;
             EXPECT_EQ(gotDstA, wantDstA) << "blend func " << i;
 
-            EXPECT_EQ(gPipeInputs.GetColorMaskIndexed(i), ctx.GetColorMaskIndexed(i)) << "colour mask " << i;
-            EXPECT_EQ(gPipeInputs.IsCapabilityEnabledIndexed(CapabilityInput::Blend, i),
+            EXPECT_EQ(gPipeInputs->GetColorMaskIndexed(i), ctx.GetColorMaskIndexed(i)) << "color mask " << i;
+            EXPECT_EQ(gPipeInputs->IsCapabilityEnabledIndexed(CapabilityInput::Blend, i),
                       ctx.IsCapabilityEnabledIndexed(CapabilityInput::Blend, i))
                 << "indexed blend enable " << i;
         }
-        EXPECT_EQ(gPipeInputs.GetCullFaceMode(), ctx.GetCullFaceMode());
-        EXPECT_EQ(gPipeInputs.GetDepthFunc(), ctx.GetDepthFunc());
-        EXPECT_EQ(gPipeInputs.GetDepthMask(), ctx.GetDepthMask());
+        EXPECT_EQ(gPipeInputs->GetCullFaceMode(), ctx.GetCullFaceMode());
+        EXPECT_EQ(gPipeInputs->GetDepthFunc(), ctx.GetDepthFunc());
+        EXPECT_EQ(gPipeInputs->GetDepthMask(), ctx.GetDepthMask());
         for (Uint i = 0; i < RenderStateParameters::MAX_VIEWPORTS; ++i) {
-            EXPECT_EQ(gPipeInputs.GetDepthRangeIndexed(i), ctx.GetDepthRangeIndexed(i)) << "depth range " << i;
-            EXPECT_EQ(gPipeInputs.GetViewportIndexed(i), ctx.GetViewportIndexed(i)) << "viewport " << i;
-            EXPECT_EQ(gPipeInputs.IsCapabilityEnabledIndexed(CapabilityInput::ScissorTest, i),
+            EXPECT_EQ(gPipeInputs->GetDepthRangeIndexed(i), ctx.GetDepthRangeIndexed(i)) << "depth range " << i;
+            EXPECT_EQ(gPipeInputs->GetViewportIndexed(i), ctx.GetViewportIndexed(i)) << "viewport " << i;
+            EXPECT_EQ(gPipeInputs->IsCapabilityEnabledIndexed(CapabilityInput::ScissorTest, i),
                       ctx.IsCapabilityEnabledIndexed(CapabilityInput::ScissorTest, i))
                 << "indexed scissor enable " << i;
         }
-        EXPECT_EQ(gPipeInputs.GetLineWidth(), ctx.GetLineWidth());
-        EXPECT_EQ(gPipeInputs.GetLogicOp(), ctx.GetLogicOp());
-        EXPECT_EQ(gPipeInputs.GetMinSampleShadingValue(), ctx.GetMinSampleShadingValue());
-        EXPECT_EQ(gPipeInputs.GetPatchDefaultInnerLevel(), ctx.GetPatchDefaultInnerLevel());
-        EXPECT_EQ(gPipeInputs.GetPatchDefaultOuterLevel(), ctx.GetPatchDefaultOuterLevel());
-        EXPECT_EQ(gPipeInputs.GetPatchVertices(), ctx.GetPatchVertices());
-        EXPECT_EQ(gPipeInputs.GetPolygonModeFront(), ctx.GetPolygonModeFront());
-        EXPECT_EQ(gPipeInputs.GetPolygonOffsetFactor(), ctx.GetPolygonOffsetFactor());
-        EXPECT_EQ(gPipeInputs.GetPolygonOffsetUnits(), ctx.GetPolygonOffsetUnits());
-        EXPECT_EQ(gPipeInputs.GetPrimitiveRestartIndex(), ctx.GetPrimitiveRestartIndex());
-        EXPECT_EQ(gPipeInputs.GetProvokingVertexMode(), ctx.GetProvokingVertexMode());
-        EXPECT_EQ(gPipeInputs.GetScissorBox(), ctx.GetScissorBox());
-        EXPECT_EQ(gPipeInputs.GetViewport(), ctx.GetViewport());
+        EXPECT_EQ(gPipeInputs->GetLineWidth(), ctx.GetLineWidth());
+        EXPECT_EQ(gPipeInputs->GetLogicOp(), ctx.GetLogicOp());
+        EXPECT_EQ(gPipeInputs->GetMinSampleShadingValue(), ctx.GetMinSampleShadingValue());
+        EXPECT_EQ(gPipeInputs->GetPatchDefaultInnerLevel(), ctx.GetPatchDefaultInnerLevel());
+        EXPECT_EQ(gPipeInputs->GetPatchDefaultOuterLevel(), ctx.GetPatchDefaultOuterLevel());
+        EXPECT_EQ(gPipeInputs->GetPatchVertices(), ctx.GetPatchVertices());
+        EXPECT_EQ(gPipeInputs->GetPolygonModeFront(), ctx.GetPolygonModeFront());
+        EXPECT_EQ(gPipeInputs->GetPolygonOffsetFactor(), ctx.GetPolygonOffsetFactor());
+        EXPECT_EQ(gPipeInputs->GetPolygonOffsetUnits(), ctx.GetPolygonOffsetUnits());
+        EXPECT_EQ(gPipeInputs->GetPrimitiveRestartIndex(), ctx.GetPrimitiveRestartIndex());
+        EXPECT_EQ(gPipeInputs->GetProvokingVertexMode(), ctx.GetProvokingVertexMode());
+        EXPECT_EQ(gPipeInputs->GetScissorBox(), ctx.GetScissorBox());
+        EXPECT_EQ(gPipeInputs->GetViewport(), ctx.GetViewport());
         for (const StencilFace face : {StencilFace::Front, StencilFace::Back}) {
-            const StencilFaceState& got = gPipeInputs.GetStencilState(face);
+            const StencilFaceState& got = gPipeInputs->GetStencilState(face);
             const StencilFaceState& want = ctx.GetStencilState(face);
             EXPECT_EQ(std::memcmp(&got, &want, sizeof(StencilFaceState)), 0)
                 << "stencil face " << static_cast<int>(face);
         }
         for (SizeT i = 0; i < static_cast<SizeT>(CapabilityInput::CapabilityInputCount); ++i) {
             const CapabilityInput cap = static_cast<CapabilityInput>(i);
-            EXPECT_EQ(gPipeInputs.IsCapabilityEnabled(cap), ctx.IsCapabilityEnabled(cap)) << "capability " << i;
+            EXPECT_EQ(gPipeInputs->IsCapabilityEnabled(cap), ctx.IsCapabilityEnabled(cap)) << "capability " << i;
         }
     }
 
@@ -217,21 +216,17 @@ namespace {
     // the only thing in the suite that covers them.
     void ExpectAssembledBlockIsTheLiveBlock(GLContext& ctx, const char* tag) {
         SCOPED_TRACE(tag);
-        EXPECT_EQ(std::memcmp(&gPipeInputs.GetRenderStateParameters(), &ctx.GetRenderStateParameters(),
+        EXPECT_EQ(std::memcmp(&gPipeInputs->GetRenderStateParameters(), &ctx.GetRenderStateParameters(),
                               sizeof(RenderStateParameters)),
                   0)
             << "the assembled working block is not byte-identical to the live one - a chunk of "
                "RenderStateParameters is not being carried, and Espryt reads those bytes raw";
     }
-#endif // MOBILEGL_PIPE_PUSH
 
     // -------------------------------------------------------------------------------------
     // 1. The table itself.
     // -------------------------------------------------------------------------------------
     TEST(RenderStateSpans, ChunkTablePartitionsTheBlock) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-#else
         // Sorted, non-overlapping and complete. That is already a static_assert in
         // MGPipeRenderStateSpans.h - a gap there is a build break, not a red test - and the
         // point of re-asserting it at run time is that a reader of the suite sees the
@@ -287,12 +282,12 @@ namespace {
                 }
                 EXPECT_TRUE(IsWhollyPipeline(member.Offset, member.Size))
                     << member.Name << " is named as pipeline state but only " << pipelineBytes << " of its "
-                    << member.Size << " bytes are in the pipeline half - the rest have silently left the "
-                                      "CSO's identity";
+                    << member.Size
+                    << " bytes are in the pipeline half - the rest have silently left the "
+                       "CSO's identity";
             } else {
-                EXPECT_EQ(pipelineBytes, SizeT{0})
-                    << member.Name << " is not named as pipeline state but " << pipelineBytes
-                    << " of its bytes are in the pipeline half";
+                EXPECT_EQ(pipelineBytes, SizeT{0}) << member.Name << " is not named as pipeline state but "
+                                                   << pipelineBytes << " of its bytes are in the pipeline half";
                 EXPECT_TRUE(IsWhollyDynamic(member.Offset, member.Size))
                     << member.Name << " is neither wholly pipeline nor wholly dynamic";
             }
@@ -316,16 +311,12 @@ namespace {
                                          sizeof(StencilFaceState) - offsetof(StencilFaceState, FailOp)))
                 << "stencil face " << face << ": the three ops must be pipeline";
         }
-#endif
     }
 
     // -------------------------------------------------------------------------------------
     // 2. G7 itself: the setter walk.
     // -------------------------------------------------------------------------------------
     TEST(RenderStateSpans, SetterConsistency) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-#else
         RenderState rs;
 
         // Drives one setter and asserts the G7 invariant on it. The m_version expectation is
@@ -389,7 +380,7 @@ namespace {
         // ---- Capabilities: every SET_CAPABILITY name, D3's three new ones included ----
 #define MGP_CHECK_CAPABILITY(cap)                                                                                      \
     check("SetCapability(" #cap ")", [](RenderState& s) {                                                              \
-        s.SetCapability(CapabilityInput::cap, !s.IsCapabilityEnabled(CapabilityInput::cap));                            \
+        s.SetCapability(CapabilityInput::cap, !s.IsCapabilityEnabled(CapabilityInput::cap));                           \
     });
         MGP_CHECK_CAPABILITY(ColorLogicOp)
         MGP_CHECK_CAPABILITY(DebugOutput)
@@ -462,8 +453,8 @@ namespace {
                                   BlendFactor::SrcAlpha);
         });
         check("SetBlendFuncIndexed(0)", [](RenderState& s) {
-            s.SetBlendFuncIndexed(0, BlendFactor::ConstantColor, BlendFactor::ConstantAlpha, BlendFactor::OneMinusDstColor,
-                                  BlendFactor::OneMinusDstAlpha);
+            s.SetBlendFuncIndexed(0, BlendFactor::ConstantColor, BlendFactor::ConstantAlpha,
+                                  BlendFactor::OneMinusDstColor, BlendFactor::OneMinusDstAlpha);
         });
         check("SetBlendEquation",
               [](RenderState& s) { s.SetBlendEquation(BlendEquation::Subtract, BlendEquation::Min); });
@@ -512,9 +503,10 @@ namespace {
                            StencilOperation::IncrementWrap);
         });
 
-        // ---- Colour mask, clear state, sampling ----
+        // ---- Color mask, clear state, sampling ----
         check("SetColorMask", [](RenderState& s) { s.SetColorMask(BoolVec4(true, false, true, false)); });
-        check("SetColorMaskIndexed", [](RenderState& s) { s.SetColorMaskIndexed(6, BoolVec4(false, false, true, true)); });
+        check("SetColorMaskIndexed",
+              [](RenderState& s) { s.SetColorMaskIndexed(6, BoolVec4(false, false, true, true)); });
         check("SetColorMaskIndexed(0)",
               [](RenderState& s) { s.SetColorMaskIndexed(0, BoolVec4(false, true, false, true)); });
         check("SetClearColor", [](RenderState& s) { s.SetClearColor(FloatVec4(0.1f, 0.2f, 0.3f, 0.4f)); });
@@ -529,6 +521,9 @@ namespace {
         check("SetSampleCoverage", [](RenderState& s) { s.SetSampleCoverage(0.375f, true); });
         check("SetSampleMaskValue", [](RenderState& s) { s.SetSampleMaskValue(0x5a5au); });
         check("SetMinSampleShadingValue", [](RenderState& s) { s.SetMinSampleShadingValue(0.625f); });
+        // The fragment shading rate took P2's alignment padding, so both setters are pipeline.
+        check("SetShadingRate", [](RenderState& s) { s.SetShadingRate(0x6u); });
+        check("SetShadingRateCombinerOps", [](RenderState& s) { s.SetShadingRateCombinerOps(1u, 4u); });
 
         // ---- Faces and scissor ----
         check("SetCullFaceMode", [](RenderState& s) { s.SetCullFaceMode(CullFaceMode::Front); });
@@ -555,21 +550,17 @@ namespace {
             EXPECT_EQ(pipelineBefore, rs.GetPipelineStateVersion());
             EXPECT_EQ(hashBefore, MGPipeComputePipelineSubsetHash(rs.GetAllParameters()));
         }
-#endif
     }
 
     // -------------------------------------------------------------------------------------
     // 3. D5's derivations against the getters they were transcribed from.
     // -------------------------------------------------------------------------------------
     TEST(RenderStateSpans, DerivationMatchesTheFrontendGetters) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-#else
         // A live frontend context for the setters to write and the getters to answer from,
         // restored on the way out so the case stays independent (SanityTest's idiom).
         struct ContextGuard {
-            UniquePtr<GLContext> Previous;
-            ContextGuard() : Previous(Move(MG_State::pGLContext)) {
+            SharedPtr<GLContext> Previous;
+            ContextGuard() : Previous(MG_State::pGLContext.Take()) {
                 MG_State::pGLContext = MakeUnique<GLContext>();
                 MGPipeApplierReset();
             }
@@ -621,68 +612,68 @@ namespace {
         // below is driven afterwards, so a field that still agrees with the context at the
         // end can only have got there through the applier's derivation.
         {
-        MG_Test::ScopedPipeVerb verb(MGPipeVerb::DrawArrays);
+            MG_Test::ScopedPipeVerb verb(MGPipeVerb::DrawArrays);
 
-        ctx.SetViewportIndexed(0, FloatVec4(1.5f, 2.5f, 63.5f, 32.25f));
-        ctx.SetViewportIndexed(7, FloatVec4(8.f, 9.f, 10.f, 11.f));
-        ctx.SetLineWidth(3.5f);
-        ctx.SetPatchVertices(4);
-        ctx.SetPatchDefaultOuterLevel(FloatVec4(2.f, 3.f, 4.f, 5.f));
-        ctx.SetPatchDefaultInnerLevel(FloatVec2(6.f, 7.f));
-        ctx.SetPolygonOffsetClamped(1.5f, 2.5f, 0.25f);
-        ctx.SetClampReadColor(GL_TRUE);
-        ctx.SetPolygonMode(GL_LINE, GL_POINT);
-        ctx.SetPrimitiveRestartIndex(0xabcdu);
-        ctx.SetBlendFuncIndexed(2, BlendFactor::DstColor, BlendFactor::SrcColor, BlendFactor::DstAlpha,
-                                BlendFactor::SrcAlpha);
-        ctx.SetBlendEquationIndexed(4, BlendEquation::ReverseSubtract, BlendEquation::Max);
-        ctx.SetCapabilityIndexed(CapabilityInput::Blend, 3, true);
-        ctx.SetCapabilityIndexed(CapabilityInput::ScissorTest, 5, true);
-        ctx.SetLogicOp(LogicOperation::Xor);
-        ctx.SetDepthFunc(DepthTestFunc::GreaterEqual);
-        ctx.SetDepthMask(false);
-        ctx.SetStencilFunc(StencilFace::Front, DepthTestFunc::Equal, 7, 0xf0u);
-        ctx.SetStencilOp(StencilFace::Back, StencilOperation::Replace, StencilOperation::IncrementClamp,
-                         StencilOperation::DecrementWrap);
-        ctx.SetStencilMask(StencilFace::Back, 0x0fu);
-        ctx.SetColorMaskIndexed(6, BoolVec4(false, false, true, true));
-        ctx.SetClearColor(FloatVec4(0.1f, 0.2f, 0.3f, 0.4f));
-        ctx.SetClearDepth(0.75f);
-        ctx.SetClearStencil(9);
-        ctx.SetBlendColor(FloatVec4(0.5f, 0.6f, 0.7f, 0.8f));
-        ctx.SetDepthRangeIndexed(9, FloatVec2(0.1f, 0.9f));
-        ctx.SetMinSampleShadingValue(0.625f);
-        ctx.SetCullFaceMode(CullFaceMode::Front);
-        ctx.SetProvokingVertexMode(ProvokingVertexMode::FirstVertex);
-        ctx.SetScissorBox(IntVec4(1, 2, 3, 4));
-        // One capability out of every arm of the 35-way switch: plain bools (the three D3
-        // gave storage to among them), the two indexed ones through their non-indexed entry
-        // point, and a clip distance.
-        ctx.SetCapability(CapabilityInput::DepthTest, true);
-        ctx.SetCapability(CapabilityInput::FramebufferSrgb, true);
-        ctx.SetCapability(CapabilityInput::DepthClamp, true);
-        ctx.SetCapability(CapabilityInput::TextureCubeMapSeamless, true);
-        ctx.SetCapability(CapabilityInput::Blend, true);
-        ctx.SetCapability(CapabilityInput::ClipDistance3, true);
+            ctx.SetViewportIndexed(0, FloatVec4(1.5f, 2.5f, 63.5f, 32.25f));
+            ctx.SetViewportIndexed(7, FloatVec4(8.f, 9.f, 10.f, 11.f));
+            ctx.SetLineWidth(3.5f);
+            ctx.SetPatchVertices(4);
+            ctx.SetPatchDefaultOuterLevel(FloatVec4(2.f, 3.f, 4.f, 5.f));
+            ctx.SetPatchDefaultInnerLevel(FloatVec2(6.f, 7.f));
+            ctx.SetPolygonOffsetClamped(1.5f, 2.5f, 0.25f);
+            ctx.SetClampReadColor(GL_TRUE);
+            ctx.SetPolygonMode(GL_LINE, GL_POINT);
+            ctx.SetPrimitiveRestartIndex(0xabcdu);
+            ctx.SetBlendFuncIndexed(2, BlendFactor::DstColor, BlendFactor::SrcColor, BlendFactor::DstAlpha,
+                                    BlendFactor::SrcAlpha);
+            ctx.SetBlendEquationIndexed(4, BlendEquation::ReverseSubtract, BlendEquation::Max);
+            ctx.SetCapabilityIndexed(CapabilityInput::Blend, 3, true);
+            ctx.SetCapabilityIndexed(CapabilityInput::ScissorTest, 5, true);
+            ctx.SetLogicOp(LogicOperation::Xor);
+            ctx.SetDepthFunc(DepthTestFunc::GreaterEqual);
+            ctx.SetDepthMask(false);
+            ctx.SetStencilFunc(StencilFace::Front, DepthTestFunc::Equal, 7, 0xf0u);
+            ctx.SetStencilOp(StencilFace::Back, StencilOperation::Replace, StencilOperation::IncrementClamp,
+                             StencilOperation::DecrementWrap);
+            ctx.SetStencilMask(StencilFace::Back, 0x0fu);
+            ctx.SetColorMaskIndexed(6, BoolVec4(false, false, true, true));
+            ctx.SetClearColor(FloatVec4(0.1f, 0.2f, 0.3f, 0.4f));
+            ctx.SetClearDepth(0.75f);
+            ctx.SetClearStencil(9);
+            ctx.SetBlendColor(FloatVec4(0.5f, 0.6f, 0.7f, 0.8f));
+            ctx.SetDepthRangeIndexed(9, FloatVec2(0.1f, 0.9f));
+            ctx.SetMinSampleShadingValue(0.625f);
+            ctx.SetCullFaceMode(CullFaceMode::Front);
+            ctx.SetProvokingVertexMode(ProvokingVertexMode::FirstVertex);
+            ctx.SetScissorBox(IntVec4(1, 2, 3, 4));
+            // One capability out of every arm of the 35-way switch: plain bools (the three D3
+            // gave storage to among them), the two indexed ones through their non-indexed entry
+            // point, and a clip distance.
+            ctx.SetCapability(CapabilityInput::DepthTest, true);
+            ctx.SetCapability(CapabilityInput::FramebufferSrgb, true);
+            ctx.SetCapability(CapabilityInput::DepthClamp, true);
+            ctx.SetCapability(CapabilityInput::TextureCubeMapSeamless, true);
+            ctx.SetCapability(CapabilityInput::Blend, true);
+            ctx.SetCapability(CapabilityInput::ClipDistance3, true);
 
-        // The vacuity guard: the block still holds what the fill copied out of the DEFAULT
-        // context, so it must currently DISAGREE with the live one. If this ever passes, the
-        // comparisons below would be checking the filler against itself.
-        ASSERT_NE(gPipeInputs.GetLineWidth(), ctx.GetLineWidth());
+            // The vacuity guard: the block still holds what the fill copied out of the DEFAULT
+            // context, so it must currently DISAGREE with the live one. If this ever passes, the
+            // comparisons below would be checking the filler against itself.
+            ASSERT_NE(gPipeInputs->GetLineWidth(), ctx.GetLineWidth());
 
-        applyWholeBlock();
+            applyWholeBlock();
 
-        // ---- the 25 kDraw fields ----
-        ExpectDerivedDrawFieldsMatch(ctx, "whole block, kDraw");
-        // ...and the ~25 members that have NO derived field, which only a byte compare of the
-        // whole block reaches.
-        ExpectAssembledBlockIsTheLiveBlock(ctx, "whole block, kDraw");
-        // The rounding half of GetViewport, exercised on purpose: viewport 0 is
-        // (1.5, 2.5, 63.5, 32.25), so a transcription that truncated instead of rounding
-        // would hand the backends a 63-wide rectangle where 64 was asked for. The literal
-        // is std::lround's answer - round half AWAY FROM ZERO, so 1.5 -> 2 and 2.5 -> 3,
-        // not the banker's rounding a nearbyint() transcription would give.
-        EXPECT_EQ(gPipeInputs.GetViewport(), IntVec4(2, 3, 64, 32));
+            // ---- the 25 kDraw fields ----
+            ExpectDerivedDrawFieldsMatch(ctx, "whole block, kDraw");
+            // ...and the ~25 members that have NO derived field, which only a byte compare of the
+            // whole block reaches.
+            ExpectAssembledBlockIsTheLiveBlock(ctx, "whole block, kDraw");
+            // The rounding half of GetViewport, exercised on purpose: viewport 0 is
+            // (1.5, 2.5, 63.5, 32.25), so a transcription that truncated instead of rounding
+            // would hand the backends a 63-wide rectangle where 64 was asked for. The literal
+            // is std::lround's answer - round half AWAY FROM ZERO, so 1.5 -> 2 and 2.5 -> 3,
+            // not the banker's rounding a nearbyint() transcription would give.
+            EXPECT_EQ(gPipeInputs->GetViewport(), IntVec4(2, 3, 64, 32));
         } // phase 1, kDraw
 
         // Phase 2, kClear: the three clear values. The verb's own fill runs FIRST and copies
@@ -693,13 +684,13 @@ namespace {
             ctx.SetClearColor(FloatVec4(0.9f, 0.8f, 0.7f, 0.6f));
             ctx.SetClearDepth(0.125f);
             ctx.SetClearStencil(21);
-            ASSERT_NE(gPipeInputs.GetClearDepth(), ctx.GetClearDepth());
+            ASSERT_NE(gPipeInputs->GetClearDepth(), ctx.GetClearDepth());
 
             applyWholeBlock();
 
-            EXPECT_EQ(gPipeInputs.GetClearColor(), ctx.GetClearColor());
-            EXPECT_EQ(gPipeInputs.GetClearDepth(), ctx.GetClearDepth());
-            EXPECT_EQ(gPipeInputs.GetClearStencil(), ctx.GetClearStencil());
+            EXPECT_EQ(gPipeInputs->GetClearColor(), ctx.GetClearColor());
+            EXPECT_EQ(gPipeInputs->GetClearDepth(), ctx.GetClearDepth());
+            EXPECT_EQ(gPipeInputs->GetClearStencil(), ctx.GetClearStencil());
         }
 
         // Phase 3, kReadback: GetClampReadColor, the one derived field no draw and no clear
@@ -707,23 +698,19 @@ namespace {
         {
             MG_Test::ScopedPipeVerb verb(MGPipeVerb::ReadPixels);
             ctx.SetClampReadColor(GL_FALSE);
-            ASSERT_NE(gPipeInputs.GetClampReadColor(), ctx.GetClampReadColor());
+            ASSERT_NE(gPipeInputs->GetClampReadColor(), ctx.GetClampReadColor());
 
             applyWholeBlock();
 
-            EXPECT_EQ(gPipeInputs.GetClampReadColor(), ctx.GetClampReadColor());
-            EXPECT_EQ(gPipeInputs.GetClampReadColor(), static_cast<GLenum>(GL_FALSE));
+            EXPECT_EQ(gPipeInputs->GetClampReadColor(), ctx.GetClampReadColor());
+            EXPECT_EQ(gPipeInputs->GetClampReadColor(), static_cast<GLenum>(GL_FALSE));
         }
-#endif
     }
 
     // -------------------------------------------------------------------------------------
     // 4. Magma's DynamicTailKey against the dynamic half.
     // -------------------------------------------------------------------------------------
     TEST(RenderStateSpans, DynamicChunksCoverMagmasDynamicTailKey) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-#else
         // The complete GL-state input inventory of ApplyDynamicDrawStateTail, transcribed
         // from the comment above `struct DynamicTailKey`
         // (MG_Backend/DirectVulkan/Renderer/VulkanRenderer.cpp). extentX/extentY/
@@ -769,7 +756,6 @@ namespace {
                "scissorEnabled input and this expectation both need re-reading";
         EXPECT_TRUE(IsWhollyPipeline(offsetof(RenderStateParameters, ScissorTestEnabledMask),
                                      sizeof(RenderStateParameters::ScissorTestEnabledMask)));
-#endif
     }
 
     // -------------------------------------------------------------------------------------
@@ -782,12 +768,9 @@ namespace {
     //    so cannot tell a correctly scoped guard from one that is too narrow.
     // -------------------------------------------------------------------------------------
     TEST(RenderStateSpans, IncrementalChunksKeepEveryDerivedFieldInStep) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-#else
         struct ContextGuard {
-            UniquePtr<GLContext> Previous;
-            ContextGuard() : Previous(Move(MG_State::pGLContext)) {
+            SharedPtr<GLContext> Previous;
+            ContextGuard() : Previous(MG_State::pGLContext.Take()) {
                 MG_State::pGLContext = MakeUnique<GLContext>();
                 MGPipeApplierReset();
             }
@@ -812,12 +795,10 @@ namespace {
 
         const auto push = [&](const char* tag) {
             const RenderStateParameters& live = ctx.GetRenderStateParameters();
-            const Uint32 movedPipeline =
-                firstPush ? static_cast<Uint32>((Uint64{1} << kMGPipePipelineChunkCount) - 1)
-                          : MGPipePipelineChunksThatMoved(staged, live);
-            const Uint32 movedDynamic =
-                firstPush ? static_cast<Uint32>((Uint64{1} << kMGPipeDynamicChunkCount) - 1)
-                          : MGPipeDynamicChunksThatMoved(staged, live);
+            const Uint32 movedPipeline = firstPush ? static_cast<Uint32>((Uint64{1} << kMGPipePipelineChunkCount) - 1)
+                                                   : MGPipePipelineChunksThatMoved(staged, live);
+            const Uint32 movedDynamic = firstPush ? static_cast<Uint32>((Uint64{1} << kMGPipeDynamicChunkCount) - 1)
+                                                  : MGPipeDynamicChunksThatMoved(staged, live);
 
             if (movedPipeline != 0) {
                 Vector<Uint8> blob(MGPipePipelineChunkBlobBytes(movedPipeline));
@@ -886,7 +867,7 @@ namespace {
                                 BlendFactor::SrcAlpha);
         ctx.SetBlendEquationIndexed(5, BlendEquation::ReverseSubtract, BlendEquation::Max);
         ctx.SetColorMaskIndexed(0, BoolVec4(false, true, false, true));
-        push("step 3: blend and colour mask (pipeline chunk P1)");
+        push("step 3: blend and color mask (pipeline chunk P1)");
 
         ctx.SetCapabilityIndexed(CapabilityInput::Blend, 0, true);
         push("step 4: indexed blend enable at index 0");
@@ -928,12 +909,11 @@ namespace {
             ctx.SetCapability(cap, !ctx.IsCapabilityEnabled(cap));
             push(("step 9: capability " + std::to_string(i)).c_str());
         }
-#endif
     }
 
     // =====================================================================================
-    // 6. THE APPLIER'S OWN CASES: the two redundancy trip wires, and the entry points
-    //    nothing else drives.
+    // 6. THE APPLIER'S OWN CASES: the patch-carrier trip wire (the residual one retired with
+    //    its block in P13 W3c), and the entry points nothing else drives.
     //
     //    ROADMAP.md: every gate must be able to go red for the reason it exists. Both wires
     //    are therefore driven in three states - DISARMED (the applier has not scattered the
@@ -944,14 +924,13 @@ namespace {
     //    Neither is skipped anywhere, so `ctest -R Residual` reaches the wire and not only
     //    the static_asserts.
     // =====================================================================================
-#if MOBILEGL_PIPE_PUSH
     constexpr SizeT kCapCount = static_cast<SizeT>(CapabilityInput::CapabilityInputCount);
 
     // A live frontend context and a clean applier, restored on the way out (SanityTest's
     // idiom, and the same guard cases 3 and 5 declare inline).
     struct ApplierContextGuard {
-        UniquePtr<GLContext> Previous;
-        ApplierContextGuard() : Previous(Move(MG_State::pGLContext)) {
+        SharedPtr<GLContext> Previous;
+        ApplierContextGuard() : Previous(MG_State::pGLContext.Take()) {
             MG_State::pGLContext = MakeUnique<GLContext>();
             MGPipeApplierReset();
         }
@@ -991,20 +970,6 @@ namespace {
         dyn.ChunkMask = allDynamic;
         dyn.Version = bind.Version;
         MGPipeApplySetDynamicState(dyn, dynamicBytes.data());
-    }
-
-    // The residual block the tracker would emit for this context: the 35 capability answers
-    // the FRONTEND gives, packed in enum order. The wire's job is to disagree with the
-    // assembled block when the two have parted, so the carried side has to come from the
-    // frontend and not from the block.
-    ResidualValueBlock CarriedBitsOf(GLContext& ctx) {
-        ResidualValueBlock block{};
-        for (SizeT i = 0; i < kCapCount; ++i) {
-            if (ctx.IsCapabilityEnabled(static_cast<CapabilityInput>(i))) {
-                block.CapabilityBits |= Uint64{1} << i;
-            }
-        }
-        return block;
     }
 
     MGPPatchState PatchStateOf(Uint32 vertices, const FloatVec4& outer, const FloatVec2& inner) {
@@ -1054,7 +1019,9 @@ namespace {
         return result;
     }
 
-    Bool DiedOfAbort(const ChildResult& r) { return WIFSIGNALED(r.Status) && WTERMSIG(r.Status) == SIGABRT; }
+    Bool DiedOfAbort(const ChildResult& r) {
+        return WIFSIGNALED(r.Status) && WTERMSIG(r.Status) == SIGABRT;
+    }
     std::string DescribeStatus(const ChildResult& r) {
         if (r.Status < 0) return "fork/waitpid failed";
         if (WIFEXITED(r.Status)) return "exited " + std::to_string(WEXITSTATUS(r.Status));
@@ -1062,143 +1029,17 @@ namespace {
         return "status " + std::to_string(r.Status);
     }
 #endif // MGTEST_HAVE_FORK
-#endif // MOBILEGL_PIPE_PUSH
 
-    // -------------------------------------------------------------------------------------
-    // 6a. The residual trip wire is SILENT until the applier owns the bytes it would compare.
+    // 6a-6c (the residual capability trip wire) were retired with the residual block in P13 W3c:
+    // the capability cross-check is the verify comparator's now (integration-verify's
+    // corrupted-capability control).
     //
-    //     This is the shape MOBILEGL_PIPE_PUSH=0x10 has - the residual subsystem on and the
-    //     render-state subsystem off, which D14 makes a legal per-subsystem A/B. The working
-    //     block is then the per-verb fill loop's, published per verb CLASS, and disagreeing
-    //     with it means nothing. An earlier form of this wire aborted here.
-    // -------------------------------------------------------------------------------------
-    TEST(RenderStateSpans, ResidualTripWireIsSilentUntilTheApplierOwnsTheBytes) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-#else
-        ApplierContextGuard guard;
-        GLContext& ctx = *MG_State::pGLContext;
-        Uint32 nextSlot = kMGPipeFirstAllocatableSlot;
-
-        // Nothing scattered: a block that disagrees on EVERY capability must pass in silence.
-        ResidualValueBlock everything{};
-        everything.CapabilityBits = ~Uint64{0};
-        MGPipeApplySetResidualValueState(everything);
-        EXPECT_EQ(MGPipeApplier().ScatteredChunkBits, 0u);
-        EXPECT_EQ(MGPipeApplier().ResidualCapabilitiesCompared, 0u);
-        EXPECT_EQ(MGPipeApplier().ResidualDivergences, 0u);
-
-        // A bind owns the PIPELINE half, which answers 27 of the 35; the eight ClipDistances
-        // are answered from a dynamic chunk and stay unarmed. That grain is why the arming is
-        // per capability and not per applier.
-        ApplyWholeBlockFromContext(ctx, nextSlot, /*withDynamic=*/false);
-        MGPipeApplySetResidualValueState(CarriedBitsOf(ctx));
-        const Uint32 armedByThePipelineHalf = MGPipeApplier().ResidualCapabilitiesCompared;
-        // SOME, and not all. The exact number is 27 under the shipped table, but it is a
-        // consequence of the table rather than of the wire, so the case asserts the property
-        // and lets the two directions below say which capabilities are on which side - a
-        // hard-coded 27 would turn any legitimate boundary move into a failure here as well
-        // as in the two cases that exist to catch it.
-        EXPECT_GT(armedByThePipelineHalf, 0u);
-        EXPECT_LT(armedByThePipelineHalf, static_cast<Uint32>(kCapCount))
-            << "a bind alone cannot answer a capability whose mask is in the dynamic half";
-        EXPECT_EQ(MGPipeApplier().ResidualDivergences, 0u);
-
-        // ... and a block that disagrees on a CLIP DISTANCE still says nothing, because the
-        // chunk its answer is read out of has not been scattered.
-        ResidualValueBlock clipOnly = CarriedBitsOf(ctx);
-        clipOnly.CapabilityBits ^= Uint64{1} << static_cast<SizeT>(CapabilityInput::ClipDistance3);
-        MGPipeApplySetResidualValueState(clipOnly);
-        EXPECT_EQ(MGPipeApplier().ResidualDivergences, 0u);
-
-        // The dynamic half arms the remaining eight.
-        ApplyWholeBlockFromContext(ctx, nextSlot, /*withDynamic=*/true);
-        MGPipeApplySetResidualValueState(CarriedBitsOf(ctx));
-        EXPECT_EQ(MGPipeApplier().ResidualCapabilitiesCompared, static_cast<Uint32>(kCapCount));
-        EXPECT_EQ(MGPipeApplier().ResidualDivergences, 0u);
-#endif
-    }
-
-    // -------------------------------------------------------------------------------------
-    // 6b. The armed wire HOLDS at a verb class that does not publish the working block.
-    //
-    //     A draw, a capability change, then a DISPATCH. kDispatch publishes
-    //     IsCapabilityEnabled and NOT GetRenderStateParameters (MG_Pipe/FillPoints.def), so
-    //     PipeInputs::m_capability is refilled from the live context here and the working
-    //     block is not - which is exactly why the block has to be the APPLIER'S to be an
-    //     oracle. It is: the applier scattered it, and the emission for this verb keeps it
-    //     current. This is the case that pins the class contract shut.
-    // -------------------------------------------------------------------------------------
-    TEST(RenderStateSpans, ResidualTripWireHoldsAcrossAVerbClassThatDoesNotPublishTheBlock) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-#else
-        ApplierContextGuard guard;
-        GLContext& ctx = *MG_State::pGLContext;
-        Uint32 nextSlot = kMGPipeFirstAllocatableSlot;
-        {
-            MG_Test::ScopedPipeVerb draw(MGPipeVerb::DrawArrays);
-            ApplyWholeBlockFromContext(ctx, nextSlot, /*withDynamic=*/true);
-            MGPipeApplySetResidualValueState(CarriedBitsOf(ctx));
-        }
-        EXPECT_EQ(MGPipeApplier().ResidualDivergences, 0u);
-
-        ctx.SetCapability(CapabilityInput::Dither, !ctx.IsCapabilityEnabled(CapabilityInput::Dither));
-        {
-            MG_Test::ScopedPipeVerb dispatch(MGPipeVerb::DispatchCompute);
-            ApplyWholeBlockFromContext(ctx, nextSlot, /*withDynamic=*/true);
-            MGPipeApplySetResidualValueState(CarriedBitsOf(ctx));
-        }
-        EXPECT_EQ(MGPipeApplier().ResidualCapabilitiesCompared, static_cast<Uint32>(kCapCount));
-        EXPECT_EQ(MGPipeApplier().ResidualDivergences, 0u);
-#endif
-    }
-
-    // -------------------------------------------------------------------------------------
-    // 6c. The armed wire FIRES, naming the capability. The red half of 6a/6b.
-    // -------------------------------------------------------------------------------------
-    TEST(RenderStateSpans, ResidualTripWireFiresNamingTheCapability) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-#else
-        ApplierContextGuard guard;
-        GLContext& ctx = *MG_State::pGLContext;
-        Uint32 nextSlot = kMGPipeFirstAllocatableSlot;
-        ApplyWholeBlockFromContext(ctx, nextSlot, /*withDynamic=*/true);
-
-        ResidualValueBlock diverging = CarriedBitsOf(ctx);
-        diverging.CapabilityBits ^= Uint64{1} << static_cast<SizeT>(CapabilityInput::Dither);
-
-#if MOBILEGL_PIPE_POISON || MOBILEGL_PIPE_VERIFY
-#if MGTEST_HAVE_FORK
-        const ChildResult child = RunInChild([&diverging]() { MGPipeApplySetResidualValueState(diverging); });
-        EXPECT_TRUE(DiedOfAbort(child)) << DescribeStatus(child) << "; log: " << child.Log;
-        EXPECT_NE(child.Log.find("Fatal{PipeResidualDiverged, \"Dither\"}"), std::string::npos)
-            << "the wire fired without naming the capability; log: " << child.Log;
-#else
-        GTEST_SKIP() << "no fork on this platform; the wire's verdict here is std::abort()";
-#endif
-#else
-        // A shipped push build counts and logs rather than aborting, so the wire is asserted
-        // in the form this build gives it.
-        const std::string before = ReadLog();
-        MGPipeApplySetResidualValueState(diverging);
-        EXPECT_EQ(MGPipeApplier().ResidualDivergences, 1u);
-        EXPECT_NE(ReadLog().substr(before.size()).find("PipeResidualDiverged, \"Dither\""), std::string::npos)
-            << "the wire counted a divergence without logging which capability";
-#endif
-#endif
-    }
-
     // -------------------------------------------------------------------------------------
     // 6d. The patch-carrier trip wire, in all three states - including a NaN outer level,
     //     which is a legal glPatchParameterfv value that must compare EQUAL to itself and
     //     which a `==` comparison would call a divergence.
     // -------------------------------------------------------------------------------------
     TEST(RenderStateSpans, PatchCarrierTripWireFiresOnlyWhenTheApplierOwnsChunkP0) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-#else
         ApplierContextGuard guard;
         GLContext& ctx = *MG_State::pGLContext;
         Uint32 nextSlot = kMGPipeFirstAllocatableSlot;
@@ -1239,7 +1080,6 @@ namespace {
         EXPECT_EQ(MGPipeApplier().PatchCarrierDivergences, 1u);
         EXPECT_NE(ReadLog().substr(before.size()).find("PipePatchCarriersDiffer"), std::string::npos);
 #endif
-#endif
     }
 
     // -------------------------------------------------------------------------------------
@@ -1248,9 +1088,6 @@ namespace {
     //     calls it, and this is what says it still answers what the scoped form answers.
     // -------------------------------------------------------------------------------------
     TEST(RenderStateSpans, WholeBlockDerivationAgreesWithTheChunkScopedOne) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-#else
         ApplierContextGuard guard;
         GLContext& ctx = *MG_State::pGLContext;
         MG_Test::ScopedPipeVerb verb(MGPipeVerb::DrawArrays);
@@ -1268,7 +1105,6 @@ namespace {
 
         MGPipeDeriveRenderStateFields(gPipeInputs);
         ExpectDerivedDrawFieldsMatch(ctx, "the whole-block derivation");
-#endif
     }
 
     // -------------------------------------------------------------------------------------
@@ -1277,9 +1113,6 @@ namespace {
     //     fill table is still the only thing that says what a verb may read.
     // -------------------------------------------------------------------------------------
     TEST(RenderStateSpans, TheRemainingApplyEntryPointsReachPipeInputs) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-#else
         ApplierContextGuard guard;
         GLContext& ctx = *MG_State::pGLContext;
 
@@ -1295,7 +1128,7 @@ namespace {
             pack.Pack.SkipRows = 5;
             pack.Pack.SwapBytes = true;
             MGPipeApplySetPixelPackState(pack);
-            const PixelStoreParameters got = gPipeInputs.GetPixelStoreParameters(false);
+            const PixelStoreParameters got = gPipeInputs->GetPixelStoreParameters(false);
             EXPECT_EQ(got.Alignment, 8);
             EXPECT_EQ(got.RowLength, 37);
             EXPECT_EQ(got.SkipRows, 5);
@@ -1328,13 +1161,13 @@ namespace {
             std::memcpy(tail[1].IntView, secondInt, sizeof(secondInt));
             MGPipeApplySetVertexAttribDefaults(hdr, tail);
 
-            EXPECT_EQ(gPipeInputs.GetCurrentVertexAttribute(2).floatValue[0], 1.5f);
-            EXPECT_EQ(gPipeInputs.GetCurrentVertexAttribute(2).floatValue[3], 4.5f);
-            EXPECT_EQ(gPipeInputs.GetCurrentVertexAttribute(9).floatValue[2], 0.5f);
+            EXPECT_EQ(gPipeInputs->GetCurrentVertexAttribute(2).floatValue[0], 1.5f);
+            EXPECT_EQ(gPipeInputs->GetCurrentVertexAttribute(2).floatValue[3], 4.5f);
+            EXPECT_EQ(gPipeInputs->GetCurrentVertexAttribute(9).floatValue[2], 0.5f);
             // ... and the CONVERTED views are the record's, not a memcpy of the float bits:
             // 1.5f's bits are 0x3FC00000, and the frontend's int view of it is 1.
-            EXPECT_EQ(gPipeInputs.GetCurrentVertexAttribute(2).intValue[0], 1);
-            EXPECT_EQ(gPipeInputs.GetCurrentVertexAttribute(9).intValue[0], -1);
+            EXPECT_EQ(gPipeInputs->GetCurrentVertexAttribute(2).intValue[0], 1);
+            EXPECT_EQ(gPipeInputs->GetCurrentVertexAttribute(9).intValue[0], -1);
         }
 
         // delete_render_state: the record stops being live and a bound handle stops being
@@ -1356,7 +1189,6 @@ namespace {
             EXPECT_EQ(MGPipeApplier().RenderStateCsos[slot].Gen, 0u);
             EXPECT_TRUE(MGPipeHandleIsNull(MGPipeApplier().BoundRenderStateCso));
         }
-#endif
     }
 } // namespace
 

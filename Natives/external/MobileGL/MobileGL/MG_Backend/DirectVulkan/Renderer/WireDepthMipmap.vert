@@ -1,10 +1,18 @@
+// MobileGL - MobileGL/MG_Backend/DirectVulkan/Renderer/WireDepthMipmap.vert
+// Copyright (c) 2025-2026 MobileGL-Dev
+// Licensed under the GNU Lesser General Public License v3.0:
+//   https://www.gnu.org/licenses/gpl-3.0.txt
+//   https://www.gnu.org/licenses/lgpl-3.0.txt
+// SPDX-License-Identifier: LGPL-3.0-only
+// End of Source File Header
+
 #version 450
 // Native Vulkan depth mip generation: no GL program, registry entry, or runtime transpilation.
 //
 // The geometry is WireColorBlit.vert's, unchanged - the same quad, the same push-constant
-// rect, the same GL-bottom-left to native-image mapping - so a depth mip and a colour blit
+// rect, the same GL-bottom-left to native-image mapping - so a depth mip and a color blit
 // place their fragments identically and only the fragment stage differs. The block carries
-// one member more than the colour blit's, and the fragment stage is the member's only
+// one member more than the color blit's, and the fragment stage is the member's only
 // reader: a push-constant block must be declared identically in every stage of one pipeline,
 // so it is declared here too rather than split into a second range.
 layout(push_constant) uniform DepthMipmapRect {

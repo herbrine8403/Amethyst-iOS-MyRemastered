@@ -489,7 +489,6 @@ void TParseVersions::getPreamble(std::string& preamble)
             "#define GL_ARB_explicit_uniform_location 1\n"
             "#define GL_ARB_shader_image_load_store 1\n"
             "#define GL_ARB_shader_atomic_counters 1\n"
-            "#define GL_ARB_shader_draw_parameters 1\n"
             "#define GL_ARB_shader_group_vote 1\n"
             //            "#define GL_ARB_derivative_control 1\n"  // TODO: decide whether to add it by a parameter
             "#define GL_ARB_shader_texture_image_samples 1\n"
@@ -642,6 +641,8 @@ void TParseVersions::getPreamble(std::string& preamble)
                 preamble += "#define GL_compatibility_profile 1\n";
         }
         if (version >= 140) {
+            // Defined only where gl_BaseVertexARB and its siblings exist (see Initialize.cpp).
+            preamble += "#define GL_ARB_shader_draw_parameters 1\n";
             preamble += "#define GL_EXT_null_initializer 1\n";
             preamble += "#define GL_EXT_subgroup_uniform_control_flow 1\n";
             preamble += "#define GL_EXT_maximal_reconvergence 1\n";

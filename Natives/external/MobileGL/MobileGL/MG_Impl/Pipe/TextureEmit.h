@@ -9,50 +9,14 @@
 #pragma once
 #include <Includes.h>
 
-// The CLIENT side of P4a's texture and renderbuffer family: resource_create from the object's
+// Client side of the texture and renderbuffer family: resource_create from the object's
 // constructor, resource_respecify from every storage-defining entry point, set_texture_params
-// from the parameter mutators, and resource_subdata from the DRAIN LIST at the validate point.
-//
-// THE THREE OBJECT CALLS ARE NOT EMITTED FROM HERE'S CALLER, they are emitted from MG_State's
-// own mutators - a constructor, a storage definition, a glTexParameter - exactly as P3a's
-// buffer family is, because that is where the event happens. Only the sub-data drain runs at
-// the validate point, which is the explicit exception ARCHITECTURE.md 5.1 makes for texture
-// upload: walking every live texture per verb is the cost the drain list exists to avoid.
-//
-// THIS FILE IS CREATED BY THE CONTRACT COMMIT AND FILLED BY THE PACKAGE THAT OWNS IT - see
-// FramebufferEmit.h for why, in full: PipeFill.cpp is the contract package's for the whole
-// phase, so the emitter package edits this header and the value of
-// kMGPipeWiredTextureSubsystem below, and never that file.
-//
-// HEADER-ONLY, for the ownership reason Tracker.h and ResourceTracker.h both state.
-//
-// ---------------------------------------------------------------------------------------
-// HOW MG_State REACHES THIS FILE: IT DOES NOT, AND THAT IS THE POINT (c0b, ID-13).
-//
-// v1 of this package shipped a deviation - six free functions here, called from
-// TextureObject.cpp and RenderbufferObject.cpp - because at the contract TAG
-// MG_Pipe/PipeMutation.h declared only the six DEATH helpers and this package may not edit
-// A's files. c0b landed the BIRTH half, so the deviation is retired rather than carried:
-// MG_State now calls MGPipeMintTextureHandle / MGPipeEmitTextureResourceCreate /
-// ...ResourceRespecify / MGPipeEmitTextureParams / MGPipeNoteTextureLevelDirty and the two
-// renderbuffer twins, all DECLARED in MG_Pipe/PipeMutation.h and DEFINED in
-// MG_Impl/Pipe/PipeFill.cpp, which forwards to the entry points below through
-// ForwardWhenWired<kMGPipeWiredTextureSubsystem>. No MG_State translation unit includes this
-// header any more, which is the property check_include_closure.py's mutation-header probe
-// exists to keep.
-//
-// WHAT THIS FILE OWES THAT SEAM, and a mismatch is a compile error in this package's own
-// commit rather than a surprise at the merge (that is what the wired constant buys):
-//
-//   EmitResourceCreate(ITextureObject&)      EmitResourceRespecify(ITextureObject&)
-//   EmitTextureParams(ITextureObject&)       NoteLevelDirty(ITextureObject&, Uint32, Uint32)
-//   EmitRenderbufferCreate(RenderbufferObject&)
-//   EmitRenderbufferRespecify(RenderbufferObject&)
-//
-// and the PUBLICATION LATCH is A's too: MGPipeNoteHandlePublished is called where a create
-// actually goes out and MGPipeHandleIsPublished is what the death helpers read, so this file
-// keeps no Published flag of its own.
-#if MOBILEGL_PIPE_PUSH
+// from the parameter mutators, and resource_subdata from the drain list at the validate point.
+// Like the buffer resource ops (ARCHITECTURE.md §5.1), the object calls go out from MG_State's
+// mutators, where the event happens; texels accumulate and drain at the validate point (§6),
+// from a list of dirty levels so no verb walks every live texture. MG_State never includes this
+// header: it calls the hooks in MG_Pipe/PipeMutation.h, which PipeFill.cpp forwards here through
+// ForwardWhenWired. The publication latch is PipeFill.cpp's; this file keeps no flag of its own.
 #include <MG_Impl/Pipe/SamplerEmit.h>
 #include <MG_Impl/Pipe/SlotAllocator.h>
 #include <MG_Pipe/MGPipe.h>
@@ -80,33 +44,15 @@
 
 namespace MobileGL::MG_Pipe {
 
-    // WHICH SUBSYSTEM BIT THIS BUILD ACTUALLY EMITS FOR. PipeFill.cpp ORs the four per-family
-    // constants into kMGPipeWiredSubsystems, so the bit is added by the commit that gives the
-    // emitters their bodies, with no file touched twice - and a Coverage.def row can never
-    // silently drop a field on the floor before the call that carries it exists.
-    //
-    // IT WAS 0 IN v1, AND THE THING THAT BLOCKED IT IS NOW IN THE TREE. Unlike the other three
-    // P4a families this one gets no fresh apply entry points - the catalogue is closed and a
-    // texture rides P3a's OWN resource_create / resource_respecify / resource_subdata /
-    // resource_destroy rows - so on a base without the wire package's per-kind record vectors
-    // and its texture branch, two properties made a texture record actively harmful rather than
-    // merely ignored: MGPipeApplierState::Resources was ONE slot-indexed vector, so a texture
-    // create at slot 12 overwrote the BUFFER record at slot 12; and SubDataBoxFault validated
-    // every record as the buffer half of MGPSubData, so a texture sub-data record was
-    // Fatal{ProtocolCorruption} on `record.Level != 0` alone. Both are closed on this base
-    // (three per-kind vectors, ApplyTextureUpload, SubDataTextureFault, and C1's level-scoped
-    // PendingUploads clear), so the constant is its own bit and the family is live.
-    //
-    // THE FLIP IS THE WHOLE SWITCH AND NOTHING ELSE MOVES: PipeFill.cpp ORs this constant into
-    // kMGPipeWiredSubsystems, static_asserts it is 0-or-its-own-bit, gates every birth hook on
-    // FamilyIsLive(kMGPipeSubsystemTextureResources, this), and gates DrainTextureSubData on
-    // the same OR. D-K2's rows - including bit 9's dependency on this family - are in
-    // MG_Pipe/SubsystemDeps.def, once (P3b/P4b R-5), and are not restated here; what this
-    // comment still has to say is the consequence for INTEGRATION ORDER, which no table can
-    // carry: this package may never be integrated with only one of the two constants set.
+    // The subsystem bit this build emits for. PipeFill.cpp ORs it into kMGPipeWiredSubsystems,
+    // gates every texture birth hook on FamilyIsLive and DrainTextureSubData on the same mask;
+    // 0 compiles the family out. Textures share the resource_* rows with buffers, which is safe
+    // because the applier keeps one record vector per kind and checks texture sub-data on its own
+    // (SubDataTextureFault). The rows of MG_Pipe/SubsystemDeps.def are checked against
+    // MOBILEGL_PIPE_PUSH, not the wired constants, so this constant and the sampler one are set
+    // together, and the framebuffer constant is never set without this one.
     inline constexpr Uint64 kMGPipeWiredTextureSubsystem = kMGPipeSubsystemTextureResources;
-    static_assert(kMGPipeWiredTextureSubsystem == 0 ||
-                      kMGPipeWiredTextureSubsystem == kMGPipeSubsystemTextureResources,
+    static_assert(kMGPipeWiredTextureSubsystem == 0 || kMGPipeWiredTextureSubsystem == kMGPipeSubsystemTextureResources,
                   "a family's wired constant is 0 or its own bit and nothing else");
 
     // BOTH HALVES MATTER, exactly as MGPipeResourceSubsystemEnabled()'s two do, and they are
@@ -147,7 +93,7 @@ namespace MobileGL::MG_Pipe {
     // THE TARGET IS THE ONLY LEGAL SOURCE AT THE ONE MOMENT THIS MATTERS: resource_create is
     // emitted from TextureObjectBase's constructor (D-D1), where the derived object does not
     // exist yet and GetStorageType() is a PURE virtual - calling it there is undefined
-    // behaviour, not merely a wrong answer. The mapping is exact and total: TextureObjectBuffer
+    // behavior, not merely a wrong answer. The mapping is exact and total: TextureObjectBuffer
     // is the only class that reports Buffer and TextureTarget::TextureBuffer is the only target
     // it is ever constructed with, which MGPipeTextureStorageKindAgreesWithObject below
     // re-checks at the first respecify, where the object IS complete.
@@ -223,19 +169,18 @@ namespace MobileGL::MG_Pipe {
     // `viewOf`, `bufferForTexBuffer` and the buffer window are handed in rather than resolved
     // here, because resolving them needs the slot allocator and this function must stay pure.
     inline MGPResourceDesc MGPipeBuildTextureResourceDesc(const MG_State::GLState::ITextureObject& texture,
-                                                          MGPipeHandle handle, Uint16 bindMask,
-                                                          Bool storageDefined, MGPipeHandle viewOf,
-                                                          MGPipeHandle bufferForTexBuffer, Uint64 bufOffset,
-                                                          Uint64 bufSize) {
+                                                          MGPipeHandle handle, Uint16 bindMask, Bool storageDefined,
+                                                          MGPipeHandle viewOf, MGPipeHandle bufferForTexBuffer,
+                                                          Uint64 bufOffset, Uint64 bufSize) {
         MGPResourceDesc desc{};
         desc.Resource = handle;
         desc.Target = static_cast<Uint8>(MGPipeResourceTargetForTextureTarget(texture.GetTarget()));
         desc.StorageKind = MGPipeTextureStorageKindForTarget(texture.GetTarget());
         desc.BindMask = bindMask;
         // STICKY AND FOREVER: everImageBound, the client-side answer MGPipeTypes.h asks for.
-        // It is the PREVENTION half of the texture-remint stall class - a texture the server
-        // knows may be image-bound is allocated image-bindable up front, so the re-mint that
-        // would have to pull its texels back never happens.
+        // It PREVENTS the texture re-mint - a texture the server knows may be image-bound is
+        // allocated image-bindable up front, so the server never has to read its levels back
+        // and re-upload them into a new carrier (P9 W2).
         desc.ImageBindableHint = (bindMask & kMGPipeBindShaderImage) != 0 ? 1 : 0;
         if (storageDefined) {
             const MGPipeTextureExtent extent = MGPipeTextureExtentOf(texture);
@@ -249,7 +194,7 @@ namespace MobileGL::MG_Pipe {
             desc.Samples = static_cast<Uint16>(std::max<Int>(texture.GetSamples(), 0));
             desc.FixedSampleLocations = texture.HasFixedSampleLocations() ? 1 : 0;
             // A real descriptor fact the backend reads (glTexStorage* / a texture view), and
-            // it must NOT be read as "this respecify wants an acknowledgement":
+            // it must NOT be read as "this respecify wants an acknowledgment":
             // MGPipeResourceRespecifyNeedsAck is narrowed to name the buffer target, because
             // texture allocation is lazy in monolith and stays lazy in split.
             desc.Immutable = texture.IsImmutable() ? 1 : 0;
@@ -257,9 +202,8 @@ namespace MobileGL::MG_Pipe {
             // count, a buffer texture with whether a buffer is attached; both are what the
             // backend's ensure path already tests before it uploads anything.
             desc.HasDefinedContent =
-                (mipmap != nullptr ? mipmap->GetMipmapLevelCount() > 0 : !MGPipeHandleIsNull(bufferForTexBuffer))
-                    ? 1
-                    : 0;
+                (mipmap != nullptr ? mipmap->GetMipmapLevelCount() > 0 : !MGPipeHandleIsNull(bufferForTexBuffer)) ? 1
+                                                                                                                  : 0;
         }
         desc.ViewOf = viewOf;
         desc.BufferForTexBuffer = bufferForTexBuffer;
@@ -408,30 +352,14 @@ namespace MobileGL::MG_Pipe {
         return region;
     }
 
-    // ---------------------------------------------------------------------------------
-    // THE STAGE-CHUNK SLAB SPLIT (fix A2)
-    // ---------------------------------------------------------------------------------
-    //
-    // ONE RECORD'S BLOB IS STAGED WHOLE IN SEG_STAGE, a linear arena, so a level shadow larger
-    // than that arena is Fatal{RingOverrun, "SEG_STAGE"} at the encoder rather than a split
-    // (PipeWireCodec.cpp:856-864) - the same wall PipeFill.cpp's content walks are cut at. It is
-    // not hypothetical: measured on the CI traces, a 512x128x33 GL_RGBA32F level is 34,603,008
-    // bytes and a 192-cube GL_RGBA16 level is 56,623,104, both against the default 32 MiB
-    // segment, so those glTexImage3D calls aborted their replays at the emitter.
-    //
-    // THE SPLIT IS INTO WHOLE-WIDTH SLABS. A piece is a set of CONSECUTIVE ROWS OF THE LEVEL
-    // SHADOW - {x0, y0, z0, w, dy, dz} in level coordinates - because that is the one shape whose
-    // box names both its texels and its byte run: the run begins at
-    // z0 * sliceStride + y0 * rowStride + x0 * bpp and is exactly the box's own byte extent. So
-    // the run's placement is derivable from the strides and box the record carries, and the far
-    // side never has to know the level's format or pixel size. Whole slices are the coarsest cut
-    // and the two CI blobs take it; a slice bigger than the cap falls back to whole rows, and a
-    // ROW bigger than the cap to whole texels inside one row - still one box exactly matching its
-    // own run, which is the property everything downstream depends on.
-    //
-    // THE PIECES ARE CONTIGUOUS AND ASCENDING, and their union is the level exactly once: the
-    // server assembles one level image out of them (StagedTextureStore::AdoptRun), so a gap would
-    // lose texels and an overlap would place them twice.
+    // ---- Stage-chunk slab split (ARCHITECTURE.md §4) ----
+    // One record's blob is staged whole in SEG_STAGE, so a level larger than the chunk cap goes
+    // out as several records (a 512x128x33 GL_RGBA32F level is 33 MiB, over the whole default
+    // segment). A piece is whole slices, else whole rows of one slice, else texels of one row:
+    // the only shapes whose byte run starts at z0*sliceStride + y0*rowStride + x0*bpp and is
+    // exactly the box's extent, so the server places it without knowing the format. Pieces
+    // ascend, touch and cover the level exactly once; StagedTextureStore::AdoptRun assembles one
+    // level image from them, so a gap loses texels and an overlap places them twice.
     struct MGPipeTextureSlab {
         MGPBox Box{};         // level coordinates
         Uint64 RunOffset = 0; // the run's first byte, as an offset into the level shadow
@@ -444,8 +372,8 @@ namespace MobileGL::MG_Pipe {
     // texel), and NOTHING has been handed out when it returns false, so the caller keeps the
     // whole-level record it would have emitted anyway.
     template <class Fn>
-    inline Bool MGPipeForEachTextureSlab(const IntVec3& levelSize, const MGPipeLevelPitch& pitch,
-                                         Uint64 levelBytes, SizeT chunkBytes, Fn&& body) {
+    inline Bool MGPipeForEachTextureSlab(const IntVec3& levelSize, const MGPipeLevelPitch& pitch, Uint64 levelBytes,
+                                         SizeT chunkBytes, Fn&& body) {
         const Uint64 cap = static_cast<Uint64>(chunkBytes);
         const Uint64 width = static_cast<Uint64>(std::max<Int>(levelSize.x(), 0));
         const Uint64 height = static_cast<Uint64>(std::max<Int>(levelSize.y(), 0));
@@ -459,12 +387,11 @@ namespace MobileGL::MG_Pipe {
         // tail no box describes, and it stays on the whole-level record.
         if (sliceStride * depth != levelBytes) return false;
 
-        const auto emit = [&](Uint64 x0, Uint64 y0, Uint64 z0, Uint64 w, Uint64 h, Uint64 d,
-                              Uint64 runOffset, Uint64 runBytes) {
+        const auto emit = [&](Uint64 x0, Uint64 y0, Uint64 z0, Uint64 w, Uint64 h, Uint64 d, Uint64 runOffset,
+                              Uint64 runBytes) {
             MGPipeTextureSlab slab{};
             slab.Box = MGPBox{static_cast<Int32>(x0), static_cast<Int32>(y0), static_cast<Int32>(z0),
-                              static_cast<Uint32>(w), static_cast<Uint32>(h),
-                              static_cast<Uint32>(d)};
+                              static_cast<Uint32>(w), static_cast<Uint32>(h), static_cast<Uint32>(d)};
             slab.RunOffset = runOffset;
             slab.RunBytes = runBytes;
             body(slab);
@@ -496,8 +423,7 @@ namespace MobileGL::MG_Pipe {
             for (Uint64 y = 0; y < height; ++y) {
                 for (Uint64 x = 0; x < width; x += slabTexels) {
                     const Uint64 w = std::min(slabTexels, width - x);
-                    emit(x, y, z, w, 1, 1, (z * height + y) * rowStride + x * texelBytes,
-                         w * texelBytes);
+                    emit(x, y, z, w, 1, 1, (z * height + y) * rowStride + x * texelBytes, w * texelBytes);
                 }
             }
         }
@@ -511,8 +437,7 @@ namespace MobileGL::MG_Pipe {
     // MGPipeBuildSubRegion computes it. THE STRIDES STAY THE LEVEL'S: a clipped rect's rows are no
     // more contiguous inside the piece than inside the level, and a 0 would be read as "tightly
     // packed" - the whole-level spelling - which would repack the wrong bytes.
-    inline MGPSubRegion MGPipeBuildPieceRegion(const MGPBox& box, const MGPBox& piece,
-                                               const MGPipeLevelPitch& pitch) {
+    inline MGPSubRegion MGPipeBuildPieceRegion(const MGPBox& box, const MGPBox& piece, const MGPipeLevelPitch& pitch) {
         MGPSubRegion region{};
         region.X = box.X;
         region.Y = box.Y;
@@ -536,9 +461,8 @@ namespace MobileGL::MG_Pipe {
         const Int64 y1 = std::min<Int64>(static_cast<Int64>(a.Y) + a.H, static_cast<Int64>(b.Y) + b.H);
         const Int64 z1 = std::min<Int64>(static_cast<Int64>(a.Z) + a.D, static_cast<Int64>(b.Z) + b.D);
         if (x1 <= x0 || y1 <= y0 || z1 <= z0) return MGPBox{};
-        return MGPBox{static_cast<Int32>(x0), static_cast<Int32>(y0), static_cast<Int32>(z0),
-                      static_cast<Uint32>(x1 - x0), static_cast<Uint32>(y1 - y0),
-                      static_cast<Uint32>(z1 - z0)};
+        return MGPBox{static_cast<Int32>(x0),       static_cast<Int32>(y0),       static_cast<Int32>(z0),
+                      static_cast<Uint32>(x1 - x0), static_cast<Uint32>(y1 - y0), static_cast<Uint32>(z1 - z0)};
     }
 
     // THE REGIONS ONE PIECE CARRIES: every dirty rect clipped to the piece's box, each with its
@@ -547,9 +471,8 @@ namespace MobileGL::MG_Pipe {
     // the far side reads as tightly packed), and the piece's bytes have to cross whether or not
     // any of them changed, because the server's level image is assembled from these runs and a
     // hole in it is a texel read nothing on that side can answer.
-    inline SizeT MGPipeBuildSlabRegions(const MGPBox* rects, SizeT rectCount,
-                                        const MGPipeTextureSlab& slab, const MGPipeLevelPitch& pitch,
-                                        MGPSubRegion* out, SizeT maxOut) {
+    inline SizeT MGPipeBuildSlabRegions(const MGPBox* rects, SizeT rectCount, const MGPipeTextureSlab& slab,
+                                        const MGPipeLevelPitch& pitch, MGPSubRegion* out, SizeT maxOut) {
         if (out == nullptr || maxOut == 0) return 0;
         SizeT count = 0;
         for (SizeT i = 0; i < rectCount && count < maxOut; ++i) {
@@ -591,7 +514,11 @@ namespace MobileGL::MG_Pipe {
         // gating the mint would make the other subsystems emit null handles in exactly the
         // A/B arm that exists to isolate them. Only the CALLS are gated.
         MGPipeHandle AcquireTexture(Uint64 lifetimeId, ITextureObject* object) {
-            const MGPipeHandle handle = MGPipeSlots().Acquire(MGPipeKind::Texture, lifetimeId);
+            const MGPipeHandle handle =
+                object != nullptr
+                    ? MGPipeSlots().AcquireHinted(MGPipeKind::Texture, lifetimeId,
+                                                  object->PipeHandleHint(ITextureObject::PipeHintKind::Texture))
+                    : MGPipeSlots().Acquire(MGPipeKind::Texture, lifetimeId);
             Entry& entry = EntryFor(m_textures, handle);
             RetireIfRecycled(entry, handle);
             entry.Texture = object;
@@ -687,28 +614,14 @@ namespace MobileGL::MG_Pipe {
             entry = Entry{};
         }
 
-        // ---- the sticky bind mask (D-A4) ----
-        //
-        // ORed, never cleared, and emitted on BOTH resource_create and every
-        // resource_respecify, exactly as P3a's buffer mask is. The four bits nothing set before
-        // P4a get their producers here and in the framebuffer emitter: RENDER_TARGET and
-        // DEPTH_STENCIL from an attachment point (FramebufferEmit.h), SAMPLER from a resolved
-        // sampler view (SamplerEmit.h) and SHADER_IMAGE from glBindImageTexture's state setter
-        // and the resolved image unit (TextureState.h, ImageEmit.h) - the last two through the
-        // contract's MGPipeNoteTextureBoundAs door, since neither may include this header
-        // (final review M-A: before the fix round nothing produced them and the hint was dead).
-        // A MASK CHANGE AFTER THE ALLOCATION IS A METADATA RESPECIFY (ID-18 M4), and without it
-        // the sticky half of D-A4 is a no-op for exactly the textures it was written for. The
-        // mask rides resource_create and every resource_respecify - and an IMMUTABLE texture has
-        // no further respecify, that being what immutable means - so for the canonical order
-        // `glTexStorage2D(...); glBindImageTexture(...)` the applier's record kept
-        // ImageBindableHint = 0 for ever and the PREVENTION half of the texture-remint stall
-        // class never fired. So a mask that actually MOVES re-emits the stored descriptor with
-        // the new mask: every storage-defining field is byte-identical to what the applier
-        // holds, which is exactly the shape wire applies as a METADATA UPDATE - the descriptor
-        // is replaced, no reallocation is acked, and NO pending upload is dropped, so a mask
-        // change arriving between a glTexSubImage2D and the sync that consumes it cannot eat
-        // the texels.
+        // ---- Sticky bind mask ----
+        // ORed, never cleared, and carried on resource_create and every resource_respecify.
+        // Producers: FramebufferEmit.h (RENDER_TARGET, DEPTH_STENCIL), SamplerEmit.h (SAMPLER),
+        // ImageEmit.h and glBindImageTexture's setter in TextureState.h (SHADER_IMAGE); the
+        // last three use the MGPipeNote* hooks in PipeMutation.h, as they cannot include this
+        // header. An immutable texture is never respecified again, so a mask that moves later
+        // re-sends the stored descriptor with the new mask (RepublishMask), which the applier
+        // takes as a metadata update that drops no pending upload (ARCHITECTURE.md §6.1).
         void NoteTextureBoundAs(MGPipeHandle handle, Uint16 bit) {
             if (MGPipeHandleIsNull(handle)) return;
             Entry& entry = EntryFor(m_textures, handle);
@@ -752,7 +665,7 @@ namespace MobileGL::MG_Pipe {
         // GetTarget(), GetExternalIndex() and GetLifetimeId() are all overridden ON THE BASE,
         // so they dispatch to the base's own bodies here and read members the mem-init list has
         // already written; GetStorageType() and GetUploadTargets() are NOT, so calling either
-        // would be undefined behaviour and the storage kind is derived from the target instead
+        // would be undefined behavior and the storage kind is derived from the target instead
         // (exact, and re-checked at the first respecify where the object IS complete).
         void EmitResourceCreate(ITextureObject& texture) {
             const MGPipeHandle handle = AcquireTexture(texture.GetLifetimeId(), &texture);
@@ -768,36 +681,16 @@ namespace MobileGL::MG_Pipe {
             PublishCreate(MGPipeKind::Texture, handle, entry, desc);
         }
 
-        // resource_respecify, from every storage-defining entry point, WITH THE SCOPE OF THE
-        // STORAGE IT REPLACES (P4a final review C-1; the scopes are PipeMutation.h's).
-        //
-        // THE LEVEL IS PASSED, AND IT IS WIRE'S KEY. The applier keeps a pending-upload set per
-        // (uploadTarget, level) - the client's dirty flags, inverted - and a respecify drops the
-        // entries against the storage it REPLACES: with a null MGPRespecifiedLevel every entry,
-        // with a level exactly that one. v2 passed null at every call, so a level the applier
-        // had ACCEPTED at one verb (the client flag already clear, D-D5 step 1) and that the
-        // next verb's glTexImage2D(level 1) or glGenerateMipmap grow defined AROUND was dropped
-        // with nobody owing its texels: `L0; draw(other); L1; draw(T)` read a black level 0.
-        // The key is built from the SAME packed MGPSubData::Target the drain puts in that
-        // level's record (wire-v3 §5 item 5), so what this drops is what that emission made.
-        //
-        // THREE SCOPES, one call each for the first two and one call PER REMOVED LEVEL for the
-        // chain cut: the applier's key is one (uploadTarget, level), so "every level from N"
-        // is spelled as N.., each after the first landing on an unchanged descriptor - which
-        // the applier classifies as a metadata update that drops nothing but the level it
-        // names. That is the refinement wire's W11 clause takes this round.
-        //
-        // DEDUPED ON THE DESCRIPTOR ITSELF for the whole-resource form only: the entry points
-        // that reach it move the SHAPE and several of them do not move the descriptor at all
-        // (glTexParameter TEXTURE_BASE_LEVEL bumps the shape version and changes no field this
-        // record carries), and a byte compare of an 88-byte POD is cheaper than the emission
-        // it avoids. A PER-LEVEL form is never deduped: the level it redefines is not in the
-        // descriptor (a non-base level's extent moves no field), so an unchanged descriptor
-        // cannot say whether the applier still holds a box against the OLD level - and a box
-        // kept across a shrink is uploaded past the end of the new one. One applier call per
-        // level definition is the cost, and the sub-data that follows moves the serial anyway.
-        void EmitResourceRespecify(ITextureObject& texture, MGPipeTextureRespecifyScope scope,
-                                   Uint32 uploadTarget, Uint32 level) {
+        // resource_respecify, from every storage-defining entry point, with the scope of the
+        // storage it replaces (MGPipeTextureRespecifyScope). The applier drops pending uploads
+        // per (uploadTarget, level), only against the replaced storage (ARCHITECTURE.md §6.1);
+        // the key packs the same MGPSubData::Target the drain writes. A chain cut sends one call
+        // per removed level. A whole-resource call is deduped on the descriptor, since some
+        // entry points (glTexParameter BASE_LEVEL) move no descriptor field; a OneLevel call
+        // never is: a non-base level's extent moves no descriptor field, and a pending box kept
+        // across a shrink would upload past the end of the new level.
+        void EmitResourceRespecify(ITextureObject& texture, MGPipeTextureRespecifyScope scope, Uint32 uploadTarget,
+                                   Uint32 level) {
             const MGPipeHandle handle = AcquireTexture(texture.GetLifetimeId(), &texture);
             // THE VIEW'S OWNER IS ACQUIRED FIRST, and no Entry& is held across it (m3): the
             // owner's slot can be higher than this table's size, so AcquireTexture would
@@ -833,8 +726,7 @@ namespace MobileGL::MG_Pipe {
             }
             Entry& entry = EntryFor(m_textures, handle);
             const MGPResourceDesc desc = MGPipeBuildTextureResourceDesc(
-                texture, handle, entry.BindMask, /*storageDefined=*/true, viewOf, bufferHandle, bufOffset,
-                bufSize);
+                texture, handle, entry.BindMask, /*storageDefined=*/true, viewOf, bufferHandle, bufOffset, bufSize);
             const Bool unchanged = entry.HasLastDesc && std::memcmp(&entry.LastDesc, &desc, sizeof(desc)) == 0;
 
             // THE KEYS THIS CALL DROPS. `keyCount == 0` is the whole resource (a null level
@@ -871,9 +763,9 @@ namespace MobileGL::MG_Pipe {
             // REFUSED. A create rather than a respecify, because that is what the record's
             // absence means and because the applier starts a record over on a create.
             if (!MGPipeHandleIsPublished(MGPipeKind::Texture, handle)) {
-                const MGPResourceDesc createDesc = MGPipeBuildTextureResourceDesc(
-                    texture, handle, entry.BindMask, /*storageDefined=*/false, viewOf, bufferHandle,
-                    bufOffset, bufSize);
+                const MGPResourceDesc createDesc =
+                    MGPipeBuildTextureResourceDesc(texture, handle, entry.BindMask, /*storageDefined=*/false, viewOf,
+                                                   bufferHandle, bufOffset, bufSize);
                 NoteDesc(createDesc, /*isCreate=*/true);
                 PublishCreate(MGPipeKind::Texture, handle, entry, createDesc);
             }
@@ -894,31 +786,57 @@ namespace MobileGL::MG_Pipe {
                 static_cast<Uint32>(MGPipeResourceTargetForTextureTarget(texture.GetTarget())), uploadTarget);
             Bool accepted = false;
             if (keyCount == 0) {
-                accepted = RespecifyOnce(texture, handle, entry, desc, nullptr, viewOf, bufferHandle, bufOffset,
-                                         bufSize);
+                accepted =
+                    RespecifyOnce(texture, handle, entry, desc, nullptr, viewOf, bufferHandle, bufOffset, bufSize);
             } else {
                 for (Uint32 i = 0; i < keyCount; ++i) {
                     MGPRespecifiedLevel key{};
                     key.UploadTarget = packedTarget;
                     key.Level = static_cast<Uint16>(firstLevel + i);
-#if MOBILEGL_BUILD_DISAGGREGATED
                     const auto* mipmap = MG_State::GLState::AsMipmapTexture(&texture);
                     if (mipmap == nullptr) {
                         MGLOG_E_ONCE("MGPipe: a per-level texture respecify had no mipmap storage; it was not emitted");
                         return;
                     }
-                    const IntVec3 exactLevelExtent = mipmap->GetMipmapTexelSize(
-                        static_cast<TextureUploadTarget>(uploadTarget), key.Level);
+                    const IntVec3 exactLevelExtent =
+                        mipmap->GetMipmapTexelSize(static_cast<TextureUploadTarget>(uploadTarget), key.Level);
                     key.Width = static_cast<Uint32>(exactLevelExtent.x());
                     key.Height = static_cast<Uint32>(exactLevelExtent.y());
                     key.Depth = static_cast<Uint32>(exactLevelExtent.z());
-#endif
-                    accepted = RespecifyOnce(texture, handle, entry, desc, &key, viewOf, bufferHandle, bufOffset,
-                                             bufSize);
+                    accepted =
+                        RespecifyOnce(texture, handle, entry, desc, &key, viewOf, bufferHandle, bufOffset, bufSize);
                     if (!accepted) break;
                 }
             }
             NoteRespecified(entry, desc, accepted);
+        }
+
+        // Give an object the server never got its record back: a create with no storage for its
+        // identity, the storage if it has any, and the parameters once so they land on the record
+        // that now exists. Returns whether that send was accepted. ONE attempt per caller - the
+        // caller owns the "one retry, never a loop" rule.
+        // THE ENTRY IS FETCHED, NOT HANDED IN: Entry is declared further down the class, so a
+        // parameter list up here could not name it - while this body, which the compiler treats as
+        // following the complete class, can. It is also the safer shape: the table can grow inside
+        // this call (a view's owner is acquired), and a reference taken by the caller before it
+        // would dangle.
+        Bool HealUnpublishedRecord(ITextureObject& texture, MGPipeHandle handle, Uint16 bindMask,
+                                   const MGPTextureParams& params) {
+            Entry& entry = EntryFor(m_textures, handle);
+            const MGPResourceDesc healDesc = MGPipeBuildTextureResourceDesc(
+                texture, handle, bindMask, /*storageDefined=*/false, kMGPipeNullHandle, kMGPipeNullHandle, 0, 0);
+            NoteDesc(healDesc, /*isCreate=*/true);
+            PublishCreate(MGPipeKind::Texture, handle, entry, healDesc);
+            const auto* mipmap = MG_State::GLState::AsMipmapTexture(&texture);
+            const Bool hasStorage = mipmap != nullptr
+                                        ? mipmap->GetMipmapLevelCount() > 0
+                                        : texture.GetStorageType() == MobileGL::TextureStorageType::Buffer;
+            if (hasStorage) {
+                // Can grow the table (a view's owner is acquired inside): no Entry& is held
+                // across it - the caller re-fetches its own afterwards.
+                EmitResourceRespecify(texture, MGPipeTextureRespecifyScope::WholeResource, 0, 0);
+            }
+            return MGPipeRouteSetTextureParams(params);
         }
 
         void EmitTextureParams(ITextureObject& texture) {
@@ -969,8 +887,7 @@ namespace MobileGL::MG_Pipe {
             // at the recycle, as the belt, for a death this emitter was not told about.
             MGPipeSamplerCsoCache& cache = MGPipeSamplerCsoCacheInstance();
             Uint64 samplerBytes = 0;
-            const MGPipeHandle builtinSampler =
-                cache.Acquire(sampler->GetAllSamplerParameters(), samplerBytes);
+            const MGPipeHandle builtinSampler = cache.Acquire(sampler->GetAllSamplerParameters(), samplerBytes);
             m_samplerCsoPayloadBytes += samplerBytes;
             if (entry.BuiltinSampler == builtinSampler) {
                 // The value did not move, so the cache handed back the handle this entry
@@ -985,10 +902,30 @@ namespace MobileGL::MG_Pipe {
                 MGPipeBuildTextureParams(texture, handle, entry.BuiltinSampler, entry.ForceParamsResync);
             m_lastParams = params;
             ++m_paramSets;
+            // THE FIRST USE OF AN OBJECT THE SERVER NEVER GOT (P12). The refusal branch below is
+            // the same repair, but it can only fire if the record was allowed to WAIT - and the
+            // point of this change is that a record for an object whose existence IS confirmed
+            // need not wait at all. So the check moves BEFORE the send: the confirming create is
+            // the one round trip an object owes, it is paid here at its first use, and every
+            // record after it is fire-and-forget (Wire_SetTextureParams reads the same latch).
+            //
+            // IT IS NOT A NEW MECHANISM: PublishCreate is what the respecify path already calls
+            // when !MGPipeHandleIsPublished (EmitResourceRespecify, above), and the body below is
+            // the one the refusal branch has always run. This runs it on the client's own
+            // knowledge instead of after a round trip that told the client nothing it could not
+            // already see.
+            Bool accepted = false;
+            Bool healed = false;
+            if constexpr (MGPipeTextureRecordsReachTheApplier()) {
+                if (!MGPipeHandleIsPublished(MGPipeKind::Texture, handle)) {
+                    accepted = HealUnpublishedRecord(texture, handle, entry.BindMask, params);
+                    healed = true;
+                }
+            }
             // Not behind MGPipeTextureRecordsReachTheApplier() (see its comment): the call is
             // dispatched whenever this emitter runs, so the answer is always a real one.
-            Bool accepted = MGPipeRouteSetTextureParams(params);
-            if (!accepted) {
+            if (!healed) accepted = MGPipeRouteSetTextureParams(params);
+            if (!accepted && !healed) {
                 // THE SELF-HEAL, the respecify path's shape, and the parameters are the one
                 // publication that may be a texture's FIRST: the context's default textures are
                 // constructed before the backend registers its consumer, so no create ever went
@@ -999,9 +936,9 @@ namespace MobileGL::MG_Pipe {
                 // deduped away), and the parameters land on the record that now exists. The
                 // same repair covers the served context's teardown scope, where the records are
                 // dropped while the objects live on. One retry, never a loop.
-                const MGPResourceDesc healDesc = MGPipeBuildTextureResourceDesc(
-                    texture, handle, entry.BindMask, /*storageDefined=*/false, kMGPipeNullHandle,
-                    kMGPipeNullHandle, 0, 0);
+                const MGPResourceDesc healDesc =
+                    MGPipeBuildTextureResourceDesc(texture, handle, entry.BindMask, /*storageDefined=*/false,
+                                                   kMGPipeNullHandle, kMGPipeNullHandle, 0, 0);
                 NoteDesc(healDesc, /*isCreate=*/true);
                 PublishCreate(MGPipeKind::Texture, handle, entry, healDesc);
                 const auto* mipmap = MG_State::GLState::AsMipmapTexture(&texture);
@@ -1013,7 +950,7 @@ namespace MobileGL::MG_Pipe {
                     // across it - `entry` is re-fetched below.
                     EmitResourceRespecify(texture, MGPipeTextureRespecifyScope::WholeResource, 0, 0);
                 }
-                accepted = MGPipeRouteSetTextureParams(params);
+                accepted = HealUnpublishedRecord(texture, handle, entry.BindMask, params);
             }
             Entry& latched = EntryFor(m_textures, handle);
             if (!accepted) {
@@ -1035,9 +972,8 @@ namespace MobileGL::MG_Pipe {
         void EmitRenderbufferCreate(RenderbufferObject& renderbuffer) {
             const MGPipeHandle handle = AcquireRenderbuffer(renderbuffer.GetLifetimeId());
             Entry& entry = EntryFor(m_renderbuffers, handle);
-            const MGPResourceDesc desc = MGPipeBuildRenderbufferResourceDesc(renderbuffer, handle,
-                                                                            entry.BindMask,
-                                                                            /*storageDefined=*/false);
+            const MGPResourceDesc desc = MGPipeBuildRenderbufferResourceDesc(renderbuffer, handle, entry.BindMask,
+                                                                             /*storageDefined=*/false);
             NoteDesc(desc, /*isCreate=*/true);
             PublishCreate(MGPipeKind::Renderbuffer, handle, entry, desc);
         }
@@ -1055,13 +991,12 @@ namespace MobileGL::MG_Pipe {
         void EmitRenderbufferRespecify(RenderbufferObject& renderbuffer) {
             const MGPipeHandle handle = AcquireRenderbuffer(renderbuffer.GetLifetimeId());
             Entry& entry = EntryFor(m_renderbuffers, handle);
-            const MGPResourceDesc desc = MGPipeBuildRenderbufferResourceDesc(renderbuffer, handle,
-                                                                            entry.BindMask,
-                                                                            /*storageDefined=*/true);
+            const MGPResourceDesc desc = MGPipeBuildRenderbufferResourceDesc(renderbuffer, handle, entry.BindMask,
+                                                                             /*storageDefined=*/true);
             if (entry.HasLastDesc && std::memcmp(&entry.LastDesc, &desc, sizeof(desc)) == 0) return;
             if (!MGPipeHandleIsPublished(MGPipeKind::Renderbuffer, handle)) {
-                const MGPResourceDesc createDesc = MGPipeBuildRenderbufferResourceDesc(
-                    renderbuffer, handle, entry.BindMask, /*storageDefined=*/false);
+                const MGPResourceDesc createDesc =
+                    MGPipeBuildRenderbufferResourceDesc(renderbuffer, handle, entry.BindMask, /*storageDefined=*/false);
                 NoteDesc(createDesc, /*isCreate=*/true);
                 PublishCreate(MGPipeKind::Renderbuffer, handle, entry, createDesc);
             }
@@ -1082,43 +1017,28 @@ namespace MobileGL::MG_Pipe {
             NoteRespecified(entry, desc, accepted);
         }
 
-        // ---- the drain list (D-D4) ----
-        //
-        // Appended ONCE, on the first dirty mark of a level, and cleared at emission. Keyed on
-        // the STORAGE OWNER from day one and for free: TextureObjectView forwards
-        // MarkStorageDirty / MarkStorageDirtyRegion to the OWNER's methods after remapping the
-        // level and the region, so an upload through a view and an upload through the owner
-        // reach this function with the same object and the same owner-side coordinates.
-        //
-        // The per-slot key list is a short linear scan rather than a hash: a level count is
-        // ~15, the cap on the rect list behind it is 96, and this runs on the glTexSubImage
-        // path which has just memcpy'd texels.
-        // THE PARAMETER TYPES ARE THE CONTRACT'S (PipeMutation.h): Uint32 rather than
-        // MobileGL::TextureUploadTarget and Uint, because that declaration is the one door
-        // MG_State has into the client and it may not name a frontend enumeration.
-        //
-        // THERE IS NO CLEAN ARM, and that is a DECLARED DEVIATION rather than a dropped half.
-        // v1 carried a second entry point for MarkStorageDirty(..., false); the contract's hook
-        // has no `dirty` parameter, and asking A to widen it would put a second signature in
-        // MG_Pipe/PipeMutation.h for something the drain already collects. A level that goes
-        // clean stays on the list until the NEXT drain walks it, where
-        // `!mipmap->IsStorageDirty(...)` is the first test EmitOneLevel makes and returns
-        // "nothing owed", so the entry is dropped from both lists there. The cost is one
-        // IsStorageDirty call per cleaned level per drain, the list is bounded by the (texture,
-        // level) pairs dirtied since the last validate point, and a re-dirty before that drain
-        // is already covered by the entry still standing. What it must NOT be confused with is
-        // dropping the level's TEXELS: nothing here clears a dirty flag.
+        // ---- Drain list ----
+        // A (storage owner, upload target, level) is appended on its first dirty mark and
+        // removed when emitted. TextureObjectView forwards dirty marks to its owner in owner
+        // coordinates, so view and owner uploads share one entry. The per-slot key list is a
+        // linear scan (about 15 levels, on a path that has just copied texels). The hook takes
+        // Uint32s because PipeMutation.h may not name frontend enums. There is no "went clean"
+        // hook: a level cleaned before the drain is dropped there when EmitOneLevel finds it
+        // clean. Nothing here clears a dirty flag.
         void NoteLevelDirty(ITextureObject& texture, Uint32 uploadTarget, Uint32 level) {
             if (m_draining) return;
             const MGPipeHandle handle = AcquireTexture(texture.GetLifetimeId(), &texture);
             Entry& entry = EntryFor(m_textures, handle);
-            const Uint32 key = PackLevelKey(static_cast<MobileGL::TextureUploadTarget>(uploadTarget),
-                                            static_cast<Uint>(level));
+            const Uint32 key =
+                PackLevelKey(static_cast<MobileGL::TextureUploadTarget>(uploadTarget), static_cast<Uint>(level));
             for (const Uint32 present : entry.DrainKeys) {
                 if (present == key) return;
             }
             entry.DrainKeys.push_back(key);
-            m_drain.push_back(DrainEntry{handle, key});
+            // The share group the texels are owed to: the one the stream is bound to while the
+            // GL call that wrote them runs (GLStreamScope binds it to the writing thread's
+            // context, whose group the texture is in). See DrainTextureSubData.
+            m_drain.push_back(DrainEntry{handle, key, MGPipeCurrentShareGroupToken()});
         }
 
         // The DRAIN, at the validate point: one resource_subdata per dirty (storage owner,
@@ -1141,7 +1061,19 @@ namespace MobileGL::MG_Pipe {
             m_draining = true;
             Uint64 bytes = 0;
             Vector<DrainEntry> retry;
+            // ONLY THE BOUND SHARE GROUP'S TEXELS. The list is the process's, and the validate
+            // point that drains it belongs to whichever thread draws next - in a client whose
+            // threads draw with contexts of different share groups, often not the group that
+            // wrote the texels. Its records would land in the drawing context's group, where the
+            // texture has no record, and the level's dirty flag would be cleared all the same:
+            // the texture's own context then sampled a texture that never got its texels. A
+            // level owed to another group waits for a verb of that group.
+            const Uint64 group = MGPipeCurrentShareGroupToken();
             for (const DrainEntry& pending : m_drain) {
+                if (pending.Group != group) {
+                    retry.push_back(pending);
+                    continue;
+                }
                 if (EmitOneLevel(pending, bytes)) continue;
                 retry.push_back(pending);
             }
@@ -1196,6 +1128,13 @@ namespace MobileGL::MG_Pipe {
             return entry.Gen == handle.Gen ? entry.BuiltinSampler : kMGPipeNullHandle;
         }
         SizeT DrainListSize() const { return m_drain.size(); }
+        // Whether a level of `handle` is still owed to the server (on the drain list).
+        Bool OwesUpload(MGPipeHandle handle) const {
+            for (const DrainEntry& pending : m_drain) {
+                if (pending.Handle == handle) return true;
+            }
+            return false;
+        }
 
         // A fresh context: what the server has is no longer what this emitter last sent. Only
         // LATCHES reset here - the applier's object records survive a make-current and
@@ -1215,11 +1154,17 @@ namespace MobileGL::MG_Pipe {
             m_deadResolves = 0;
         }
 
-        // A unit fixture's per-case reset; the library never calls it. See
-        // MGPipeResourceTracker::ResetForTest for the rule this restates: a texture handle and
-        // the applier record it names are SHARE-GROUP OBJECT STATE, so nothing here is
-        // per-context and no re-publication path exists or may exist.
-        void ResetForTest() {
+        // ForgetSession is the reset of a session that replaced an ended one
+        // (MGPipeForgetEndedSession: the fresh server holds none of these records), and a unit
+        // fixture's per-case reset. See MGPipeResourceTracker::ResetForTest for the rule this
+        // restates: a texture handle and the applier record it names are SHARE-GROUP OBJECT
+        // STATE, so nothing here is per-context and no re-publication path exists or may exist.
+        // Moves whenever the handle table below is dropped (ForgetSession), so a memo that skipped
+        // NoteTextureBoundAs / AcquireTexture for handles it already noted knows to note again.
+        Uint64 TableEpoch() const { return m_tableEpoch; }
+
+        void ForgetSession() {
+            ++m_tableEpoch;
             // EVERY REFERENCE THIS EMITTER OWES IS GIVEN BACK FIRST. A case that dropped the
             // table without releasing would pin cache entries for the rest of the process and
             // the next case's LRU would mint over capacity for reasons it cannot see.
@@ -1263,6 +1208,7 @@ namespace MobileGL::MG_Pipe {
         struct DrainEntry {
             MGPipeHandle Handle;
             Uint32 Key;
+            Uint64 Group; // MGPipeCurrentShareGroupToken() when the level went dirty
         };
 
         static constexpr Uint32 PackLevelKey(MobileGL::TextureUploadTarget uploadTarget, Uint level) {
@@ -1304,8 +1250,7 @@ namespace MobileGL::MG_Pipe {
         // (D-I1, c0b): MGPipeHandleIsPublished is what the death helper reads, so latching on
         // a call the applier refused would emit a resource_destroy for a record that does not
         // exist - a refused call the applier asserts on in a verify build.
-        void PublishCreate(MGPipeKind kind, MGPipeHandle handle, Entry& entry,
-                           const MGPResourceDesc& desc) {
+        void PublishCreate(MGPipeKind kind, MGPipeHandle handle, Entry& entry, const MGPResourceDesc& desc) {
             Bool accepted = false;
             Bool dispatched = false;
             if constexpr (MGPipeTextureRecordsReachTheApplier()) {
@@ -1344,9 +1289,9 @@ namespace MobileGL::MG_Pipe {
             Bool accepted = ApplyRespecify(desc, key);
             if constexpr (MGPipeTextureRecordsReachTheApplier()) {
                 if (!accepted) {
-                    const MGPResourceDesc healDesc = MGPipeBuildTextureResourceDesc(
-                        texture, handle, entry.BindMask, /*storageDefined=*/false, viewOf, bufferHandle,
-                        bufOffset, bufSize);
+                    const MGPResourceDesc healDesc =
+                        MGPipeBuildTextureResourceDesc(texture, handle, entry.BindMask, /*storageDefined=*/false,
+                                                       viewOf, bufferHandle, bufOffset, bufSize);
                     NoteDesc(healDesc, /*isCreate=*/true);
                     PublishCreate(MGPipeKind::Texture, handle, entry, healDesc);
                     accepted = ApplyRespecify(desc, key);
@@ -1421,21 +1366,40 @@ namespace MobileGL::MG_Pipe {
             const MGPBox unionBox = MGPipeBoxOfDirtyRegion(mipmap->GetStorageDirtyRegion(uploadTarget, level));
             if (unionBox.W == 0 || unionBox.H == 0 || unionBox.D == 0) return false;
 
-            // THE REGION LIST BEHIND THE BOX. 0 is legal and means "the union box is the whole
-            // story" - it covers a single rect (identical to the box by construction), more
-            // rects than the cap, and a summed area so close to the box's that one big upload
-            // beats many small ones. The invariant that makes the server's choice safe is that
-            // the two describe the SAME texels: every rect lies inside the box, and their union
-            // is the box.
-            //
-            // READ AS BOXES, ONCE, because both shapes below want them in that form: the
-            // whole-level record converts each one straight back through MGPipeBuildSubRegion,
-            // and a piece clips each one to its own slab.
-            MG_State::GLState::MipmapDirtyRegion rects[MG_State::GLState::MipmapStorage::kMaxDirtyRects];
-            const SizeT rectCount = mipmap->GetStorageDirtyRects(
-                uploadTarget, level, rects, MG_State::GLState::MipmapStorage::kMaxDirtyRects);
-            MGPBox rectBoxes[MG_State::GLState::MipmapStorage::kMaxDirtyRects];
-            for (SizeT i = 0; i < rectCount; ++i) rectBoxes[i] = MGPipeBoxOfDirtyRegion(rects[i]);
+            // The region list is the level's exact dirty footprint: disjoint boxes holding
+            // every texel written since the level was last clean and no other, because a server
+            // image that may hold GPU writes must not be uploaded over outside them. 0 regions
+            // means a whole-level write, except when the footprint exceeds
+            // kMGPipeMaxPendingUploadRegions: the storage's covering rect list goes out instead,
+            // and when that list is withheld the box is inexact (ARCHITECTURE.md §6.1.1). Read
+            // as boxes once: the whole-level record converts each through MGPipeBuildSubRegion,
+            // and a piece clips each to its slab.
+            mipmap->GetStorageDirtyFootprint(uploadTarget, level, m_footprint);
+            m_rectBoxes.clear();
+            const Bool wholeLevelWrite = m_footprint.size() == 1 && m_footprint.front().lo.x() <= 0 &&
+                                         m_footprint.front().lo.y() <= 0 && m_footprint.front().lo.z() <= 0 &&
+                                         m_footprint.front().hi.x() >= levelSize.x() &&
+                                         m_footprint.front().hi.y() >= levelSize.y() &&
+                                         m_footprint.front().hi.z() >= std::max<Int>(levelSize.z(), 1);
+            if (wholeLevelWrite) {
+                // The box is the story.
+            } else if (m_footprint.size() <= static_cast<SizeT>(kMGPipeMaxPendingUploadRegions)) {
+                for (const auto& box : m_footprint)
+                    m_rectBoxes.push_back(MGPipeBoxOfDirtyRegion(box));
+            } else {
+                MGLOG_W_ONCE("MGPipe: texture {slot=%u, gen=%u} level %u has %zu disjoint dirty boxes, more than one "
+                             "record carries (%u); it goes out as the storage's rect list, which covers the writes "
+                             "but not exactly",
+                             pending.Handle.Slot, pending.Handle.Gen, static_cast<Uint>(level), m_footprint.size(),
+                             kMGPipeMaxPendingUploadRegions);
+                MG_State::GLState::MipmapDirtyRegion rects[MG_State::GLState::MipmapStorage::kMaxDirtyRects];
+                const SizeT coverCount = mipmap->GetStorageDirtyRects(uploadTarget, level, rects,
+                                                                      MG_State::GLState::MipmapStorage::kMaxDirtyRects);
+                for (SizeT i = 0; i < coverCount; ++i)
+                    m_rectBoxes.push_back(MGPipeBoxOfDirtyRegion(rects[i]));
+            }
+            const SizeT rectCount = m_rectBoxes.size();
+            const MGPBox* rectBoxes = m_rectBoxes.data();
 
             Bool dispatched = false;
             Bool accepted = true;
@@ -1482,6 +1446,9 @@ namespace MobileGL::MG_Pipe {
                 Bool pieceAccepted = true;
                 if constexpr (MGPipeTextureRecordsReachTheApplier()) {
                     dispatched = true;
+                    // P13 W4b: monolith's record arm keeps a staged-texture store that ALIASES the
+                    // level shadow, and it needs the run's length the way a split server does.
+                    if (MG_Config::RecordArmAliasesFrontend()) m_lastSubData.Blob.Size = runBytes;
                     // `runBytes` closes CONTRACT-P5 table 1 row 7's open half. The record still
                     // declares Blob.Size 0 on the monolith arm - where the applier reads the
                     // companion pointer and the destination box bounds the write - but under split
@@ -1489,9 +1456,8 @@ namespace MobileGL::MG_Pipe {
                     // is: "the bytes this record declares ARE the level shadow". For a piece that
                     // is the piece's own run of it, and the regions' SrcOffsets index into exactly
                     // that run.
-                    pieceAccepted = MGPipeRouteResourceSubData(
-                        m_lastSubData, run, runBytes,
-                        m_regions.empty() ? nullptr : m_regions.data());
+                    pieceAccepted = MGPipeRouteResourceSubData(m_lastSubData, run, runBytes,
+                                                               m_regions.empty() ? nullptr : m_regions.data());
                 } else {
                     (void)run;
                     (void)runBytes;
@@ -1517,14 +1483,13 @@ namespace MobileGL::MG_Pipe {
                         // One slot per rect plus one for a piece no rect reaches, which is the
                         // most MGPipeBuildSlabRegions can write.
                         m_regions.assign(std::max<SizeT>(rectCount, 1), MGPSubRegion{});
-                        const SizeT pieceRegions = MGPipeBuildSlabRegions(
-                            rectBoxes, rectCount, slab, pitch, m_regions.data(), m_regions.size());
+                        const SizeT pieceRegions = MGPipeBuildSlabRegions(rectBoxes, rectCount, slab, pitch,
+                                                                          m_regions.data(), m_regions.size());
                         m_regions.resize(pieceRegions);
                         fillRecord(slab.Box,
-                                   reinterpret_cast<Uint64>(reinterpret_cast<std::uintptr_t>(shadow)) +
-                                       slab.RunOffset);
-                        const Bool pieceAccepted = emitRecord(
-                            static_cast<const Uint8*>(shadow) + slab.RunOffset, slab.RunBytes);
+                                   static_cast<Uint64>(reinterpret_cast<std::uintptr_t>(shadow)) + slab.RunOffset);
+                        const Bool pieceAccepted =
+                            emitRecord(static_cast<const Uint8*>(shadow) + slab.RunOffset, slab.RunBytes);
                         accepted = accepted && pieceAccepted;
                     });
             }
@@ -1543,23 +1508,13 @@ namespace MobileGL::MG_Pipe {
                 accepted = emitRecord(shadow, static_cast<Uint64>(levelBytes));
             }
 
-            // THE CLIENT CLEARS ITS OWN FLAG ONLY FOR A LEVEL THE APPLIER ACCEPTED (D-D5 step 1
-            // read literally; ID-18 M3). v1 cleared on DISPATCH - and, with the wired constant
-            // still 0, even on a call the `if constexpr` had discarded - so any refusal left the
-            // server with nothing and the client with a clean flag, and since MG_Impl contains
-            // no reader of a texture's dirty state the level simply stopped updating for the
-            // life of the texture. The two refusal paths are invisible from here without this
-            // answer: a dead or stale handle is a counted no-op and a corrupt record is a Fatal
-            // that deliberately moves no counter.
-            //
-            // A REFUSED LEVEL STAYS DIRTY AND STAYS ON THE DRAIN LIST, which is the safe
-            // direction and self-heals: the ordinary cause is a record the applier does not
-            // hold, and the next respecify's self-healing create gives it one. It is LOUD
-            // because a permanently refused level would otherwise re-emit once per verb for
-            // ever with nothing to show for it. WITH PIECES IN FLIGHT it is the same rule one
-            // level up: every piece is still emitted, so a refusal leaves the server with a
-            // partial image and the WHOLE level dirty, and the next drain re-sends every piece -
-            // an adoption of the same bytes twice is idempotent.
+            // The dirty flag is cleared only for a level the applier accepted (ARCHITECTURE.md
+            // §6): nothing else in MG_Impl reads a texture's dirty state, so clearing it on a
+            // refused record would stop the level updating for the texture's lifetime. A refused
+            // level stays dirty and on the drain list; the usual cause is a missing applier
+            // record, which the next respecify's self-healing create supplies. It is logged
+            // because a level refused for good re-emits every verb. A refused split level
+            // re-sends every piece; adopting the same bytes twice is idempotent.
             if (dispatched && !accepted) {
                 ++m_refusedSubDatas;
                 MGLOG_E_ONCE("MGPipe: resource_subdata for texture {slot=%u, gen=%u} level %u was refused; "
@@ -1575,12 +1530,17 @@ namespace MobileGL::MG_Pipe {
         Vector<Entry> m_renderbuffers;
         Vector<DrainEntry> m_drain;
         Vector<MGPSubRegion> m_regions;
+        // EmitOneLevel's scratch, kept for its capacity: the level's exact footprint and the
+        // boxes the record's regions are built from.
+        Vector<MG_State::GLState::MipmapDirtyRegion> m_footprint;
+        Vector<MGPBox> m_rectBoxes;
         Bool m_draining = false;
 
         MGPResourceDesc m_lastDesc{};
         MGPTextureParams m_lastParams{};
         MGPSubData m_lastSubData{};
 
+        Uint64 m_tableEpoch = 0;
         Uint64 m_creates = 0;
         Uint64 m_respecifies = 0;
         Uint64 m_paramSets = 0;
@@ -1607,32 +1567,4 @@ namespace MobileGL::MG_Pipe {
                (MG_Config::Features.PipePush & kMGPipeSubsystemTextureResources) != 0;
     }
 
-    // ---------------------------------------------------------------------------------
-    // WHAT USED TO BE HERE, AND WHY IT IS NOT (c0b, ID-13)
-    // ---------------------------------------------------------------------------------
-    //
-    // v1 carried eight free functions - MGPipeMintAndCreateTexture, MGPipeEmitTextureRespecify,
-    // MGPipeEmitTextureParams, MGPipeNoteTextureLevelDirty, MGPipeMintAndCreateRenderbuffer,
-    // MGPipeEmitRenderbufferRespecify and the two ...ResourceDestroy halves - because at the
-    // contract tag MG_Pipe/PipeMutation.h declared no texture birth hook and
-    // MG_Impl/Pipe/PipeFill.cpp's death helpers hard-coded `published = false`. Every one of
-    // them is now A's:
-    //
-    //   * the four MINTS and the nine EMISSIONS are declared in PipeMutation.h and defined in
-    //     PipeFill.cpp, which gates them on FamilyIsLive(bit, kMGPipeWiredTextureSubsystem) and
-    //     forwards to this class through ForwardWhenWired. MGPipeEmitTextureParams in
-    //     particular was a NAME COLLISION - the contract declares that exact signature - so
-    //     keeping the inline definition here would not have compiled at all;
-    //   * step 1 of the death order is inside MGPipeEmitTextureDestroyAndFree /
-    //     ...RenderbufferDestroyAndFree, which read MGPipeHandleIsPublished and emit the
-    //     resource_destroy themselves, so the destructors call ONE helper and not two - and
-    //     since the final review's C-2 the helper then forwards to NoteTextureDied /
-    //     NoteRenderbufferDied above, so no ITextureObject* survives its object in this table
-    //     and no dead level survives on the drain list;
-    //   * the publication latch is PipeFill.cpp's {kind, slot, gen} table, written by
-    //     PublishCreate above and read by those helpers.
-    //
-    // The self-healing create in EmitResourceRespecify stays this file's: c0b provides no such
-    // path and it is what repairs a texture born while the subsystem bit was clear.
 } // namespace MobileGL::MG_Pipe
-#endif // MOBILEGL_PIPE_PUSH

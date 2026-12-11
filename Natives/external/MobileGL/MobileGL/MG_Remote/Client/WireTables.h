@@ -6,31 +6,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
-// THE CLIENT ARM OF R-17's ROUTING: the encode twin of `gMGPipeWireRecordApply`. Owner: c1.
-//
-// Thirty-eight thin emitters over `ClientSession::EmitAndWait`, installed over the two
-// generated tables and the escape table that `MG_Pipe/PipeRoute.h` declares, so that under
-// split every resource, CSO, texture and program record leaves the GL thread as a WIRE RECORD
-// instead of executing synchronously against a context the apply thread now owns.
-//
-// WHAT ARMS `integration-split`. The 21 `DirectGLES.Split.*` entries skip on
-// `ClientSession::Active() == nullptr`. `Install()` below is called from the END of a
-// successful `ClientSession::Start()`, on the GL thread (the thread that called
-// `MG_Backend::Init()`), AFTER the Hello/Welcome handshake, after the first CapsSnapshot has
-// been adopted, and after the in-process server role's apply thread has been started. That
-// order is not a preference:
-//   - after the handshake, because an emitter that published before Welcome would be writing
-//     into a ring the peer has not mapped;
-//   - after the first snapshot, because R-8's liveness gates read the caps mirror and a
-//     placeholder mirror consumes nothing, so a record emitted before it would be emitted to a
-//     server this client has not yet been told consumes that family;
-//   - after the apply thread exists, because `EmitAndWait` BLOCKS on `appliedSeq` and nothing
-//     would advance it - a barrier wait with no applier is the 30-second Fatal, not a hang;
-//   - on the GL thread, because that is the only thread that may touch `gPipeInputs` while the
-//     barrier holds (table 3), and installing from the apply thread would publish the table to
-//     the GL thread with no synchronisation at all.
-// `Uninstall()` runs at the TOP of `Stop()`, before the rings go away, so the last thing any
-// straggling GL-thread call reaches is a named refusal rather than a dangling session.
+// The client arm of MGPipe routing, the encode twin of gMGPipeWireRecordApply: thin emitters over
+// ClientSession::EmitAndWait, installed into the generated tables and the escape table that
+// MG_Pipe/PipeRoute.h declares, so every resource, CSO, texture and program record leaves the GL
+// thread as a wire record instead of running against a context the apply thread owns.
+// InstallClientWireTables() runs last in ClientSession::Start, on the GL thread: after the
+// handshake (the peer has mapped the rings), after the first caps snapshot (consumer gates read
+// it) and after the apply thread starts (EmitAndWait blocks on appliedSeq). Uninstall runs first
+// in Stop, so a straggling routed call is refused by name instead of reaching freed rings.
 
 #pragma once
 #include <Includes.h>
@@ -70,13 +53,32 @@ namespace MobileGL::MG_Remote::Client {
     // moves for the class-B verbs too. So an armed Clear-only lane is green on EmitSeq while this
     // counter stays 0. Making the harness read THIS instead is t1's file (SplitRuntimePeek), so
     // the honest statement is the one here: c1 counts the routed ordinal at the only place that
-    // can, PipeFill's InitialBytesNotCarried self-check reads it (PipeFill.cpp:755), and the
+    // can, PipeFill's InitialBytesNotCarried self-check reads it (MGPipeEmitResourceRespecify), and the
     // lane's own arming remains EmitSeq until t1 re-points it. c1-v3.md M7 has the full note.
     Uint64 ClientWireRecordsEmitted();
 
     // How many of those were refused by the server, by acceptance row. Counted rather than
     // inferred, R-8's rule one level out.
     Uint64 ClientWireRecordsDeclined();
+
+    // ---- P12: the CREATE WINDOW (MOBILEGL_IPC_CREATE_WINDOW) ---------------------------------
+    //
+    // The resource_create row defers its answer instead of dropping it: up to N creates go out
+    // fire-and-forget, the caller reads a provisional accept, and the answers are taken in order.
+    // The four numbers below are what a test can say about that without reaching into the row:
+    // how many answers are outstanding, the ceiling the code actually applies (the config value
+    // clamped to the array), the array's own size, and the two tallies - objects whose create came
+    // back DECLINED and are therefore out of the window, and how many refusals there have been.
+    Uint32 ClientCreateWindowPending();
+    // How many deferred answers the window has read back. THE NUMBER THAT SAYS IT WORKED: a
+    // drain that never collects leaves Pending at the ceiling and every other reading unchanged,
+    // which is exactly what the device measured before the stream link learned to answer by seq.
+    Uint64 ClientCreateWindowTaken();
+
+    Uint32 ClientCreateWindowEffective();
+    Uint32 ClientCreateWindowArraySize();
+    Uint32 ClientCreateWindowSuspects();
+    Uint64 ClientCreateWindowRefusals();
 
     // TRUE ON THE SERVER ROLE's OWN THREAD (the apply thread), false everywhere else. It is
     // v1's ServerLoop::OnApplyThread(), exposed here because it is table 3's role split made
@@ -106,6 +108,43 @@ namespace MobileGL::MG_Remote::Client {
     // caller then makes the direct call the record replaced.
     Bool EmitApplierResetRecord();
 
+    // A fresh session replaces an ended one: the create window's deferred answers, its suspect
+    // list and the applier-reset serial all belonged to the ended session (ClientSession's
+    // ForgetEndedSession).
+    void ForgetWireTablesOfEndedSession();
+
+    // ---- the EGL context lifecycle's control-plane half -------------------------------------
+    //
+    // eglCreateContext / eglDestroyContext are not ring records: they cross as SurfaceOp frames
+    // on the blocking control channel the surface forwarders use, sent by EGLImpl on the app
+    // thread in EGL call order, which is the order the server's context table needs. NoWire
+    // (before ClientSession::Start, or on the server role's own thread) means keep the context on
+    // the client's books alone. Refused is a server answer: eglCreateContext then returns
+    // EGL_NO_CONTEXT, because the server would refuse that context's first bind_context.
+    enum class ContextFrameEmit : Uint8 {
+        Sent,
+        NoWire,
+        Refused
+    };
+    ContextFrameEmit SendCreateContextFrame(Uint64 clientContextToken, Uint64 shareGroupToken, Uint32 flags);
+    // A destroy has the same three answers; the client's EGL book is dropped either way (that is
+    // the caller's own state machine), and what a refusal changes is only what the server holds.
+    ContextFrameEmit SendDestroyContextFrame(Uint64 clientContextToken);
+
+    // P14 S1 (docs/Disaggregated/design/11-state-ownership.md): bind_context, opcode 84.
+    //
+    // Emitted on the GL thread from EGLImpl::MakeCurrent, after the switch has succeeded and
+    // before eglMakeCurrent returns - which puts it ahead of the applier_reset the NEXT GL call's
+    // validate emits (PipeFill.cpp's FreshlyPrimed arm), so the reset is already attributed to
+    // the context that primed. `clientContextToken` is the token
+    // EGLState minted for the context the calling thread now has current (0 = none, the release
+    // edge) - the caller reads it rather than this table owning a second copy, so the two planes
+    // cannot disagree about which context is bound. Returns false - nothing emitted - in exactly
+    // the windows EmitApplierResetRecord documents (no live session, the pre-Start bring-up, a
+    // server-role-only fixture, teardown), where there is no wire for the binding to cross and
+    // the session's single-context default is what the server already answers.
+    Bool EmitBindContextRecord(Uint64 clientContextToken);
+
     // P5c (rv), CONTRACT-P5C.md §5.3: whether set_context_values can cross right now (a live,
     // started session, tables not being torn down). PipeFill.cpp gates the record's emission
     // AND the residual-fill skip for its eight fields on this one answer, so the two halves
@@ -118,7 +157,11 @@ namespace MobileGL::MG_Remote::Client {
     // third is NOT folded into the second: a server role with no wire at all - a ServerLoop
     // fixture's shape, never a real split's - still has a server loop the caller delivers to,
     // where a handle that never existed has nothing to deliver.
-    enum class ObjectDeathEmit : Uint8 { Emitted, NoHandle, NoSession };
+    enum class ObjectDeathEmit : Uint8 {
+        Emitted,
+        NoHandle,
+        NoSession
+    };
     ObjectDeathEmit EmitObjectDeathRecord(MG_Pipe::MGPipeKind kind, Uint64 lifetimeId);
 
 } // namespace MobileGL::MG_Remote::Client

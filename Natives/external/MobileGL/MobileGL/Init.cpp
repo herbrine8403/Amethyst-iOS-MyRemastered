@@ -10,6 +10,7 @@
 #include "Config.h"
 #include <MG_Backend/BackendObjects.h>
 #include <MG_Backend/DirectVulkan/DirectVulkan.h>
+#include <MG_Backend/DirectVulkan/Renderer/VulkanRenderer.h>
 #include <MG_State/GLState/Core.h>
 #include <MG_State/EGLState/Core.h>
 #include <MG_Impl/GLImpl/Texture/ProxyTexture.h>
@@ -23,6 +24,10 @@
 #include <MG_Util/ShaderTranspiler/TranslationCache.h>
 #if MOBILEGL_PIPE_VERIFY
 #include <MG_Backend/MGPipe/PipeInputs.h> // MGPipeVerifyFlushSummary, before Debug::Close in DestroyImpl
+#endif
+#include <MG_Impl/Pipe/Verb/VerbPort.h>
+#if MOBILEGL_BUILD_DISAGGREGATED
+#include <MG_Remote/Client/ServerProbe.h>
 #endif
 
 #include <atomic>
@@ -47,7 +52,7 @@ namespace MobileGL {
                 MGLOG_I("MobileGL closing...");
             }
 #if MOBILEGL_BUILD_DISAGGREGATED
-            // P5: the split roles come down FIRST - ARCHITECTURE.md:537's order puts the whole
+            // P5: the split roles come down FIRST - ARCHITECTURE.md §14's order puts the whole
             // of it before MobileGL::Destroy(), and this function IS MobileGL::Destroy. A no-op
             // in a monolith RUN; absent from a monolith BUILD, because G1 admits no new pull
             // symbol and no resized one (the first version called it unconditionally and moved
@@ -78,11 +83,11 @@ namespace MobileGL {
             // minted it.
             MG_Impl::GLImpl::DestroyAllQueryObjects();
             MG_Backend::pActiveBackendObject.reset();
-            MG_State::pGLContext.reset();
+            MG_State::ResetCurrentGLContext();
             MG_State::pEGLContext.reset();
             MG_Impl::GLImpl::TextureImpl::pProxyTextureManager.reset();
             MG_Impl::GLImpl::FramebufferImpl::pDefaultFramebufferInfo.reset();
-            // Must run AFTER pGLContext.reset(). FinalizeProcess -> ShFinalize deletes
+            // Must run after ResetCurrentGLContext(). FinalizeProcess -> ShFinalize deletes
             // glslang's process-wide pool allocator and every cached built-in symbol table,
             // while the TShader/TProgram objects owned by the shader and program objects
             // still reference levels adopted from those tables. Finalizing first left live
@@ -102,6 +107,10 @@ namespace MobileGL {
             MG_State::GLState::ClearProgramTranslationCache();
             MG_Backend::gBackendFunctionsTable = {};
             g_isInitialized = false;
+#if MOBILEGL_BUILD_DISAGGREGATED
+            // A later re-initialization asks whether the server is there again.
+            MG_Remote::Client::ResetServerProbeCache();
+#endif
 #if MOBILEGL_PIPE_VERIFY
             // BEFORE Close, and from here rather than from a static destructor (V1 fix round 2):
             // Close() nulls the role's sink and Log.cpp's next write reopens it with "w", so the
@@ -116,7 +125,7 @@ namespace MobileGL {
 
             // TODO: add and use Destroy functions for other subsystems
         }
-    }
+    } // namespace
 
     void Initialize() {
         if (g_isInitialized) {
@@ -127,6 +136,14 @@ namespace MobileGL {
         MG_Util::Debug::InitFile();
         MGLOG_I("Initializing MobileGL...");
         MG_ConfigLoader::Init();
+        if (MG_Config::AutoSelectBackend) {
+            if (MG_Backend::DirectVulkan::VulkanRenderer::ProbeDefaultBackend()) {
+                MG_Config::ActiveBackendType = BackendType::DirectVulkan;
+                MGLOG_I("Config: automatically selected DirectVulkan");
+            } else {
+                MGLOG_I("Config: automatically selected DirectGLES");
+            }
+        }
         MGLOG_I("Config loaded");
         // Immediately after the config load and before anything can count: the MGPipe
         // boundary counters latch their enable flag here, so every counting site in the
@@ -137,7 +154,7 @@ namespace MobileGL {
         // ORDER is the fix - not a wait, and not a friendlier default mask.
         //
         // MG_State::Init() constructs GLContext, and GLContext's TextureState constructor
-        // materialises one default texture object per target (GL 3.3 core 3.8,
+        // materializes one default texture object per target (GL 3.3 core 3.8,
         // TextureState.cpp:62-71). TextureObjectBase's constructor emits resource_create for
         // every one of them (TextureState/TextureObject.cpp:168-169), and that emission is
         // gated, through PipeFill's FamilyIsLive, on
@@ -155,7 +172,7 @@ namespace MobileGL {
         // lavapipe and on an Adreno 830, because the two Init calls are two statements in one
         // thread. And "the legacy pull path runs for it" is false under split - the client has
         // no pull path to fall back to - so the records are simply lost, and only a later
-        // respecify's self-healing create (TextureEmit.h:872) ever brings one back.
+        // respecify's self-healing create (EmitResourceRespecify in TextureEmit.h) ever brings one back.
         //
         // A BOUNDED WAIT INSIDE ServerConsumes CANNOT FIX THIS AND WOULD DEADLOCK: during
         // MG_State::Init() no handshake is in flight, and the one that will land is started
@@ -175,6 +192,13 @@ namespace MobileGL {
 #endif
         {
             MG_Backend::Init();
+            // P13 W4: monolith's record arm reads the verb's own state, which only a verb sink
+            // writes; the port routes the ported verbs through one (MG_Impl/Pipe/Verb/VerbPort.cpp).
+            // Installed HERE, by the library's role-neutral init, rather than by MG_Backend's: the
+            // port is client code, and the server image must not need it to link.
+            if (MG_Config::RecordArmAliasesFrontend() && MG_Backend::pActiveBackendObject) {
+                MG_Record::InstallMonolithVerbPort(MG_Backend::gBackendFunctionsTable);
+            }
         }
         MGLOG_D("MG_Backend initialized");
         MG_Impl::Init();
@@ -190,8 +214,13 @@ namespace MobileGL {
         // three throwaway parses buy nothing - they just add to every eglInitialize. Read the
         // flag here rather than inside PrewarmBuiltins so ShaderCompiler keeps no dependency
         // on the async subsystem (ProgramUtilTest compiles that file without it).
+        // MOBILEGL_DISABLE_SHADER_PREWARM skips it for processes too short-lived to repay it.
         if (MG_Util::Async::AsyncShaderCompileEnabled()) {
-            MG_Util::ShaderTranspiler::ShaderCompiler::PrewarmBuiltins();
+            if (MG_Config::Features.DisableShaderPrewarm) {
+                MGLOG_I("glslang built-in table prewarm skipped: MOBILEGL_DISABLE_SHADER_PREWARM is set");
+            } else {
+                MG_Util::ShaderTranspiler::ShaderCompiler::PrewarmBuiltins();
+            }
         }
         MGLOG_D("glslang initialized");
         g_isInitialized = true;
@@ -218,6 +247,25 @@ namespace MobileGL {
 
     void Destroy() {
         DestroyImpl(true);
+    }
+
+    Bool ImplementationAvailable() {
+        if (g_isInitialized.load(std::memory_order_acquire)) {
+#if MOBILEGL_BUILD_DISAGGREGATED
+            // Initialized: under a split transport the session either came up (a backend object
+            // exists) or it did not, and a display on a session that never came up cannot draw.
+            if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
+                return MG_Backend::pActiveBackendObject != nullptr;
+            }
+#endif
+            return true;
+        }
+#if MOBILEGL_BUILD_DISAGGREGATED
+        // Not yet: the bring-up would dial the configured server and wait for it. Ask first.
+        return MG_Remote::Client::ConfiguredServerAvailable();
+#else
+        return true;
+#endif
     }
 
     // MobileGL's lifecycle is owned entirely by the host-API layers
