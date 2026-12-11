@@ -47,7 +47,6 @@
 
 #include "Includes.h"
 #include <MG_Pipe/MGPipe.h>
-#if MOBILEGL_PIPE_PUSH
 #include <algorithm>
 
 #include <Config.h>
@@ -58,7 +57,6 @@
 #include <MG_Pipe/PipeMutation.h>
 #include <MG_State/GLState/Core.h>
 #include <MG_State/GLState/StateObjectDeathNotice.h>
-#endif
 
 using namespace MobileGL;
 using namespace MobileGL::MG_Pipe;
@@ -92,9 +90,6 @@ namespace {
     // TheObjectRecordsSurviveAMakeCurrentAndOnlyTheWorkingStateIsReset is where that is driven
     // with live records in the table.
     TEST(VertexInputEmit, AResetApplierCarriesNoVertexInputStateOver) {
-#if !MOBILEGL_PIPE_PUSH
-        GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
         MGPipeApplierState& applier = MGPipeApplier();
         applier.BoundVertexElements = MGPipeHandle{7, 3};
         applier.VertexBufferStart = 1;
@@ -118,29 +113,8 @@ namespace {
         EXPECT_EQ(MGPipeApplier().IndexBufferSerial, 44u);
         EXPECT_GT(MGPipeApplier().VertexBuffersSerial, 42u);
         EXPECT_GT(MGPipeApplier().IndexBufferSerial, 43u);
-#endif
     }
 
-#if !MOBILEGL_PIPE_PUSH
-    // G2 requires the pull and push ctest name sets to be identical, name for name, so a
-    // push-only case is present and SKIPS rather than being absent.
-#define MGL_VERTEX_INPUT_EMIT_TEST_LIST(X)                                                         \
-    X(VertexInputEmit, EveryAttributeFieldSurvivesTheWireConversion)                                \
-    X(VertexInputEmit, ABindingModelStrideOfZeroSurvivesAsZero)                                     \
-    X(VertexInputEmit, IsLongAndFloat64TravelSeparately)                                            \
-    X(VertexInputEmit, ABaseInstanceChangeAloneStillEmitsTheVertexBufferSet)                        \
-    X(VertexInputEmit, AnUnchangedSetWithAnUnchangedBaseInstanceEmitsNothing)                       \
-    X(VertexInputEmit, TheVertexBufferWindowCoversEveryAttributeTheCsoDeclaresEnabled)              \
-    X(VertexInputEmit, RebindingTheSameVaoEmitsABindAndNoCreate)                                    \
-    X(VertexInputEmit, PingPongingBetweenTwoVaosNeverRecreatesEither)                               \
-    X(VertexInputEmit, DestroyedVertexArraysReturnTheirCsoSlotsAndRecords)                          \
-    X(VertexInputEmit, ADoubleReleaseOfAVertexElementsSlotIsHarmless)
-
-#define MGL_DECLARE_PULL_SKIP(Suite, Name)                                                         \
-    TEST(Suite, Name) { GTEST_SKIP() << "compiled only under MOBILEGL_PIPE_PUSH"; }
-    MGL_VERTEX_INPUT_EMIT_TEST_LIST(MGL_DECLARE_PULL_SKIP)
-#undef MGL_DECLARE_PULL_SKIP
-#else
     using GLContext = MG_State::GLState::GLContext;
     using MG_State::GLState::BufferObject;
     using MG_State::GLState::VertexArrayObject;
@@ -158,7 +132,7 @@ namespace {
     // case out of the gate's reach.
     struct EmitterScope {
         EmitterScope() {
-            m_previousContext = Move(MG_State::pGLContext);
+            m_previousContext = MG_State::pGLContext.Take();
             MG_State::pGLContext = MakeUnique<GLContext>();
             MGPipeVertexInputEmitterInstance().Reset();
             MGPipeVertexInputEmitterInstance().ResetCounters();
@@ -174,11 +148,15 @@ namespace {
         EmitterScope(const EmitterScope&) = delete;
         EmitterScope& operator=(const EmitterScope&) = delete;
 
-        UniquePtr<GLContext> m_previousContext;
+        SharedPtr<GLContext> m_previousContext;
     };
 
-    GLContext& Ctx() { return *MG_State::pGLContext; }
-    MGPipeVertexInputEmitter& Emitter() { return MGPipeVertexInputEmitterInstance(); }
+    GLContext& Ctx() {
+        return *MG_State::pGLContext;
+    }
+    MGPipeVertexInputEmitter& Emitter() {
+        return MGPipeVertexInputEmitterInstance();
+    }
 
     const SharedPtr<VertexArrayObject>& MakeVao(Uint name) {
         Ctx().CreateVertexArrayObject(name);
@@ -263,7 +241,9 @@ namespace {
             const auto& attrib = vao->GetAttribute(index);
             const MGPVertexAttribWire& wire = Emitter().LastAttributes()[static_cast<SizeT>(i)];
             SCOPED_TRACE(::testing::Message() << "attribute " << i);
-            EXPECT_EQ(wire.Offset, static_cast<Uint64>(attrib.Offset));
+            // Client addresses never cross: an attribute with no buffer carries offset 0 (its
+            // bytes ride an owned buffer at draw time), every arm since P13 W6.
+            EXPECT_EQ(wire.Offset, attrib.Buffer ? static_cast<Uint64>(attrib.Offset) : 0ull);
             EXPECT_EQ(wire.Stride, static_cast<Int32>(attrib.Stride));
             EXPECT_EQ(wire.Type, static_cast<Uint32>(attrib.Type));
             EXPECT_EQ(wire.Size, static_cast<Uint8>(attrib.Size));
@@ -298,6 +278,34 @@ namespace {
             EXPECT_EQ(entry.Stride, static_cast<Uint32>(attrib.Stride));
             EXPECT_EQ(entry.BindingIndex, i);
             EXPECT_EQ(entry.Offset, 0u) << "the attribute's own byte offset lives in the wire attribute";
+        }
+    }
+
+    // P15: the rebuild reuses the previous attribute's handle when it names the SAME buffer object
+    // (interleaved attributes), and only then. Two buffers interleaved A, A, B, A: every entry must
+    // carry its own buffer's handle, including the A after the B.
+    TEST(VertexInputEmit, InterleavedAttributesOnTwoBuffersEachCarryTheirOwnBuffersHandle) {
+        EmitterScope scope;
+        const SharedPtr<VertexArrayObject> vao = MakeVao(1);
+        const SharedPtr<BufferObject> a = Ctx().CreateBufferObject(1);
+        const SharedPtr<BufferObject> b = Ctx().CreateBufferObject(2);
+        a->Respecify(256, nullptr);
+        b->Respecify(256, nullptr);
+        const SharedPtr<BufferObject>* owners[] = {&a, &a, &b, &a};
+        for (Uint i = 0; i < 4; ++i) {
+            vao->SetAttributeFormat(i, 4, DataType::Float32, false, 16, static_cast<SizeT>(4 * i), false, false, 16);
+            vao->MirrorPointerIntoBinding(i, *owners[i], static_cast<SizeT>(4 * i), 16);
+            vao->BindAttributeBuffer(i, *owners[i]);
+            vao->EnableAttribute(i);
+        }
+        Emitter().EmitVertexBuffers(Ctx(), 0);
+        ASSERT_EQ(Emitter().LastVertexBuffers().Count, 4u);
+        for (Uint i = 0; i < 4; ++i) {
+            const MGPipeHandle expected =
+                MGPipeSlots().FindByLifetimeId(MGPipeKind::Buffer, (*owners[i])->GetLifetimeId());
+            ASSERT_FALSE(MGPipeHandleIsNull(expected));
+            EXPECT_TRUE(Emitter().LastEntries()[i].Res == expected)
+                << "MGPVertexBuffer::Res of entry " << i << " is not its own buffer's handle";
         }
     }
 
@@ -419,14 +427,12 @@ namespace {
 
         ASSERT_GT(Emitter().EmitVertexBuffers(Ctx(), 3), 0u);
         ASSERT_EQ(Emitter().VertexBufferSetCount(), 1u);
-        const Uint64 latched =
-            MGPipeSetHashSuppressorInstance().LastEmitted(MGPipeSuppressorSlot::SetVertexBuffers);
+        const Uint64 latched = MGPipeSetHashSuppressorInstance().LastEmitted(MGPipeSuppressorSlot::SetVertexBuffers);
         EXPECT_NE(latched, 0u) << "0 is reserved for 'never emitted'";
 
         EXPECT_EQ(Emitter().EmitVertexBuffers(Ctx(), 3), 0u) << "an unchanged set went out again";
         EXPECT_EQ(Emitter().VertexBufferSetCount(), 1u);
-        EXPECT_EQ(MGPipeSetHashSuppressorInstance().LastEmitted(MGPipeSuppressorSlot::SetVertexBuffers),
-                  latched);
+        EXPECT_EQ(MGPipeSetHashSuppressorInstance().LastEmitted(MGPipeSuppressorSlot::SetVertexBuffers), latched);
 
         // A real change to the SET still goes out with the same base instance, so the
         // suppression above is not simply "this slot is stuck".
@@ -483,20 +489,18 @@ namespace {
             if (!declared[i].Enabled) continue;
             ++covered;
             SCOPED_TRACE(::testing::Message() << "attribute " << i);
-            EXPECT_GE(i, window.Start)
-                << "create_vertex_elements declares attribute " << i
-                << " ENABLED but set_vertex_buffers' window starts at " << window.Start
-                << ". The backend resolves no binding for it and SKIPS it, leaving the driver "
-                   "array enabled over whatever it last pointed at (ID-95 / ruling 19)";
+            EXPECT_GE(i, window.Start) << "create_vertex_elements declares attribute " << i
+                                       << " ENABLED but set_vertex_buffers' window starts at " << window.Start
+                                       << ". The backend resolves no binding for it and SKIPS it, leaving the driver "
+                                          "array enabled over whatever it last pointed at (ID-95 / ruling 19)";
             EXPECT_LT(i, window.Start + window.Count)
                 << "create_vertex_elements declares attribute " << i
                 << " ENABLED but set_vertex_buffers' window ends at " << (window.Start + window.Count)
                 << " - the same skip, at the other end. A narrower window is the sink's "
                    "Fatal{ProtocolCorruption, \"SetVertexBuffers.Count\"}";
         }
-        ASSERT_EQ(covered, 2u)
-            << "the record did not declare the two attributes this case enabled, so the window "
-               "check above had nothing to be about";
+        ASSERT_EQ(covered, 2u) << "the record did not declare the two attributes this case enabled, so the window "
+                                  "check above had nothing to be about";
 
         // And the window's own entries agree with the record about WHICH attribute each is, so
         // "covered" cannot be satisfied by a window of the right LENGTH over the wrong indices.
@@ -581,6 +585,60 @@ namespace {
         EXPECT_EQ(Emitter().CreateCount(), 3u);
     }
 
+    // P14: GL keeps a vertex array's buffer and element bindings ON THE ARRAY, and so does the
+    // applier's record (MGPipeVertexElementsRecord): a switch back to an array whose bindings did
+    // not move sends the bind alone - no set_vertex_buffers, no set_index_buffer. A binding that
+    // did move still goes out after the bind.
+    TEST(VertexInputEmit, ASwitchBetweenArraysWithUnchangedBindingsSendsOnlyTheBind) {
+        EmitterScope scope;
+        const SharedPtr<BufferObject> vertices = Ctx().CreateBufferObject(1);
+        vertices->Respecify(256, nullptr);
+        const SharedPtr<BufferObject> elements = Ctx().CreateBufferObject(2);
+        elements->Respecify(64, nullptr);
+        const SharedPtr<BufferObject> other = Ctx().CreateBufferObject(3);
+        other->Respecify(256, nullptr);
+        const auto configure = [&](Uint name, const SharedPtr<BufferObject>& buffer) {
+            const SharedPtr<VertexArrayObject> vao = MakeVao(name);
+            vao->SetAttributeFormat(0, 4, DataType::Float32, false, 16, 0, false);
+            vao->BindAttributeBuffer(0, buffer);
+            vao->EnableAttribute(0);
+            vao->GetIndexBufferBindingSlot().Bind(elements);
+            return vao;
+        };
+        const auto validate = [&] {
+            Uint64 bytes = Emitter().EmitVertexElements(Ctx());
+            bytes += Emitter().EmitVertexBuffers(Ctx(), 0);
+            bytes += Emitter().EmitIndexBuffer(Ctx());
+            return bytes;
+        };
+        const SharedPtr<VertexArrayObject> a = configure(1, vertices);
+        ASSERT_GT(validate(), 0u);
+        const SharedPtr<VertexArrayObject> b = configure(2, other);
+        ASSERT_GT(validate(), 0u);
+        const Uint64 sets = Emitter().VertexBufferSetCount();
+        const Uint64 indexSets = Emitter().IndexBufferSetCount();
+
+        for (int i = 0; i < 4; ++i) {
+            Ctx().BindVertexArray(1);
+            EXPECT_EQ(validate(), sizeof(MGPHandleOnly)) << "a switch to an unchanged array sent more than its bind";
+            Ctx().BindVertexArray(2);
+            EXPECT_EQ(validate(), sizeof(MGPHandleOnly));
+        }
+        EXPECT_EQ(Emitter().VertexBufferSetCount(), sets);
+        EXPECT_EQ(Emitter().IndexBufferSetCount(), indexSets);
+
+        // A moved binding is sent after the bind, and kept from then on.
+        Ctx().BindVertexArray(1);
+        a->BindAttributeBuffer(0, other);
+        EXPECT_GT(validate(), sizeof(MGPHandleOnly));
+        EXPECT_EQ(Emitter().VertexBufferSetCount(), sets + 1);
+        Ctx().BindVertexArray(2);
+        EXPECT_EQ(validate(), sizeof(MGPHandleOnly));
+        Ctx().BindVertexArray(1);
+        EXPECT_EQ(validate(), sizeof(MGPHandleOnly));
+        EXPECT_EQ(Emitter().VertexBufferSetCount(), sets + 1);
+    }
+
     // ============================ C-1: the death path ============================
     //
     // THE LEAK THIS RULES OUT, and why it is a client case rather than a backend one. Every
@@ -615,7 +673,7 @@ namespace {
         constexpr int kChurn = 64;
         Uint32 peakLive = 0;
         for (int round = 0; round < kChurn; ++round) {
-            // Through the name allocator, so MarkVertexArrayForDeletion recognises the name and
+            // Through the name allocator, so MarkVertexArrayForDeletion recognizes the name and
             // actually drops the slot's reference - and so the recycled NAME is part of the
             // shape, exactly as a chunk renderer's is. The lifetime id is fresh every round
             // whatever the name does, which is what the free has to key on.
@@ -638,10 +696,11 @@ namespace {
         }
 
         EXPECT_EQ(slots.LiveCount(MGPipeKind::VertexElementsCso), liveBefore)
-            << kChurn << " vertex arrays were created and destroyed and the client kept their "
-                         "CSO slots; under a backend that installs no death notice consumer "
-                         "that is one SlotState, one map node and a ~1.3 KB applier record per "
-                         "VAO, for the life of the process";
+            << kChurn
+            << " vertex arrays were created and destroyed and the client kept their "
+               "CSO slots; under a backend that installs no death notice consumer "
+               "that is one SlotState, one map node and a ~1.3 KB applier record per "
+               "VAO, for the life of the process";
         // The default VAO plus one recycled slot, i.e. the churn recycles instead of growing.
         EXPECT_LE(slots.HighWater(MGPipeKind::VertexElementsCso) - highWaterBefore, 3u)
             << "the CSO slot space grew with the churn instead of being recycled";
@@ -684,7 +743,6 @@ namespace {
         EXPECT_NE(successor.Gen, handle.Gen);
         slots.Free(MGPipeKind::VertexElementsCso, successor);
     }
-#endif // MOBILEGL_PIPE_PUSH
 } // namespace
 
 int main(int argc, char** argv) {

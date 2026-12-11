@@ -1,12 +1,23 @@
+// MobileGL - MobileGL/MG_Remote/Transport/ControlInbox.cpp
+// Copyright (c) 2025-2026 MobileGL-Dev
+// Licensed under the GNU Lesser General Public License v3.0:
+//   https://www.gnu.org/licenses/gpl-3.0.txt
+//   https://www.gnu.org/licenses/lgpl-3.0.txt
+// SPDX-License-Identifier: LGPL-3.0-only
+// End of Source File Header
+
 #include "ControlInbox.h"
 #include "Doorbell.h"
+#include "LogForward.h"
 #include "../Protocol/SurfaceOpCodec.h"
 #include <MG_Util/Debug/Log.h>
 #include <chrono>
 
 namespace MobileGL::MG_Remote::Transport {
     ControlInbox::ControlInbox(ITransport& transport) : m_transport(transport), m_reader([this] { Read(); }) {}
-    ControlInbox::~ControlInbox() { Stop(); }
+    ControlInbox::~ControlInbox() {
+        Stop();
+    }
 
     void ControlInbox::Stop() {
         {
@@ -18,11 +29,21 @@ namespace MobileGL::MG_Remote::Transport {
         if (m_reader.joinable()) m_reader.join();
     }
 
+    void ControlInbox::PauseReadingForTest(bool paused) {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_pausedForTest = paused;
+        m_cv.notify_all();
+    }
+
     void ControlInbox::Read() {
         for (;;) {
             {
-                std::lock_guard<std::mutex> lock(m_mutex);
+                std::unique_lock<std::mutex> lock(m_mutex);
                 if (m_stop) return;
+                if (m_pausedForTest) {
+                    m_cv.wait(lock, [&] { return m_stop || !m_pausedForTest; });
+                    continue;
+                }
             }
             std::uint64_t size = 0;
             auto result = m_transport.ReceiveFrame({nullptr, 0}, &size, 100);
@@ -34,11 +55,14 @@ namespace MobileGL::MG_Remote::Transport {
             }
             if (result == MOBILEGL_OK) {
                 flatbuffers::Verifier verifier(frame.data(), frame.size());
-                if (!::MobileGL::Wire::VerifyCtrlEnvelopeBuffer(verifier)) result = MOBILEGL_ERR_PROTOCOL_MISMATCH;
+                if (!::MobileGL::Wire::VerifyCtrlEnvelopeBuffer(verifier))
+                    result = MOBILEGL_ERR_PROTOCOL_MISMATCH;
                 else {
                     const auto* envelope = ::MobileGL::Wire::GetCtrlEnvelope(frame.data());
                     if (const auto* log = envelope->msg_as_LogLine()) {
-                        if (log->text()) MG_Util::Debug::WritePeerLog(log->text()->c_str());
+                        // P9 W3: filed with the severity the server sent (LogForward.h's mapping).
+                        if (log->text())
+                            MG_Util::Debug::WritePeerLog(LogLevelFromWire(log->level()), log->text()->c_str());
                         continue;
                     }
                 }
@@ -60,8 +84,10 @@ namespace MobileGL::MG_Remote::Transport {
     MobileGLResult ControlInbox::Receive(std::vector<std::uint8_t>& frame, std::uint32_t timeoutMs) {
         std::unique_lock<std::mutex> lock(m_mutex);
         const auto ready = [&] { return m_stop || !m_frames.empty() || m_result != MOBILEGL_OK; };
-        if (timeoutMs == kWaitForever) m_cv.wait(lock, ready);
-        else if (!m_cv.wait_for(lock, std::chrono::milliseconds(timeoutMs), ready)) return MOBILEGL_ERR_TIMEOUT;
+        if (timeoutMs == kWaitForever)
+            m_cv.wait(lock, ready);
+        else if (!m_cv.wait_for(lock, std::chrono::milliseconds(timeoutMs), ready))
+            return MOBILEGL_ERR_TIMEOUT;
         if (m_frames.empty()) return m_result == MOBILEGL_OK ? MOBILEGL_ERR_TRANSPORT_CLOSED : m_result;
         frame = std::move(m_frames.front());
         m_frames.pop_front();
@@ -87,4 +113,4 @@ namespace MobileGL::MG_Remote::Transport {
             if (m_cv.wait_until(lock, deadline) == std::cv_status::timeout) return m_result != MOBILEGL_OK;
         }
     }
-}
+} // namespace MobileGL::MG_Remote::Transport

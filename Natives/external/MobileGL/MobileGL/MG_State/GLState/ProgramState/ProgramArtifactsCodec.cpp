@@ -85,7 +85,6 @@ namespace MobileGL::MG_State::GLState {
             visit("floatValues", value.floatValues);
         }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
         void SchemaWord(Uint64& hash, Uint64 word) {
             for (unsigned i = 0; i < 8; ++i) {
                 hash ^= (word >> (i * 8)) & 255u;
@@ -108,9 +107,10 @@ namespace MobileGL::MG_State::GLState {
                     SchemaName(hash, "enum");
                     DescribeWireType<std::underlying_type_t<T>>(hash);
                 } else {
-                    SchemaName(hash, std::is_same_v<T, bool> ? "bool" :
-                                     std::is_floating_point_v<T> ? "ieee-float" :
-                                     std::is_signed_v<T> ? "signed" : "unsigned");
+                    SchemaName(hash, std::is_same_v<T, bool>       ? "bool"
+                                     : std::is_floating_point_v<T> ? "ieee-float"
+                                     : std::is_signed_v<T>         ? "signed"
+                                                                   : "unsigned");
                     SchemaWord(hash, sizeof(T));
                     if constexpr (std::is_floating_point_v<T>) {
                         static_assert(std::numeric_limits<T>::is_iec559);
@@ -145,13 +145,14 @@ namespace MobileGL::MG_State::GLState {
                     SchemaName(hash, name);
                     DescribeWireType<std::remove_cvref_t<decltype(member)>>(hash);
                 };
-                if constexpr (ArchiveUniformInitializer<T>) VisitUniformInitializer(value, field);
-                else VisitFields(value, field);
+                if constexpr (ArchiveUniformInitializer<T>)
+                    VisitUniformInitializer(value, field);
+                else
+                    VisitFields(value, field);
                 SchemaWord(hash, fields);
                 SchemaName(hash, "end-record");
             }
         }
-#endif
 
         // ---- the writer ----
 
@@ -173,7 +174,8 @@ namespace MobileGL::MG_State::GLState {
         template <class T>
         void WriteSequence(Vector<Uint8>& out, const T& value) {
             PutCount(out, value.size());
-            for (const auto& element : value) WriteValue(out, element);
+            for (const auto& element : value)
+                WriteValue(out, element);
         }
 
         template <class T>
@@ -196,24 +198,12 @@ namespace MobileGL::MG_State::GLState {
             } else if constexpr (ArchiveFixedArray<T>) {
                 // No count: the width is part of the type, and writing one would let a reader
                 // believe a stream that disagrees with the struct.
-                for (const auto& element : value) WriteValue(out, element);
+                for (const auto& element : value)
+                    WriteValue(out, element);
             } else if constexpr (ArchiveVector<T>) {
                 WriteSequence(out, value);
             } else if constexpr (ArchiveUniformInitializer<T>) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-                VisitUniformInitializer(value, [&out](const char*, const auto& member) {
-                    WriteValue(out, member);
-                });
-#else
-                WriteValue(out, value.name);
-                WriteValue(out, value.basicType);
-                WriteValue(out, value.vectorSize);
-                WriteValue(out, value.matrixCols);
-                WriteValue(out, value.matrixRows);
-                WriteValue(out, value.arraySize);
-                WriteValue(out, value.intValues);
-                WriteValue(out, value.floatValues);
-#endif
+                VisitUniformInitializer(value, [&out](const char*, const auto& member) { WriteValue(out, member); });
             } else {
                 // The archive's own structs: TypeFacts, ResourceReflection, XfbVarying. ONE
                 // table serves both directions, so a member added to any of them is carried by
@@ -271,8 +261,10 @@ namespace MobileGL::MG_State::GLState {
                 const auto field = [&bytes](const char*, const auto& member) {
                     bytes += MinEncodedBytesOf<std::remove_cvref_t<decltype(member)>>();
                 };
-                if constexpr (ArchiveUniformInitializer<T>) VisitUniformInitializer(value, field);
-                else VisitFields(value, field);
+                if constexpr (ArchiveUniformInitializer<T>)
+                    VisitUniformInitializer(value, field);
+                else
+                    VisitFields(value, field);
                 return bytes;
             }
         }
@@ -366,20 +358,9 @@ namespace MobileGL::MG_State::GLState {
                     if (!in.Ok) return;
                 }
             } else if constexpr (ArchiveUniformInitializer<T>) {
-#if MOBILEGL_BUILD_DISAGGREGATED
                 VisitUniformInitializer(value, [&in](const char*, auto& member) {
                     if (in.Ok) ReadValue(in, member);
                 });
-#else
-                ReadValue(in, value.name);
-                ReadValue(in, value.basicType);
-                ReadValue(in, value.vectorSize);
-                ReadValue(in, value.matrixCols);
-                ReadValue(in, value.matrixRows);
-                ReadValue(in, value.arraySize);
-                ReadValue(in, value.intValues);
-                ReadValue(in, value.floatValues);
-#endif
             } else {
                 VisitFields(value, [&in](const char*, auto& field) {
                     if (in.Ok) ReadValue(in, field);
@@ -389,16 +370,8 @@ namespace MobileGL::MG_State::GLState {
 
         // v1 is retained for local monolith verification. Its native size echo is not a
         // wire compatibility fact: libstdc++ writes 1056 while unpinned libc++ writes zero.
-#if !MOBILEGL_BUILD_DISAGGREGATED
-#ifdef MGL_LINKARTIFACTS_SIZE
-        inline constexpr Uint64 kLinkArtifactsSizeEcho = MGL_LINKARTIFACTS_SIZE;
-#else
-        inline constexpr Uint64 kLinkArtifactsSizeEcho = 0;
-#endif
-#endif
     } // namespace
 
-#if MOBILEGL_BUILD_DISAGGREGATED
     Uint64 ProgramArtifactsSchemaFingerprint() {
         static const Uint64 fingerprint = [] {
             Uint64 hash = 1469598103934665603ull;
@@ -412,16 +385,10 @@ namespace MobileGL::MG_State::GLState {
         }();
         return fingerprint;
     }
-#endif
 
-    void EncodeProgramArtifacts(const LinkArtifacts& link, const SpirvArtifacts& spirv,
-                                Vector<Uint8>& out) {
+    void EncodeProgramArtifacts(const LinkArtifacts& link, const SpirvArtifacts& spirv, Vector<Uint8>& out) {
         PutRaw(out, kProgramArtifactsCodecVersion);
-#if MOBILEGL_BUILD_DISAGGREGATED
         PutRaw(out, ProgramArtifactsSchemaFingerprint());
-#else
-        PutRaw(out, kLinkArtifactsSizeEcho);
-#endif
         // `link` is walked through its own VisitFields table, which omits the live
         // SharedPtr<glslang::TProgram>: 57 of the 58 members. There is no arm here for it and
         // there must not be one - it points into a glslang arena that no archived instance
@@ -430,8 +397,7 @@ namespace MobileGL::MG_State::GLState {
         WriteValue(out, spirv);
     }
 
-    Bool DecodeProgramArtifacts(const Uint8* bytes, SizeT size, LinkArtifacts& link,
-                                SpirvArtifacts& spirv) {
+    Bool DecodeProgramArtifacts(const Uint8* bytes, SizeT size, LinkArtifacts& link, SpirvArtifacts& spirv) {
         // Both outputs are left in a DEFINED state on every exit, including every failure:
         // a caller that ignores the return value gets an empty archive rather than half of a
         // truncated one.
@@ -446,11 +412,7 @@ namespace MobileGL::MG_State::GLState {
         // Refuse the declared wire shape before reading any field. In v2 the second word
         // follows serialization types/order; C++ container object sizes are irrelevant.
         if (version != kProgramArtifactsCodecVersion) return false;
-#if MOBILEGL_BUILD_DISAGGREGATED
         if (schema != ProgramArtifactsSchemaFingerprint()) return false;
-#else
-        if (schema != kLinkArtifactsSizeEcho) return false;
-#endif
 
         ReadValue(in, link);
         ReadValue(in, spirv);
@@ -484,7 +446,8 @@ namespace MobileGL::MG_State::GLState {
     void EncodeProgramArchive(const LinkArtifacts& link, const SpirvArtifacts& spirv,
                               const Vector<Uint32>& linkedStages, Vector<Uint8>& out) {
         PutRaw(out, static_cast<Uint32>(linkedStages.size()));
-        for (const Uint32 stage : linkedStages) PutRaw(out, stage);
+        for (const Uint32 stage : linkedStages)
+            PutRaw(out, stage);
         EncodeProgramArtifacts(link, spirv, out);
     }
 
@@ -504,8 +467,7 @@ namespace MobileGL::MG_State::GLState {
 
         out.LinkedStages.resize(stageCount);
         for (Uint32 i = 0; i < stageCount; ++i) {
-            std::memcpy(&out.LinkedStages[i], bytes + sizeof(Uint32) + i * sizeof(Uint32),
-                        sizeof(Uint32));
+            std::memcpy(&out.LinkedStages[i], bytes + sizeof(Uint32) + i * sizeof(Uint32), sizeof(Uint32));
         }
         if (!DecodeProgramArtifacts(bytes + framed, size - framed, out.Link, out.Spirv)) {
             out = ProgramArchive{};

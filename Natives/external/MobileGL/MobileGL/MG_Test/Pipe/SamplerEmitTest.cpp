@@ -11,13 +11,13 @@
 //
 // THIS SUITE IS A NAMED GATE (`ctest -R 'SamplerEmit\.'`), and its negative control is a
 // script that stops the conversion copying SamplerParameters::borderColorForm and expects this
-// suite to go red NAMING that field - which it must, because all three border-colour
+// suite to go red NAMING that field - which it must, because all three border-color
 // representations are always numerically populated and the value alone cannot say which driver
 // entry point to use.
 //
 // THE ONE CASE THAT LOOKS LIKE PARANOIA AND IS NOT: SamplerParameters is 100 bytes with THREE
 // BYTES OF TRAILING PADDING, so a cache that hashes or memcmps the object's own bytes reads
-// uninitialised memory and mints a fresh CSO per call - a 256-entry cache with a hit rate of
+// uninitialized memory and mints a fresh CSO per call - a 256-entry cache with a hit rate of
 // zero, and nobody notices, because the pixels are right. The case that writes garbage into
 // the padding through a byte pointer is what turns that into a red gate.
 //
@@ -53,11 +53,10 @@
 
 #include "Includes.h"
 #include <MG_Pipe/MGPipe.h>
-#if MOBILEGL_PIPE_PUSH
 #include <cstring>
 
 #include "Init.h"
-// MOBILEGL_PIPE_POISON is DERIVED in the header below (PipeInputs.h:20-26) and nowhere
+// MOBILEGL_PIPE_POISON is DERIVED in the header below (PipeInputs.h) and nowhere
 // else, so a TU that tests it without this include silently reads it as 0. That is
 // invisible in a push build (where it really is 0) and in a verify build (where
 // -DMOBILEGL_PIPE_VERIFY=1 is on the command line); MOBILEGL_BUILD_DISAGGREGATED is the
@@ -72,7 +71,6 @@
 #include <MG_Impl/Pipe/SlotAllocator.h>
 #include <MG_Pipe/PipeApply.h>
 #include <MG_State/GLState/Core.h>
-#endif
 
 using namespace MobileGL;
 using namespace MobileGL::MG_Pipe;
@@ -88,7 +86,6 @@ namespace {
 #endif
     }
 
-#if MOBILEGL_PIPE_PUSH
     // `from` is a byte offset, and it exists because of the fork below: the library's log file
     // is already open by the time a case runs, so the child's lines are APPENDED to it rather
     // than written to a fresh file, and only what the child appended is this drive's evidence.
@@ -154,7 +151,9 @@ namespace {
         return result;
     }
 
-    Bool DiedOfAbort(const ChildResult& r) { return WIFSIGNALED(r.Status) && WTERMSIG(r.Status) == SIGABRT; }
+    Bool DiedOfAbort(const ChildResult& r) {
+        return WIFSIGNALED(r.Status) && WTERMSIG(r.Status) == SIGABRT;
+    }
     std::string DescribeStatus(const ChildResult& r) {
         if (r.Status < 0) return "fork/waitpid failed";
         if (WIFEXITED(r.Status)) return "exited " + std::to_string(WEXITSTATUS(r.Status));
@@ -189,32 +188,25 @@ namespace {
             << "the gate refused without saying what it refused; wanted \"" << tagged << "\"";
 #endif
     }
-#endif // MOBILEGL_PIPE_PUSH
 } // namespace
 
 // See FramebufferEmitTest's twin for why this is a shape pin rather than a placeholder.
 TEST(SamplerEmit, TheEmitterIsOneNeverDestroyedProcessSingleton) {
-#if MOBILEGL_PIPE_PUSH
     EXPECT_EQ(&MGPipeSamplerEmitterInstance(), &MGPipeSamplerEmitterInstance());
     // One bit for the whole sampler family - the CSO, the view and all three unit sets,
     // including set_shader_images, whose emitter lives in ImageEmit.h. An operator switching
     // samplers off has to get the whole family's legacy arm, not two thirds of it.
-    EXPECT_TRUE(kMGPipeWiredSamplerSubsystem == 0 ||
-                kMGPipeWiredSamplerSubsystem == kMGPipeSubsystemSamplers);
-#else
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no client emitter in a pull build";
-#endif
+    EXPECT_TRUE(kMGPipeWiredSamplerSubsystem == 0 || kMGPipeWiredSamplerSubsystem == kMGPipeSubsystemSamplers);
 }
 
 // =========================================================================================
 // The APPLIER's half of the sampler family (the wire commits'): the CSO record, the
 // identity-addressed view record and its back-pointer, and the two unit sets. The emitter's
-// half - the content-addressed 256-entry cache, the canonical zero-initialised copy the hash
+// half - the content-addressed 256-entry cache, the canonical zero-initialized copy the hash
 // and the memcmp run over, the padding that cannot change the hash, borderColorForm crossing -
 // is the client package's and lands beside these.
 // =========================================================================================
 
-#if MOBILEGL_PIPE_PUSH
 namespace {
     // Every field carries a value of its own, INCLUDING borderColorForm and all three border
     // representations: they are always numerically populated, so the value alone cannot say
@@ -272,16 +264,12 @@ namespace {
         return desc;
     }
 } // namespace
-#endif
 
 // A create starts the record over and leaves Serial at 0 - so a fresh backend twin that starts
 // its own synced serial at 0 agrees without either side publishing anything - while a re-issue
 // on a LIVE identity counts up, which is how a value change travels on a handle whose
 // generation moves only on slot reuse.
 TEST(SamplerEmit, ACreateStoresTheParametersByValueAndAReissueOnALiveIdentityCountsUp) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const MGPipeHandle cso{6, 2};
     const SamplerParameters first = SamplerValues(0.5f, BorderColorForm::Int);
@@ -315,16 +303,12 @@ TEST(SamplerEmit, ACreateStoresTheParametersByValueAndAReissueOnALiveIdentityCou
     EXPECT_EQ(MGPipeApplier().SamplerCsos[6].Gen, 3u);
     EXPECT_EQ(MGPipeApplier().SamplerCsos[6].Serial, 0u) << "a recycled slot kept its predecessor's serial";
     EXPECT_FLOAT_EQ(MGPipeApplier().SamplerCsos[6].Params.lodBias, 2.5f);
-#endif
 }
 
 // The one Blob rule, on this family's own blob: a non-zero declared length must be exactly one
 // SamplerParameters, a zero means "this record does not declare its blob" - which is what a
 // monolith emission is - and either way the bytes read are bounded by the TYPE.
 TEST(SamplerEmit, ARecordThatDoesNotDescribeItsOwnParametersIsRefusedNamingTheLength) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const SamplerParameters values = SamplerValues(0.0f, BorderColorForm::Float);
 
@@ -346,16 +330,12 @@ TEST(SamplerEmit, ARecordThatDoesNotDescribeItsOwnParametersIsRefusedNamingTheLe
                         "bound",
                         [&pastTheBound, &values]() { MGPipeApplyCreateSamplerState(pastTheBound, &values); });
     EXPECT_TRUE(MGPipeApplier().SamplerCsos.empty()) << "the table was grown by a corrupt slot";
-#endif
 }
 
 // A death notice on a record the applier does not have is the ONE refusal a legal sequence
 // produces - the teardown order - so it stays a defined no-op, and it is COUNTED because
 // MOBILEGL_ASSERT compiles out at INFO and every build that matters is one.
 TEST(SamplerEmit, ADeleteDropsTheRecordAndAStaleNoticeIsCountedRatherThanSilentlyDropped) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const MGPipeHandle cso{3, 7};
     const SamplerParameters values = SamplerValues(0.0f, BorderColorForm::Float);
@@ -374,7 +354,6 @@ TEST(SamplerEmit, ADeleteDropsTheRecordAndAStaleNoticeIsCountedRatherThanSilentl
     EXPECT_EQ(MGPipeApplier().RefusedObjectCalls, 1u);
     MGPipeApplyDeleteSamplerState(SamplerHandle(MGPipeHandle{3, 8}));
     EXPECT_EQ(MGPipeApplier().RefusedObjectCalls, 2u);
-#endif
 }
 
 // A sampler view is IDENTITY-addressed one per texture object, minted off that object's
@@ -383,9 +362,6 @@ TEST(SamplerEmit, ADeleteDropsTheRecordAndAStaleNoticeIsCountedRatherThanSilentl
 // lookups: the texture bit and the sampler bit are independent, so a view arriving without its
 // texture is an ordering fact and not a refusal.
 TEST(SamplerEmit, AViewIsReissuedOnTheSameHandleAndKeepsItsTexturesBackPointerInStep) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const MGPipeHandle texture{5, 1};
     const MGPipeHandle view{9, 2};
@@ -418,7 +394,6 @@ TEST(SamplerEmit, AViewIsReissuedOnTheSameHandleAndKeepsItsTexturesBackPointerIn
         << "the texture kept a back-pointer to a view that is gone";
     MGPipeApplyDeleteSamplerView(ViewHandle(view));
     EXPECT_EQ(MGPipeApplier().RefusedObjectCalls, 1u);
-#endif
 }
 
 // THE WINDOW IS THE BOUND AND ENTRIES OUTSIDE IT ARE NOT CLEARED: a set that names four units
@@ -426,9 +401,6 @@ TEST(SamplerEmit, AViewIsReissuedOnTheSameHandleAndKeepsItsTexturesBackPointerIn
 // never mentioned. Deleting the entry loop, the window gate or either serial bump leaves this
 // red.
 TEST(SamplerEmit, TheTwoUnitSetsLandInTheirWindowAndLeaveEverythingOutsideItAlone) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
 
     MGPBoundView views[2] = {};
@@ -476,16 +448,12 @@ TEST(SamplerEmit, TheTwoUnitSetsLandInTheirWindowAndLeaveEverythingOutsideItAlon
     EXPECT_EQ(MGPipeApplier().SamplerViewCount, 1u);
     EXPECT_EQ(MGPipeApplier().BoundSamplerViews[5].Texture, (MGPipeHandle{3, 1}))
         << "the entry outside the new window was cleared";
-#endif
 }
 
 // The window gate itself, at the bound and one past it, plus the null-tail arm. A header that
 // describes more than its destination can hold is the same class of fault as a blob outside
 // its segment, and the destination here is the merged 192-unit space.
 TEST(SamplerEmit, AUnitWindowPastTheMergedUnitSpaceIsRefusedRatherThanTruncated) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     MGPBoundView entry{};
     entry.Texture = MGPipeHandle{2, 1};
@@ -524,16 +492,12 @@ TEST(SamplerEmit, AUnitWindowPastTheMergedUnitSpaceIsRefusedRatherThanTruncated)
 
     EXPECT_EQ(MGPipeApplier().SamplerViewsSerial, serialBefore) << "a refused set moved the serial";
     EXPECT_EQ(MGPipeApplier().SamplerViewStart, kMGPipeMaxTextureUnits - 1);
-#endif
 }
 
 // D-J4 for this family: the CSO and the view are OBJECT records and survive a make-current;
 // the two unit sets are WORKING state and do not, and their serials advance rather than
 // restarting.
 TEST(SamplerEmit, AMakeCurrentTakesTheUnitSetsAndLeavesTheCsoAndViewRecordsStanding) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const SamplerParameters values = SamplerValues(3.0f, BorderColorForm::Float);
     MGPipeApplyCreateSamplerState(SamplerDesc(MGPipeHandle{2, 1}, 0), &values);
@@ -555,34 +519,7 @@ TEST(SamplerEmit, AMakeCurrentTakesTheUnitSetsAndLeavesTheCsoAndViewRecordsStand
     EXPECT_TRUE(MGPipeHandleIsNull(MGPipeApplier().BoundSamplerViews[0].Texture));
     EXPECT_GT(MGPipeApplier().SamplerViewsSerial, viewsSerial);
     EXPECT_GT(MGPipeApplier().SamplerStatesSerial, statesSerial);
-#endif
 }
-
-#if !MOBILEGL_PIPE_PUSH
-// G2 requires the pull and push ctest name sets to be identical, name for name, so every
-// push-only case is present here and SKIPS rather than being absent.
-#define MGL_SAMPLER_EMIT_TEST_LIST(X)                                                              \
-    X(SamplerEmit, EverySamplerParameterFieldSurvivesTheBlobConversion)                             \
-    X(SamplerEmit, PaddingCannotChangeTheHash)                                                      \
-    X(SamplerEmit, TwoIdenticalSamplersShareOneCso)                                                 \
-    X(SamplerEmit, ABorderColorFormChangeAloneMintsANewCso)                                         \
-    X(SamplerEmit, AHashCollisionDoesNotAliasTwoSamplerStates)                                      \
-    X(SamplerEmit, AViewIsReIssuedOnTheSameHandleWhenItsRestrictionsMove)                           \
-    X(SamplerEmit, AnUnchangedTextureReIssuesNothing)                                               \
-    X(SamplerEmit, OnlyTheProgramResolvedUnitsAreEmitted)                                           \
-    X(SamplerEmit, AnUnchangedSetEmitsNothing)                                                      \
-    X(SamplerEmit, ARedundantRebindOfTheSameSamplerEmitsNothing)                                    \
-    X(SamplerEmit, ABoundSamplerStateHoldsItsCsoUntilTheUnitMoves)                                  \
-    X(SamplerEmit, AReferencedCsoIsNeverTheLruVictim)                                               \
-    X(SamplerEmit, AFullyPinnedCacheMintsBeyondItsCapacityAndCountsIt)                              \
-    X(SamplerEmit, AReleaseThisCacheNeverHandedOutIsCountedRatherThanAbsorbed)                    \
-    X(SamplerEmit, AResolvedSamplerViewMarksItsTextureAsSamplerBound)
-
-#define MGL_DECLARE_PULL_SKIP(Suite, Name)                                                         \
-    TEST(Suite, Name) { GTEST_SKIP() << "compiled only under MOBILEGL_PIPE_PUSH"; }
-MGL_SAMPLER_EMIT_TEST_LIST(MGL_DECLARE_PULL_SKIP)
-#undef MGL_DECLARE_PULL_SKIP
-#else
 
 namespace {
     using GLContext = MG_State::GLState::GLContext;
@@ -594,7 +531,7 @@ namespace {
     // gtest refuses to mix TEST and TEST_F under one suite name.
     //
     // UNLIKE VertexInputEmitTest's, this scope does NOT replace pGLContext: half these cases
-    // need a really linked program, so the process is initialised once in main() and the cases
+    // need a really linked program, so the process is initialized once in main() and the cases
     // share that context, each using GL names of its own. What the scope does is put the
     // emitter, its counters and the suppressor back to a known state.
     struct EmitterScope {
@@ -606,15 +543,21 @@ namespace {
         static void Clear() {
             MGPipeSamplerEmitterInstance().Reset();
             MGPipeSamplerEmitterInstance().ResetCounters();
-            MGPipeSamplerCsoCacheInstance().ResetForTest();
+            MGPipeSamplerCsoCacheInstance().ForgetSession();
             MGPipeSamplerCsoCacheInstance().ResetCounters();
             MGPipeSetHashSuppressorInstance().InvalidateAll();
         }
     };
 
-    GLContext& Ctx() { return *MG_State::pGLContext; }
-    MGPipeSamplerEmitter& Emitter() { return MGPipeSamplerEmitterInstance(); }
-    MGPipeSamplerCsoCache& Cache() { return MGPipeSamplerCsoCacheInstance(); }
+    GLContext& Ctx() {
+        return *MG_State::pGLContext;
+    }
+    MGPipeSamplerEmitter& Emitter() {
+        return MGPipeSamplerEmitterInstance();
+    }
+    MGPipeSamplerCsoCache& Cache() {
+        return MGPipeSamplerCsoCacheInstance();
+    }
 
     // Every field of SamplerParameters set to a value that is not its default, so a conversion
     // that dropped one is caught by the field's own EXPECT rather than by a count.
@@ -654,9 +597,7 @@ namespace {
     }
 
     void BindTextureToUnit(Uint32 unit, const SharedPtr<ITextureObject>& texture) {
-        Ctx().GetTextureUnitObject(static_cast<Int>(unit))
-            .GetBindingSlot(TextureTarget::Texture2D)
-            .Bind(texture);
+        Ctx().GetTextureUnitObject(static_cast<Int>(unit)).GetBindingSlot(TextureTarget::Texture2D).Bind(texture);
         Ctx().NoteTextureUnitTouched(static_cast<Int>(unit));
     }
 
@@ -704,7 +645,8 @@ namespace {
         auto* bytes = reinterpret_cast<Uint8*>(&dirty);
         // Written THROUGH A BYTE POINTER, past the last member and inside the object, which is
         // the only way to make the difference this case is about.
-        for (SizeT i = 97; i < sizeof(SamplerParameters); ++i) bytes[i] = static_cast<Uint8>(0xA5 + i);
+        for (SizeT i = 97; i < sizeof(SamplerParameters); ++i)
+            bytes[i] = static_cast<Uint8>(0xA5 + i);
 
         SamplerParameters canonClean;
         SamplerParameters canonDirty;
@@ -718,7 +660,7 @@ namespace {
         Uint64 payload = 0;
         const MGPipeHandle first = Cache().Acquire(clean, payload);
         const MGPipeHandle second = Cache().Acquire(dirty, payload);
-        EXPECT_EQ(first, second) << "uninitialised padding must not mint a second CSO";
+        EXPECT_EQ(first, second) << "uninitialized padding must not mint a second CSO";
         EXPECT_EQ(Cache().GetCounters().Mints, 1u);
         EXPECT_EQ(Cache().GetCounters().Hits, 1u);
     }
@@ -747,7 +689,7 @@ namespace {
         params.borderColorForm = BorderColorForm::Uint;
         const MGPipeHandle asUint = Cache().Acquire(params, payload);
         EXPECT_NE(asInt, asUint) << "the form is the only thing that says which driver entry "
-                                    "point applies; the three colour values did not move";
+                                    "point applies; the three color values did not move";
         EXPECT_EQ(Cache().GetCounters().Mints, 2u);
     }
 
@@ -787,12 +729,160 @@ namespace {
 
         // The ordinary path, for completeness: two states that differ in ONE field never share
         // a handle and never reach the confirm at all.
-        Cache().ResetForTest();
+        Cache().ForgetSession();
         Cache().ResetCounters();
         const MGPipeHandle plainFirst = Cache().Acquire(first, payload);
         const MGPipeHandle plainSecond = Cache().Acquire(second, payload);
         EXPECT_NE(plainFirst, plainSecond);
         EXPECT_EQ(Cache().GetCounters().Collisions, 0u);
+    }
+
+    // ============================ P14: one cache, many share groups ============================
+
+    // The calling thread's {session, context} for the applier's key resolver - the shape the
+    // server's own resolver (SessionRuntime.cpp) fills in from the session's bound context.
+    thread_local Uint64 t_groupSession = 0;
+    thread_local Uint64 t_groupContext = 0;
+
+    Bool TwoGroupKeyResolver(MGPipeApplierKey* outKey) {
+        if (t_groupSession == 0) return false;
+        outKey->SessionKey = t_groupSession;
+        outKey->ContextToken = t_groupContext;
+        return true;
+    }
+
+    // Two contexts of one session in two share groups (or one, with `shared`), made current in
+    // turn on BOTH halves a served client keeps in step: the frontend's pGLContext and the
+    // server's bound context (GLStreamScope rebinds the session before a GL entry point writes).
+    struct ShareGroupPair {
+        static constexpr Uint64 kSession = 0x5A3E5C50C0000000ull;
+        explicit ShareGroupPair(Bool shared) {
+            m_previous = MG_State::pGLContext;
+            for (Uint64 i = 0; i < 2; ++i) {
+                const Uint64 group = shared ? 0x51 : 0x51 + i;
+                m_contexts[i] = MakeShared<GLContext>(MakeShared<MG_State::GLState::ShareGroupState>(group));
+                MGPipeApplierRegisterContext(kSession, i + 1, group);
+            }
+            MGPipeSetApplierKeyResolver(&TwoGroupKeyResolver);
+        }
+        ~ShareGroupPair() {
+            t_groupSession = 0;
+            t_groupContext = 0;
+            MGPipeSetApplierKeyResolver(nullptr);
+            MGPipeApplierReleaseSession(kSession);
+            MG_State::pGLContext = m_previous;
+        }
+        ShareGroupPair(const ShareGroupPair&) = delete;
+        ShareGroupPair& operator=(const ShareGroupPair&) = delete;
+
+        void MakeCurrent(Uint32 index) {
+            MG_State::pGLContext = m_contexts[index];
+            t_groupSession = kSession;
+            t_groupContext = index + 1;
+        }
+
+        SharedPtr<GLContext> m_previous;
+        SharedPtr<GLContext> m_contexts[2];
+    };
+
+    // The record the applier the calling thread is bound to holds for `cso`, or null.
+    const MGPipeSamplerCsoRecord* BoundGroupSamplerRecord(MGPipeHandle cso) {
+        const auto& table = MGPipeApplier().SamplerCsos;
+        if (MGPipeHandleIsNull(cso) || cso.Slot >= table.size()) return nullptr;
+        const MGPipeSamplerCsoRecord& record = table[cso.Slot];
+        return record.Live && record.Gen == cso.Gen ? &record : nullptr;
+    }
+
+    // THE CACHE IS PROCESS-WIDE AND THE RECORD IS PER SHARE GROUP. A value minted while one
+    // non-shared context was current is a cache hit for the next one, and before the fix that hit
+    // handed back a handle the second group's applier had never been sent: the texture naming it
+    // sampled with default parameters on Magma and with none at all on Espryt. Red without the
+    // re-issue in AcquireCanonical: the second group has no record and GroupPublishes stays 0.
+    TEST(SamplerEmit, AValueMintedInOneShareGroupIsPublishedIntoTheNextGroupThatAcquiresIt) {
+        EmitterScope scope;
+        ShareGroupPair groups(/*shared=*/false);
+        Cache().ResetCounters();
+        const SamplerParameters params = DistinctParameters();
+        Uint64 payload = 0;
+
+        groups.MakeCurrent(0);
+        const MGPipeHandle first = Cache().Acquire(params, payload);
+        ASSERT_NE(BoundGroupSamplerRecord(first), nullptr) << "the minting group was not sent the create";
+
+        groups.MakeCurrent(1);
+        const MGPipeHandle second = Cache().Acquire(params, payload);
+        EXPECT_EQ(second, first) << "one value is still one CSO across groups";
+        const MGPipeSamplerCsoRecord* record = BoundGroupSamplerRecord(second);
+        ASSERT_NE(record, nullptr) << "the second share group names a sampler CSO its applier never received";
+        EXPECT_EQ(record->Params.magFilter, params.magFilter);
+        EXPECT_EQ(record->Params.borderColorForm, params.borderColorForm);
+        EXPECT_EQ(Cache().GetCounters().Mints, 1u);
+        EXPECT_EQ(Cache().GetCounters().GroupPublishes, 1u);
+
+        // Once per group, not once per acquire: a second hit in either group sends nothing.
+        const MGPipeHandle again = Cache().Acquire(params, payload);
+        groups.MakeCurrent(0);
+        const MGPipeHandle back = Cache().Acquire(params, payload);
+        EXPECT_EQ(Cache().GetCounters().GroupPublishes, 1u);
+        EXPECT_NE(BoundGroupSamplerRecord(back), nullptr);
+
+        for (const MGPipeHandle held : {first, second, again, back})
+            Cache().Release(held);
+        EXPECT_EQ(Cache().GetCounters().UnknownReleases + Cache().GetCounters().UnderflowedReleases, 0u);
+    }
+
+    // The control: contexts that SHARE a group share the record too, so a hit from the second
+    // re-issues nothing.
+    TEST(SamplerEmit, ASharingContextReusesTheRecordItsGroupAlreadyHolds) {
+        EmitterScope scope;
+        ShareGroupPair groups(/*shared=*/true);
+        Cache().ResetCounters();
+        const SamplerParameters params = DistinctParameters();
+        Uint64 payload = 0;
+
+        groups.MakeCurrent(0);
+        const MGPipeHandle first = Cache().Acquire(params, payload);
+        groups.MakeCurrent(1);
+        const MGPipeHandle second = Cache().Acquire(params, payload);
+        EXPECT_EQ(second, first);
+        EXPECT_NE(BoundGroupSamplerRecord(second), nullptr);
+        EXPECT_EQ(Cache().GetCounters().GroupPublishes, 0u);
+        Cache().Release(first);
+        Cache().Release(second);
+    }
+
+    // AN EVICTION ENDS THE VALUE IN EVERY SHARE GROUP IT WAS PUBLISHED TO. The cache frees the
+    // handle, which is one identity for the whole session, whichever context is bound when the LRU
+    // runs. Red while the delete reached the bound group only: the other group kept a record at a
+    // slot the cache hands out again.
+    TEST(SamplerEmit, AnEvictionDropsTheValueFromEveryShareGroupItWasPublishedTo) {
+        EmitterScope scope;
+        ShareGroupPair groups(/*shared=*/false);
+        Uint64 payload = 0;
+        const SamplerParameters params = DistinctParameters();
+
+        groups.MakeCurrent(0);
+        const MGPipeHandle victim = Cache().Acquire(params, payload);
+        groups.MakeCurrent(1);
+        ASSERT_EQ(Cache().Acquire(params, payload), victim);
+        ASSERT_NE(BoundGroupSamplerRecord(victim), nullptr) << "the second group was not sent the create";
+        Cache().Release(victim);
+        Cache().Release(victim);
+
+        // The first group fills the cache with values nothing keeps naming: the victim is the
+        // least recently used entry, and the LRU takes it while the FIRST group is bound.
+        groups.MakeCurrent(0);
+        SamplerParameters filler = DistinctParameters();
+        for (SizeT i = 0; i < kMGPipeSamplerCsoCacheCapacity; ++i) {
+            filler.minLod = static_cast<float>(i) + 0.5f;
+            Cache().Release(Cache().Acquire(filler, payload));
+        }
+        ASSERT_FALSE(Cache().RecordIsPublished(victim)) << "the LRU did not take the victim";
+        EXPECT_EQ(BoundGroupSamplerRecord(victim), nullptr) << "the bound group still holds the evicted value";
+        groups.MakeCurrent(1);
+        EXPECT_EQ(BoundGroupSamplerRecord(victim), nullptr)
+            << "the other share group still holds a sampler CSO the cache has freed";
+        EXPECT_EQ(MGPipeApplier().RefusedObjectCalls, 0u);
     }
 
     // ============================ D-F2: the sampler view ============================
@@ -850,11 +940,10 @@ namespace {
     Uint MakeSamplerProgram() {
         namespace GL = MobileGL::MG_Impl::GLImpl;
         static const char* kVs = "#version 330 core\nvoid main(){ gl_Position = vec4(0.0); }\n";
-        static const char* kFs =
-            "#version 330 core\n"
-            "uniform sampler2D sampled;\n"
-            "out vec4 color;\n"
-            "void main(){ color = texture(sampled, vec2(0.0)); }\n";
+        static const char* kFs = "#version 330 core\n"
+                                 "uniform sampler2D sampled;\n"
+                                 "out vec4 color;\n"
+                                 "void main(){ color = texture(sampled, vec2(0.0)); }\n";
         const Uint program = GL::CreateProgram();
         const Uint vs = GL::CreateShader(GL_VERTEX_SHADER);
         GL::ShaderSource(vs, 1, &kVs, nullptr);
@@ -870,7 +959,7 @@ namespace {
 
     // ARCHITECTURE's third merge rule: the client emits the PROGRAM-RESOLVED set. A unit the
     // shader does not sample carries no view, whatever is bound to it - which is exactly the
-    // gallium one-view-per-slot resolved form, and exactly what DirectGLES arrives at by
+    // one-view-per-slot resolved form, and exactly what DirectGLES arrives at by
     // asking the program which of a unit's aliased bindings is the sampled one.
     TEST(SamplerEmit, OnlyTheProgramResolvedUnitsAreEmitted) {
         EmitterScope scope;
@@ -1014,8 +1103,7 @@ namespace {
         EXPECT_EQ(Cache().GetCounters().OverCapacityMints, 0u)
             << "there were unreferenced entries to take, so nothing had to grow";
 
-        EXPECT_TRUE(Cache().RecordIsPublished(pinned))
-            << "a handle a standing record names is not the LRU's to take";
+        EXPECT_TRUE(Cache().RecordIsPublished(pinned)) << "a handle a standing record names is not the LRU's to take";
         Uint64 second = 0;
         EXPECT_EQ(Cache().Acquire(pinnedParams, second), pinned);
         EXPECT_EQ(second, 0u) << "and it was a hit, not a re-mint under the same value";
@@ -1105,7 +1193,7 @@ namespace {
     // Nothing produced the bit before the fix round.
     TEST(SamplerEmit, AResolvedSamplerViewMarksItsTextureAsSamplerBound) {
         EmitterScope scope;
-        MGPipeTextureEmitterInstance().ResetForTest();
+        MGPipeTextureEmitterInstance().ForgetSession();
         namespace GL = MobileGL::MG_Impl::GLImpl;
         const Uint program = MakeSamplerProgram();
         GLint linked = 0;
@@ -1137,7 +1225,6 @@ namespace {
         GL::UseProgram(0);
     }
 } // namespace
-#endif // MOBILEGL_PIPE_PUSH
 
 int main(int argc, char** argv) {
     namespace fs = std::filesystem;
@@ -1156,13 +1243,10 @@ int main(int argc, char** argv) {
     // raised by the encoder on THIS thread - the client role. So g_logPath, which is the read
     // path from here on, becomes the client-derived name; the env keeps the base. The rule is
     // the library's own, not a copy.
-    g_logPath = MobileGL::MG_Util::Debug::RoleLogPath(g_logPath.c_str(),
-                                                      MobileGL::MG_Util::Debug::LogRole::Client);
-#if MOBILEGL_PIPE_PUSH
+    g_logPath = MobileGL::MG_Util::Debug::RoleLogPath(g_logPath.c_str(), MobileGL::MG_Util::Debug::LogRole::Client);
     // ONE process-wide context for the whole suite, because half these cases need a really
     // linked program and glslang lives behind this call. Each case uses GL names of its own.
     MobileGL::Initialize();
-#endif
     ::testing::InitGoogleTest(&argc, argv);
     const int rc = RUN_ALL_TESTS();
     fs::remove(path, ec);

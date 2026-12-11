@@ -10,7 +10,7 @@
 
 ROADMAP.md P0.5 asks for a CI assertion on the include CLOSURE of the two headers the
 phase extracts, and for a negative control that goes red when an `MG_State` include is
-added back (ROADMAP.md:7 - every gate must be able to fail for the reason it exists).
+added back (ARCHITECTURE.md §13.2 - every gate must be able to fail for the reason it exists).
 `nm --undefined-only` cannot do that job: a header that is included but whose types are
 never named leaves no symbol behind, and "included at all" is exactly the coupling P1
 and P7 have to be able to sever. So the arbiter here is the preprocessor's own
@@ -23,6 +23,7 @@ and P7 have to be able to sever. So the arbiter here is the preprocessor's own
                                                                    Config.h, MG_Backend/, BufferState/,
                                                                    ProgramState/Shader*  (+ <= 2 `glslang::`)
     wire-header      MG_Remote/Transport/ITransport.h              MobileGL/Includes.h
+    record-core      MG_Impl/Pipe/Verb/VerbPort.h (+ the record core) MG_Remote/ 3rdparty/flatbuffers/
 
 The forbidden sets deliberately say nothing about glslang, spirv-cross or vulkan:
 MobileGL/Includes.h pulls all three unconditionally (:53,:56,:59,:80-84,:130) and both
@@ -53,7 +54,7 @@ four probes from none. The campaign gate spells `--compiler clang++`: there is n
 
     python3 scripts/check_include_closure.py --mode text --self-test
     python3 scripts/check_include_closure.py --mode both --compiler clang++ --self-test
-    python3 scripts/check_include_closure.py --mode both --self-test --require-all --expect-probes 4
+    python3 scripts/check_include_closure.py --mode both --self-test --require-all --expect-probes 5
 """
 
 import argparse
@@ -90,7 +91,7 @@ PROBES = [
         ],
         "Allow": [],
         "TextLimits": {},
-        "Why": "MG_Pipe is below MG_State (ARCHITECTURE.md:550-561): the value types P1 hands "
+        "Why": "MG_Pipe is below MG_State (ARCHITECTURE.md §16): the value types P1 hands "
                "the backend must not drag the frontend state tree back in.",
     },
     {
@@ -139,8 +140,34 @@ PROBES = [
         "Forbidden": ["MobileGL/Includes.h"],
         "Allow": [],
         "TextLimits": {},
-        "Why": "WireLog.h:9-24 states the rule: nothing about a byte pipe needs the GL "
+        "Why": "ITransport.h's file comment states the rule: nothing about a byte pipe needs the GL "
                "frontend's umbrella header. Green today - it is the gate's own canary.",
+    },
+    {
+        "Name": "record-core",
+        "Header": "MobileGL/MG_Impl/Pipe/Verb/VerbPort.h",
+        "Tu": "#include <MG_Impl/Pipe/Verb/VerbPort.h>\n"
+              "#include <MG_Impl/Pipe/Verb/GpuWriteSet.h>\n"
+              "#include <MG_Backend/Record/RecordVerbSink.h>\n"
+              "#include <MG_Backend/Record/StagedTextureStore.h>\n"
+              "#include <MG_Backend/Record/ApplyRoleBackend.h>\n"
+              "#include <MG_State/GLState/BufferState/PersistentMapTracker.h>\n"
+              "#include <MG_Pipe/PipeVerbSink.h>\n"
+              "#include <MG_Pipe/PipeSessionFail.h>\n"
+              "#include <MG_Pipe/PipeClientSeam.h>\n"
+              "#include <MG_Pipe/PipeFatalFamily.h>\n",
+        "Forbidden": [
+            "MobileGL/MG_Remote/",
+            "3rdparty/flatbuffers/",
+        ],
+        "Allow": [],
+        "TextLimits": {},
+        "Why": "P13 W5: the record arm runs in a library without a transport (the FCL-embedded "
+               "build), so the record core - the verb port, the record verb sink, the staged "
+               "stores, the persistent-map tracker and the MG_Pipe seams they die and latch "
+               "through - may not reach MG_Remote or the wire's serializer even under an #if; "
+               "the seams (PipeSessionFail.h, PipeClientSeam.h, ApplyRoleBackend.h) are the "
+               "only way across.",
     },
 ]
 
@@ -197,7 +224,7 @@ def repo_relative(path, cwd):
     """normpath the -H spelling, then express it repo-relative with forward slashes.
 
     Today's transcripts contain e.g. TextureState/../SamplerState/SamplerObject.h, which
-    only matches a forbidden prefix after normalisation. Anything outside the repo (the
+    only matches a forbidden prefix after normalization. Anything outside the repo (the
     toolchain's own headers, /usr/include) is not our business and returns None.
     """
     absolute = os.path.normpath(os.path.join(cwd, path))
@@ -471,7 +498,7 @@ Multiple include guards may be useful for:
 
 
 def self_test_parser():
-    """Check 4: the trailer paragraph is discarded and a `../` spelling normalises."""
+    """Check 4: the trailer paragraph is discarded and a `../` spelling normalizes."""
     problems = []
     entries = parse_h_output(PARSER_CANNED_GXX, REPO_ROOT)
     if len(entries) != 3:
@@ -479,16 +506,16 @@ def self_test_parser():
     depths = [e[0] for e in entries]
     if depths != [1, 2, 3]:
         problems.append("depths misparsed: {}".format(depths))
-    normalised = entries[-1][1] if entries else None
-    if normalised != "MobileGL/MG_State/GLState/SamplerState/SamplerObject.h":
-        problems.append("`../` spelling did not normalise: {}".format(normalised))
+    normalized = entries[-1][1] if entries else None
+    if normalized != "MobileGL/MG_State/GLState/SamplerState/SamplerObject.h":
+        problems.append("`../` spelling did not normalize: {}".format(normalized))
     elif not find_violations(entries, PROBES[0]["Forbidden"], []):
-        problems.append("normalised path did not match the value-header forbidden list")
+        problems.append("normalized path did not match the value-header forbidden list")
     if problems:
         for problem in problems:
             say("    self-test parser: " + problem)
         return False
-    say("    self-test parser: trailer discarded, `../` normalised and matched")
+    say("    self-test parser: trailer discarded, `../` normalized and matched")
     return True
 
 
@@ -607,7 +634,7 @@ def main():
     # it. `--mode text` is the default and never reaches pick_compiler, so a gate line that
     # spelled a compiler this image does not have (clang++-20, say) used to run the text half,
     # print nothing about it and exit 0 - a green nobody earned, which is exactly what
-    # ROADMAP.md:7 forbids. Asking for a compiler that is not there is an operator error
+    # ARCHITECTURE.md §13.2 forbids. Asking for a compiler that is not there is an operator error
     # whatever the mode, and it stops the run here rather than half-running it.
     resolved_compiler = pick_compiler(args.compiler) if args.compiler else None
     if args.compiler and "clang" not in modes:

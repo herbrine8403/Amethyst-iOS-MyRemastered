@@ -57,8 +57,7 @@
 
 #include "Includes.h"
 #include <MG_Pipe/MGPipe.h>
-#if MOBILEGL_PIPE_PUSH
-// MOBILEGL_PIPE_POISON is DERIVED in the header below (PipeInputs.h:20-26) and nowhere
+// MOBILEGL_PIPE_POISON is DERIVED in the header below (PipeInputs.h) and nowhere
 // else, so a TU that tests it without this include silently reads it as 0. That is
 // invisible in a push build (where it really is 0) and in a verify build (where
 // -DMOBILEGL_PIPE_VERIFY=1 is on the command line); MOBILEGL_BUILD_DISAGGREGATED is the
@@ -82,7 +81,6 @@
 // ResourceEmitTest does for the buffer half's walk.
 #include <MG_Remote/Client/GpuWritePending.h>
 #endif
-#endif
 
 using namespace MobileGL;
 using namespace MobileGL::MG_Pipe;
@@ -98,7 +96,6 @@ namespace {
 #endif
     }
 
-#if MOBILEGL_PIPE_PUSH
     std::string ReadLog() {
         // BOTH ROLES' LOGS (P6). A death test asserts that the CHILD said something; which
         // role's thread said it is not what these cases are about, and refusals raised on the
@@ -147,7 +144,9 @@ namespace {
         return result;
     }
 
-    Bool DiedOfAbort(const ChildResult& r) { return WIFSIGNALED(r.Status) && WTERMSIG(r.Status) == SIGABRT; }
+    Bool DiedOfAbort(const ChildResult& r) {
+        return WIFSIGNALED(r.Status) && WTERMSIG(r.Status) == SIGABRT;
+    }
     std::string DescribeStatus(const ChildResult& r) {
         if (r.Status < 0) return "fork/waitpid failed";
         if (WIFEXITED(r.Status)) return "exited " + std::to_string(WEXITSTATUS(r.Status));
@@ -182,20 +181,14 @@ namespace {
             << "the gate refused without saying what it refused; wanted \"" << tagged << "\"";
 #endif
     }
-#endif // MOBILEGL_PIPE_PUSH
 } // namespace
 
 // See FramebufferEmitTest's twin for why this is a shape pin rather than a placeholder: a
 // static holding client state whose destructor an exit handler can run is the exit-order
 // use-after-free this design closed once already.
 TEST(TextureEmit, TheEmitterIsOneNeverDestroyedProcessSingleton) {
-#if MOBILEGL_PIPE_PUSH
     EXPECT_EQ(&MGPipeTextureEmitterInstance(), &MGPipeTextureEmitterInstance());
-    EXPECT_TRUE(kMGPipeWiredTextureSubsystem == 0 ||
-                kMGPipeWiredTextureSubsystem == kMGPipeSubsystemTextureResources);
-#else
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no client emitter in a pull build";
-#endif
+    EXPECT_TRUE(kMGPipeWiredTextureSubsystem == 0 || kMGPipeWiredTextureSubsystem == kMGPipeSubsystemTextureResources);
 }
 
 // ============================================================================
@@ -204,50 +197,6 @@ TEST(TextureEmit, TheEmitterIsOneNeverDestroyedProcessSingleton) {
 // TEST bodies in one file, and a collision between them is resolved by UNION, never by
 // choosing a side.
 // ============================================================================
-#if !MOBILEGL_PIPE_PUSH
-#define MGL_TEXTURE_EMIT_CLIENT_TEST_LIST(X)                                                       \
-    X(TextureEmit, EveryTextureTargetMapsToItsOwnResourceTarget)                                   \
-    X(TextureEmit, EveryBindKindSetsItsBindMaskBit)                                                \
-    X(TextureEmit, ABindMaskBitIsStickyAcrossARespecify)                                           \
-    X(TextureEmit, AnImageBoundTextureCarriesTheImageBindableHintForever)                          \
-    X(TextureEmit, TheUnionBoxAndTheRegionListDescribeTheSameTexels)                               \
-    X(TextureEmit, AScatteredUploadCarriesTheLevelShadowsStridesAndNotZero)                        \
-    X(TextureEmit, AWholeLevelUploadCarriesZeroStrides)                                            \
-    X(TextureEmit, MoreThanKMaxDirtyRectsCollapsesToTheBoxWithRegionCountZero)                     \
-    X(TextureEmit, ALevelTooLargeForTheStageChunkIsCutIntoSlabs)                                   \
-    X(TextureEmit, AnUploadThroughAViewKeysOnTheStorageOwner)                                      \
-    X(TextureEmit, EveryTexturesParamsNameItsBuiltinSamplerCso)                                    \
-    X(TextureEmit, TwoTexturesWithIdenticalSamplingShareOneBuiltinCso)                             \
-    X(TextureEmit, ADestroyedTextureReleasesItsResourceViewAndBuiltinSamplerSlots)                 \
-    X(TextureEmit, ARenderbufferRespecifyPublishesItsExtentWithoutAVersionCounter)                 \
-    X(TextureEmit, ABailedLevelStaysDirtyAndStaysOnTheDrainList)                                   \
-    X(TextureEmit, TheApplierStoresTheRegionListTheEmitterBuiltAndNotAnEmptyOne)                   \
-    X(TextureEmit, ARefusedUploadLeavesTheLevelDirtyAndOnTheDrainList)                             \
-    X(TextureEmit, AnImmutableTexturesImageBindableHintReachesTheApplierAfterItsAllocation)        \
-    X(TextureEmit, ALodWriteOnTheBuiltinSamplerRepublishesTheParams)                               \
-    X(TextureEmit, ATexturesBuiltinSamplerHoldsOneCacheReferenceAndSwapsItWithTheContent)          \
-    X(TextureEmit, ARecycledTextureSlotDoesNotInheritItsPredecessorsBindMask)                      \
-    X(TextureEmit, ALevelMarkedCleanIsCollectedAtTheNextDrain)                                     \
-    X(TextureEmit, WithNoBackendConsumerTheFamilyGateIsFalseAndNothingReachesTheApplier)           \
-    X(TextureEmit, WithTheSamplerBitClearTheTextureFamilyGateIsFalseAndNothingReachesTheApplier)   \
-    X(TextureEmit,                                                                                 \
-      WithTheBufferResourceBitClearTheTextureFamilyGateIsFalseAndNothingReachesTheApplier)         \
-    X(TextureEmit, EveryDKTwoDependencyRowGatesItsOwnFamilyAndTheMirrorPairsStayLive)              \
-    X(TextureEmit, ALevelDefinedAfterAnEmittedButUnconsumedUploadKeepsThatUpload)                  \
-    X(TextureEmit, AChainTruncationKeepsTheSurvivingLevelsPendingUploads)                          \
-    X(TextureEmit, ARedefinitionOfANonBaseLevelAtANewSizeDropsOnlyThatLevelsPendingUpload)         \
-    X(TextureEmit, ADeadTexturesHandleResolvesToNothingAndLeavesTheDrainList)                      \
-    X(TextureEmit, ATextureRecycledOntoADeadSlotDoesNotInheritTheDrainEntry)                       \
-    X(TextureEmit, ADeadRenderbuffersEntryIsRetiredWithItsSlot)                                    \
-    X(TextureEmit, ARefusedParamsRecordDoesNotAdvanceTheLatch)                                     \
-    X(TextureEmit, ADeadTexturesSamplerViewLatchIsRetiredAtItsDeath)                              \
-    X(TextureEmit, ATextureBornBeforeTheConsumerRegisteredGetsItsRecordFromItsFirstParamsPublication)
-
-#define MGL_DECLARE_PULL_SKIP(Suite, Name)                                                         \
-    TEST(Suite, Name) { GTEST_SKIP() << "compiled only under MOBILEGL_PIPE_PUSH"; }
-MGL_TEXTURE_EMIT_CLIENT_TEST_LIST(MGL_DECLARE_PULL_SKIP)
-#undef MGL_DECLARE_PULL_SKIP
-#else
 namespace {
     using GLContext = MG_State::GLState::GLContext;
     using MG_State::GLState::MipmapDirtyRegion;
@@ -280,12 +229,11 @@ namespace {
             //     resource hook has anything to fire on.
             // Without all three the family gate is FALSE and every case below would be green for
             // the wrong reason - which is what the dependency cases at the end of this file pin.
-            MG_Config::Features.PipePush |= kMGPipeSubsystemResources |
-                                            kMGPipeSubsystemTextureResources |
-                                            kMGPipeSubsystemSamplers;
-            m_previousContext = Move(MG_State::pGLContext);
+            MG_Config::Features.PipePush |=
+                kMGPipeSubsystemResources | kMGPipeSubsystemTextureResources | kMGPipeSubsystemSamplers;
+            m_previousContext = MG_State::pGLContext.Take();
             MG_State::pGLContext = MakeUnique<GLContext>();
-            MGPipeTextureEmitterInstance().ResetForTest();
+            MGPipeTextureEmitterInstance().ForgetSession();
             // AND THE APPLIER IS A PROCESS SINGLETON, so its object records outlive a case. With
             // kMGPipeWiredTextureSubsystem flipped the emitter's calls actually LAND, and a case
             // that inherited the previous one's records would assert against state it did not
@@ -297,7 +245,7 @@ namespace {
             MGPipeApplierReleaseObjectRecords();
         }
         ~TextureScope() {
-            MGPipeTextureEmitterInstance().ResetForTest();
+            MGPipeTextureEmitterInstance().ForgetSession();
             MGPipeApplierReset();
             MGPipeApplierReleaseObjectRecords();
             MG_State::pGLContext.reset();
@@ -307,7 +255,7 @@ namespace {
         TextureScope(const TextureScope&) = delete;
         TextureScope& operator=(const TextureScope&) = delete;
 
-        UniquePtr<GLContext> m_previousContext;
+        SharedPtr<GLContext> m_previousContext;
         Uint64 m_previousPush = 0;
     };
 
@@ -325,8 +273,12 @@ namespace {
         const MGPipeResourceOps* m_saved;
     };
 
-    MGPipeTextureEmitter& Textures() { return MGPipeTextureEmitterInstance(); }
-    GLContext& Ctx() { return *MG_State::pGLContext; }
+    MGPipeTextureEmitter& Textures() {
+        return MGPipeTextureEmitterInstance();
+    }
+    GLContext& Ctx() {
+        return *MG_State::pGLContext;
+    }
 
     // The APPLIER's own view of what this emitter sent. With the family's wired constant flipped
     // the calls actually land, so a case can read the record rather than the emitter's staging
@@ -340,8 +292,8 @@ namespace {
         return &record;
     }
 
-    const MGPipeResourceRecord::PendingUpload* AppliedUpload(const MGPipeResourceRecord& record,
-                                                             Uint16 target, Uint16 level) {
+    const MGPipeResourceRecord::PendingUpload* AppliedUpload(const MGPipeResourceRecord& record, Uint16 target,
+                                                             Uint16 level) {
         for (const auto& pending : record.PendingUploads) {
             if (pending.UploadTarget == target && pending.Level == level) return &pending;
         }
@@ -356,9 +308,9 @@ namespace {
         texture->SetInternalFormat(TextureInternalFormat::RGBA8);
         for (Uint level = 0; level < levels; ++level) {
             const Int extent = std::max<Int>(size >> level, 1);
-            texture->AllocateStorage(TextureUploadTarget::Texture2D, level,
-                                     MipmapInput{IntVec3{extent, extent, 1},
-                                                 static_cast<SizeT>(extent) * static_cast<SizeT>(extent) * 4});
+            texture->AllocateStorage(
+                TextureUploadTarget::Texture2D, level,
+                MipmapInput{IntVec3{extent, extent, 1}, static_cast<SizeT>(extent) * static_cast<SizeT>(extent) * 4});
         }
         return texture;
     }
@@ -382,6 +334,13 @@ TEST(TextureEmit, EveryTextureTargetMapsToItsOwnResourceTarget) {
             << "TextureTarget " << i << " maps onto the BUFFER row, which the ack predicate reads";
         EXPECT_NE(resourceTarget, static_cast<Uint32>(MGPipeResourceTarget::Renderbuffer))
             << "TextureTarget " << i << " maps onto the RENDERBUFFER row";
+        // The one deliberate fold: an external texture (GL_OES_EGL_image_external) is a 2D texture
+        // below the frontend.
+        if (target == TextureTarget::External) {
+            EXPECT_EQ(resourceTarget, static_cast<Uint32>(MGPipeResourceTarget::Tex2D));
+            seen.push_back(resourceTarget);
+            continue;
+        }
         for (const Uint32 previous : seen) {
             EXPECT_NE(previous, resourceTarget)
                 << "TextureTarget " << i << " shares its resource target with an earlier one";
@@ -418,8 +377,7 @@ TEST(TextureEmit, ABindMaskBitIsStickyAcrossARespecify) {
     Textures().NoteTextureBoundAs(handle, kMGPipeBindRenderTarget);
 
     // A storage definition REPUBLISHES the mask; it does not rebuild it.
-    texture->AllocateStorage(TextureUploadTarget::Texture2D, 0,
-                             MipmapInput{IntVec3{16, 16, 1}, 16 * 16 * 4});
+    texture->AllocateStorage(TextureUploadTarget::Texture2D, 0, MipmapInput{IntVec3{16, 16, 1}, 16 * 16 * 4});
     EXPECT_TRUE(Textures().LastDesc().Resource == handle);
     EXPECT_NE(Textures().LastDesc().BindMask & kMGPipeBindRenderTarget, 0)
         << "MGPResourceDesc::BindMask lost the RENDER_TARGET bit across a respecify";
@@ -433,8 +391,8 @@ TEST(TextureEmit, AnImageBoundTextureCarriesTheImageBindableHintForever) {
     EXPECT_EQ(Textures().LastDesc().ImageBindableHint, 0);
 
     Textures().NoteTextureBoundAs(handle, kMGPipeBindShaderImage);
-    // The next respecify carries the hint - and it is the PREVENTION half of the texture-remint
-    // stall class, so it must never go back to 0 afterwards.
+    // The next respecify carries the hint - and it is what PREVENTS the texture re-mint, so it
+    // must never go back to 0 afterwards.
     texture->AllocateStorage(TextureUploadTarget::Texture2D, 1, MipmapInput{IntVec3{4, 4, 1}, 4 * 4 * 4});
     EXPECT_EQ(Textures().LastDesc().ImageBindableHint, 1);
     texture->AllocateStorage(TextureUploadTarget::Texture2D, 2, MipmapInput{IntVec3{2, 2, 1}, 2 * 2 * 4});
@@ -482,8 +440,7 @@ TEST(TextureEmit, TheUnionBoxAndTheRegionListDescribeTheSameTexels) {
     TextureScope scope;
     const auto texture = MakeTexture2D(4, 256);
     texture->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{0, 0, 0}, IntVec3{1, 1, 1});
-    texture->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{255, 255, 0},
-                                    IntVec3{1, 1, 1});
+    texture->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{255, 255, 0}, IntVec3{1, 1, 1});
     ASSERT_EQ(Textures().DrainListSize(), 1u);
 
     Textures().DrainTextureSubData(Ctx());
@@ -499,11 +456,9 @@ TEST(TextureEmit, TheUnionBoxAndTheRegionListDescribeTheSameTexels) {
     for (const MGPSubRegion& region : regions) {
         EXPECT_GE(region.X, record.UnionBox.X) << "a rect starts left of the union box";
         EXPECT_GE(region.Y, record.UnionBox.Y) << "a rect starts above the union box";
-        EXPECT_LE(region.X + static_cast<Int32>(region.W),
-                  record.UnionBox.X + static_cast<Int32>(record.UnionBox.W))
+        EXPECT_LE(region.X + static_cast<Int32>(region.W), record.UnionBox.X + static_cast<Int32>(record.UnionBox.W))
             << "a rect ends right of the union box";
-        EXPECT_LE(region.Y + static_cast<Int32>(region.H),
-                  record.UnionBox.Y + static_cast<Int32>(record.UnionBox.H))
+        EXPECT_LE(region.Y + static_cast<Int32>(region.H), record.UnionBox.Y + static_cast<Int32>(record.UnionBox.H))
             << "a rect ends below the union box";
         loX = std::min(loX, region.X);
         loY = std::min(loY, region.Y);
@@ -520,8 +475,7 @@ TEST(TextureEmit, AScatteredUploadCarriesTheLevelShadowsStridesAndNotZero) {
     TextureScope scope;
     const auto texture = MakeTexture2D(5, 256);
     texture->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{4, 8, 0}, IntVec3{2, 2, 1});
-    texture->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{200, 220, 0},
-                                    IntVec3{2, 2, 1});
+    texture->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{200, 220, 0}, IntVec3{2, 2, 1});
     Textures().DrainTextureSubData(Ctx());
     const Vector<MGPSubRegion> regions = Textures().LastRegions();
     const auto& record = Textures().LastSubData();
@@ -533,10 +487,8 @@ TEST(TextureEmit, AScatteredUploadCarriesTheLevelShadowsStridesAndNotZero) {
     // not its own width - or the staging planner on the far side repacks the wrong bytes.
     for (const MGPSubRegion& region : regions) {
         EXPECT_EQ(region.SrcRowStride, 256u * 4u) << "SrcRowStride is not the LEVEL's row pitch";
-        EXPECT_EQ(region.SrcSliceStride, 256u * 4u * 256u)
-            << "SrcSliceStride is not the LEVEL's slice pitch";
-        const Uint64 expectedOffset =
-            static_cast<Uint64>(region.Y) * 256u * 4u + static_cast<Uint64>(region.X) * 4u;
+        EXPECT_EQ(region.SrcSliceStride, 256u * 4u * 256u) << "SrcSliceStride is not the LEVEL's slice pitch";
+        const Uint64 expectedOffset = static_cast<Uint64>(region.Y) * 256u * 4u + static_cast<Uint64>(region.X) * 4u;
         EXPECT_EQ(region.SrcOffset, expectedOffset) << "SrcOffset is not the first texel's byte offset";
     }
 }
@@ -544,8 +496,7 @@ TEST(TextureEmit, AScatteredUploadCarriesTheLevelShadowsStridesAndNotZero) {
 TEST(TextureEmit, AWholeLevelUploadCarriesZeroStrides) {
     TextureScope scope;
     const auto texture = MakeTexture2D(6, 64);
-    texture->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{0, 0, 0},
-                                    IntVec3{64, 64, 1});
+    texture->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{0, 0, 0}, IntVec3{64, 64, 1});
     Textures().DrainTextureSubData(Ctx());
     const MGPSubData record = Textures().LastSubData();
     EXPECT_EQ(record.RegionCount, 0u) << "a single whole-level rect IS the union box, not a list";
@@ -556,17 +507,16 @@ TEST(TextureEmit, AWholeLevelUploadCarriesZeroStrides) {
     EXPECT_EQ(record.SourceIsVerbatimLevelShadow, 1)
         << "the client always declares the level shadow; the server clears it when it converts";
     EXPECT_EQ(record.Blob.Seg, kMGHostSpanSegNone);
-    EXPECT_EQ(record.Blob.Size, 0u) << "a monolith record does not declare its blob";
+    EXPECT_EQ(record.Blob.Size, 64u * 64u * 4u)
+        << "the record declares its blob on every arm since P13 W6 (the record arm reads it)";
     EXPECT_NE(record.Blob.Offset, 0u) << "Blob.Offset is the level shadow's address in monolith";
     EXPECT_EQ(Textures().SubDataPieceCount(), 1u)
         << "a level that fits one record is exactly one piece (fix A2's counter), so the "
            "whole-level shape stays what it always was";
     // The upload target rides in the record's Target byte beside the resource target, which is
     // the only place a cube face could ever be carried.
-    EXPECT_EQ(MGPipeSubDataResourceTargetOf(record.Target),
-              static_cast<Uint8>(MGPipeResourceTarget::Tex2D));
-    EXPECT_EQ(MGPipeSubDataUploadTargetOf(record.Target),
-              static_cast<Uint8>(TextureUploadTarget::Texture2D));
+    EXPECT_EQ(MGPipeSubDataResourceTargetOf(record.Target), static_cast<Uint8>(MGPipeResourceTarget::Tex2D));
+    EXPECT_EQ(MGPipeSubDataUploadTargetOf(record.Target), static_cast<Uint8>(TextureUploadTarget::Texture2D));
     // And the whole-level builder really does say TIGHTLY PACKED.
     const MGPipeLevelPitch pitch = MGPipeLevelPitchOf(IntVec3{64, 64, 1}, 64 * 64 * 4);
     const MGPSubRegion whole = MGPipeBuildSubRegion(record.UnionBox, IntVec3{64, 64, 1}, pitch);
@@ -575,27 +525,85 @@ TEST(TextureEmit, AWholeLevelUploadCarriesZeroStrides) {
     EXPECT_EQ(whole.SrcOffset, 0u);
 }
 
-TEST(TextureEmit, MoreThanKMaxDirtyRectsCollapsesToTheBoxWithRegionCountZero) {
+// P11 M2 (dev 9524c688): THE REGIONS ARE THE EXACT FOOTPRINT, NOT THE STORAGE'S RECT LIST. This
+// case used to pin the list - "more writes than kMaxDirtyRects collapse to the box, RegionCount 0"
+// - and that collapse is the shape that put the stale shadow over GPU-written texels on the far
+// side. Far more overlapping writes than the list keeps: the storage's footprint is the oracle,
+// read BEFORE the drain clears the level, and every box of it must cross, in order, with nothing
+// invented and nothing truncated.
+TEST(TextureEmit, MoreWritesThanTheRectListKeepsCrossAsTheExactFootprint) {
     TextureScope scope;
     const auto texture = MakeTexture2D(7, 128);
-    // Far more writes than the rect cap. The storage MERGES rather than truncates - a dropped
-    // rect is a dropped write - and degrades toward the union box; what the emitter must never
-    // do is invent or truncate. So the storage's own answer is the oracle, read BEFORE the drain
-    // clears the level, and 0 means "the union box is the whole story".
     for (Int i = 0; i < 4 * static_cast<Int>(MipmapStorage::kMaxDirtyRects); ++i) {
         const Int x = (i * 7) % 120;
         const Int y = (i * 11) % 120;
-        texture->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{x, y, 0},
-                                        IntVec3{2, 2, 1});
+        texture->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{x, y, 0}, IntVec3{2, 2, 1});
     }
+    Vector<MipmapDirtyRegion> oracle;
+    texture->GetStorageDirtyFootprint(TextureUploadTarget::Texture2D, 0, oracle);
+    ASSERT_GT(oracle.size(), MipmapStorage::kMaxDirtyRects)
+        << "the writes must outgrow the rect list, or this case pins nothing the list did not";
+    ASSERT_LE(oracle.size(), static_cast<SizeT>(kMGPipeMaxPendingUploadRegions));
+    Textures().DrainTextureSubData(Ctx());
+    ASSERT_EQ(Textures().LastSubData().RegionCount, static_cast<Uint32>(oracle.size()))
+        << "the emitted region count is not the storage's footprint";
+    const Vector<MGPSubRegion> regions = Textures().LastRegions();
+    ASSERT_EQ(regions.size(), oracle.size());
+    for (SizeT i = 0; i < oracle.size(); ++i) {
+        const MGPBox box = MGPipeBoxOfDirtyRegion(oracle[i]);
+        EXPECT_TRUE(regions[i].X == box.X && regions[i].Y == box.Y && regions[i].Z == box.Z && regions[i].W == box.W &&
+                    regions[i].H == box.H && regions[i].D == box.D)
+            << "region " << i << " is not footprint box " << i;
+    }
+}
+
+// P11 M2: THE NAME IS P4a's AND IT STAYS TRUE, ONE LEVEL UP. The case it named - more writes than
+// the rect list keeps - now crosses as the exact footprint (the case above). What still collapses
+// is a footprint larger than one record may carry (kMGPipeMaxPendingUploadRegions): the emitter
+// falls back to the storage's rect list, which covers the writes - so, as before, the storage's own
+// answer is the oracle, read BEFORE the drain clears the level, and 0 means "the union box is the
+// whole story". 16,384 one-texel writes two texels apart are that many disjoint boxes.
+TEST(TextureEmit, MoreThanKMaxDirtyRectsCollapsesToTheBoxWithRegionCountZero) {
+    TextureScope scope;
+    const auto texture = MakeTexture2D(91, 256);
+    for (Int y = 0; y < 256; y += 2) {
+        for (Int x = 0; x < 256; x += 2) {
+            texture->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{x, y, 0}, IntVec3{1, 1, 1});
+        }
+    }
+    Vector<MipmapDirtyRegion> footprint;
+    texture->GetStorageDirtyFootprint(TextureUploadTarget::Texture2D, 0, footprint);
+    ASSERT_GT(footprint.size(), static_cast<SizeT>(kMGPipeMaxPendingUploadRegions))
+        << "the writes must outgrow one record, or this case pins the footprint path instead";
     MipmapDirtyRegion oracle[MipmapStorage::kMaxDirtyRects];
-    const SizeT oracleCount = texture->GetStorageDirtyRects(TextureUploadTarget::Texture2D, 0, oracle,
-                                                            MipmapStorage::kMaxDirtyRects);
+    const SizeT oracleCount =
+        texture->GetStorageDirtyRects(TextureUploadTarget::Texture2D, 0, oracle, MipmapStorage::kMaxDirtyRects);
     EXPECT_LE(oracleCount, MipmapStorage::kMaxDirtyRects);
     Textures().DrainTextureSubData(Ctx());
     EXPECT_EQ(Textures().LastSubData().RegionCount, static_cast<Uint32>(oracleCount))
         << "the emitted region count is not the storage's own answer";
     EXPECT_EQ(Textures().LastRegions().size(), oracleCount);
+}
+
+// P11 M2: A SINGLE PARTIAL BOX CARRIES ITSELF AS ONE REGION. "0 regions" is the whole-level
+// spelling only, so the applier's accumulation - which makes an entry box-only the moment one
+// contribution carries no list - cannot widen two exact contributions into their union box.
+TEST(TextureEmit, ASinglePartialWriteCarriesItsBoxAsOneRegion) {
+    TextureScope scope;
+    const auto texture = MakeTexture2D(90, 64);
+    texture->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{3, 5, 0}, IntVec3{4, 2, 1});
+    Textures().DrainTextureSubData(Ctx());
+    const MGPSubData record = Textures().LastSubData();
+    ASSERT_EQ(record.RegionCount, 1u);
+    const Vector<MGPSubRegion> regions = Textures().LastRegions();
+    ASSERT_EQ(regions.size(), 1u);
+    EXPECT_EQ(regions[0].X, 3);
+    EXPECT_EQ(regions[0].Y, 5);
+    EXPECT_EQ(regions[0].W, 4u);
+    EXPECT_EQ(regions[0].H, 2u);
+    EXPECT_EQ(record.UnionBox.X, 3);
+    EXPECT_EQ(record.UnionBox.W, 4u);
+    EXPECT_EQ(regions[0].SrcRowStride, 64u * 4u) << "a partial box carries the level's pitch";
 }
 
 // ==================== fix A2: the stage-chunk slab split ====================
@@ -617,15 +625,13 @@ TEST(TextureEmit, MoreThanKMaxDirtyRectsCollapsesToTheBoxWithRegionCountZero) {
 //   * EACH PIECE CARRIES AT LEAST ONE REGION, with the LEVEL's pitches - RegionCount == 0 is the
 //     whole-level spelling, so a piece with an empty tail would be read as one.
 TEST(TextureEmit, ALevelTooLargeForTheStageChunkIsCutIntoSlabs) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no emitter in this build";
-#elif !MOBILEGL_BUILD_DISAGGREGATED
+#if !MOBILEGL_BUILD_DISAGGREGATED
     GTEST_SKIP() << "there is no stage segment to size a content chunk against without the "
                     "transport built in";
 #else
     EXPECT_EQ(MGPipeTextureStageChunkBytes(), 0u)
         << "a unit process has no ClientSession, so the drain must keep the whole-level record";
-    // SessionRings.h:89's default segment, and the cap is a quarter of it - the number the
+    // SessionRings.h's default SessionSegmentSizes::StageBytes, and the cap is a quarter of it - the number the
     // emitter really passes to the walk.
     const SizeT cap = MG_Remote::Client::MGPipeStageChunkBytesFor(32ull * 1024ull * 1024ull);
     ASSERT_EQ(cap, static_cast<SizeT>(8ull * 1024ull * 1024ull));
@@ -634,28 +640,23 @@ TEST(TextureEmit, ALevelTooLargeForTheStageChunkIsCutIntoSlabs) {
     // exactly once, in order, each within the cap and each exactly its own box's byte extent.
     const auto cut = [&](const IntVec3& levelSize, Uint64 levelBytes, SizeT chunk) {
         std::vector<MGPipeTextureSlab> slabs;
-        const MGPipeLevelPitch pitch =
-            MGPipeLevelPitchOf(levelSize, static_cast<SizeT>(levelBytes));
+        const MGPipeLevelPitch pitch = MGPipeLevelPitchOf(levelSize, static_cast<SizeT>(levelBytes));
         EXPECT_TRUE(MGPipeForEachTextureSlab(levelSize, pitch, levelBytes, chunk,
-                                             [&](const MGPipeTextureSlab& slab) {
-                                                 slabs.push_back(slab);
-                                             }));
-        EXPECT_GE(slabs.size(), 2u) << "a level of " << levelBytes << " bytes was not cut at a "
-                                    << chunk << " byte cap";
+                                             [&](const MGPipeTextureSlab& slab) { slabs.push_back(slab); }));
+        EXPECT_GE(slabs.size(), 2u) << "a level of " << levelBytes << " bytes was not cut at a " << chunk
+                                    << " byte cap";
         Uint64 expectedOffset = 0;
         Uint64 covered = 0;
         for (const MGPipeTextureSlab& slab : slabs) {
             EXPECT_GT(slab.RunBytes, 0u);
             EXPECT_LE(slab.RunBytes, static_cast<Uint64>(chunk)) << "a piece is bigger than the cap";
-            EXPECT_EQ(slab.RunOffset, expectedOffset)
-                << "the pieces are not contiguous and ascending";
+            EXPECT_EQ(slab.RunOffset, expectedOffset) << "the pieces are not contiguous and ascending";
             expectedOffset += slab.RunBytes;
             covered += slab.RunBytes;
             const Uint64 boxBytes = static_cast<Uint64>(slab.Box.D - 1) * pitch.SliceStride +
                                     static_cast<Uint64>(slab.Box.H - 1) * pitch.RowStride +
                                     static_cast<Uint64>(slab.Box.W) * pitch.BytesPerTexel;
-            EXPECT_EQ(boxBytes, slab.RunBytes)
-                << "the box does not describe the run, so the far side cannot place it";
+            EXPECT_EQ(boxBytes, slab.RunBytes) << "the box does not describe the run, so the far side cannot place it";
         }
         EXPECT_EQ(covered, levelBytes) << "the pieces do not cover the level exactly once";
         return slabs;
@@ -721,15 +722,11 @@ TEST(TextureEmit, ALevelTooLargeForTheStageChunkIsCutIntoSlabs) {
     // split existed: no cap at all, a pitch that does not tile the level's bytes exactly, and a cap
     // below one texel.
     std::vector<MGPipeTextureSlab> refusals;
-    const auto refuses = [&](const IntVec3& levelSize, const MGPipeLevelPitch& pitch,
-                             Uint64 levelBytes, SizeT chunk) {
+    const auto refuses = [&](const IntVec3& levelSize, const MGPipeLevelPitch& pitch, Uint64 levelBytes, SizeT chunk) {
         return !MGPipeForEachTextureSlab(levelSize, pitch, levelBytes, chunk,
-                                         [&](const MGPipeTextureSlab& slab) {
-                                             refusals.push_back(slab);
-                                         });
+                                         [&](const MGPipeTextureSlab& slab) { refusals.push_back(slab); });
     };
-    const MGPipeLevelPitch volumePitch =
-        MGPipeLevelPitchOf(volume, static_cast<SizeT>(volumeBytes));
+    const MGPipeLevelPitch volumePitch = MGPipeLevelPitchOf(volume, static_cast<SizeT>(volumeBytes));
     const MGPipeLevelPitch linePitch = MGPipeLevelPitchOf(line, static_cast<SizeT>(lineBytes));
     EXPECT_TRUE(refuses(volume, volumePitch, volumeBytes, 0));
     EXPECT_TRUE(refuses(volume, volumePitch, volumeBytes + 1, cap))
@@ -741,11 +738,11 @@ TEST(TextureEmit, ALevelTooLargeForTheStageChunkIsCutIntoSlabs) {
     // the piece's own run (MGPipeTypes.h: SrcOffset is "into the blob") and the LEVEL's pitches
     // kept. A slab the dirty set does not reach still carries its own box as ONE region.
     const MGPBox dirty[5] = {
-        {0, 0, 0, 512, 128, 1},    // the whole first slice, inside slab 0
-        {0, 0, 4, 64, 64, 1},      // a small rect in the middle of slab 0
-        {10, 20, 8, 64, 64, 2},    // a rect spanning the first two slices of slab 1
-        {460, 100, 7, 64, 64, 3},  // clipped on X, Y and the slab-0/slab-1 boundary
-        {0, 0, 32, 512, 128, 1},   // the last slice, inside slab 4
+        {0, 0, 0, 512, 128, 1},   // the whole first slice, inside slab 0
+        {0, 0, 4, 64, 64, 1},     // a small rect in the middle of slab 0
+        {10, 20, 8, 64, 64, 2},   // a rect spanning the first two slices of slab 1
+        {460, 100, 7, 64, 64, 3}, // clipped on X, Y and the slab-0/slab-1 boundary
+        {0, 0, 32, 512, 128, 1},  // the last slice, inside slab 4
     };
     SizeT regionCounts[5] = {0, 0, 0, 0, 0};
     for (SizeT i = 0; i < volumeSlabs.size(); ++i) {
@@ -758,21 +755,17 @@ TEST(TextureEmit, ALevelTooLargeForTheStageChunkIsCutIntoSlabs) {
             const MGPSubRegion& region = regions[r];
             EXPECT_EQ(region.SrcRowStride, volumePitch.RowStride);
             EXPECT_EQ(region.SrcSliceStride, volumePitch.SliceStride);
-            EXPECT_EQ(region.SrcOffset,
-                      static_cast<Uint64>(region.Z - slab.Box.Z) * volumePitch.SliceStride +
-                          static_cast<Uint64>(region.Y - slab.Box.Y) * volumePitch.RowStride +
-                          static_cast<Uint64>(region.X - slab.Box.X) * volumePitch.BytesPerTexel)
+            EXPECT_EQ(region.SrcOffset, static_cast<Uint64>(region.Z - slab.Box.Z) * volumePitch.SliceStride +
+                                            static_cast<Uint64>(region.Y - slab.Box.Y) * volumePitch.RowStride +
+                                            static_cast<Uint64>(region.X - slab.Box.X) * volumePitch.BytesPerTexel)
                 << "SrcOffset is not relative to the piece's own run";
             EXPECT_GE(region.X, slab.Box.X);
             EXPECT_GE(region.Y, slab.Box.Y);
             EXPECT_GE(region.Z, slab.Box.Z);
-            EXPECT_LE(region.X + static_cast<Int32>(region.W),
-                      slab.Box.X + static_cast<Int32>(slab.Box.W))
+            EXPECT_LE(region.X + static_cast<Int32>(region.W), slab.Box.X + static_cast<Int32>(slab.Box.W))
                 << "a clipped rect reaches outside the piece's box";
-            EXPECT_LE(region.Y + static_cast<Int32>(region.H),
-                      slab.Box.Y + static_cast<Int32>(slab.Box.H));
-            EXPECT_LE(region.Z + static_cast<Int32>(region.D),
-                      slab.Box.Z + static_cast<Int32>(slab.Box.D));
+            EXPECT_LE(region.Y + static_cast<Int32>(region.H), slab.Box.Y + static_cast<Int32>(slab.Box.H));
+            EXPECT_LE(region.Z + static_cast<Int32>(region.D), slab.Box.Z + static_cast<Int32>(slab.Box.D));
         }
     }
     // Slab 0 sees three rects (one of them clipped at its own z end), slab 1 two, slabs 2 and 3
@@ -805,10 +798,9 @@ TEST(TextureEmit, ALevelTooLargeForTheStageChunkIsCutIntoSlabs) {
             EXPECT_EQ(regions[i].H, 28u);
             EXPECT_EQ(regions[i].Z, 7);
             EXPECT_EQ(regions[i].D, 1u);
-            EXPECT_EQ(regions[i].SrcOffset,
-                      static_cast<Uint64>(7) * volumePitch.SliceStride +
-                          static_cast<Uint64>(100) * volumePitch.RowStride +
-                          static_cast<Uint64>(460) * volumePitch.BytesPerTexel);
+            EXPECT_EQ(regions[i].SrcOffset, static_cast<Uint64>(7) * volumePitch.SliceStride +
+                                                static_cast<Uint64>(100) * volumePitch.RowStride +
+                                                static_cast<Uint64>(460) * volumePitch.BytesPerTexel);
         }
     }
     EXPECT_TRUE(sawClippedRect) << "a rect wider than the level was not clipped to the piece";
@@ -827,8 +819,7 @@ TEST(TextureEmit, AnUploadThroughAViewKeysOnTheStorageOwner) {
     ASSERT_FALSE(ownerHandle == viewHandle);
     // ViewOf names the storage owner, and ONE HOP always reaches storage.
     EXPECT_TRUE(Textures().LastDesc().Resource == viewHandle);
-    EXPECT_TRUE(Textures().LastDesc().ViewOf == ownerHandle)
-        << "the view's descriptor does not name its storage owner";
+    EXPECT_TRUE(Textures().LastDesc().ViewOf == ownerHandle) << "the view's descriptor does not name its storage owner";
 
     // An upload through the VIEW: TextureObjectView forwards the mark to the OWNER's method
     // after remapping the level, so the drain list holds exactly one entry and it is the
@@ -848,10 +839,8 @@ TEST(TextureEmit, EveryTexturesParamsNameItsBuiltinSamplerCso) {
     TextureScope scope;
     const auto texture = MakeTexture2D(10, 8);
     const MGPipeHandle handle = Textures().FindTexture(*texture);
-    texture->SetSwizzleParamRGBA(Vec4<TextureSwizzleParam>{TextureSwizzleParam::Alpha,
-                                                           TextureSwizzleParam::Blue,
-                                                           TextureSwizzleParam::Green,
-                                                           TextureSwizzleParam::Red});
+    texture->SetSwizzleParamRGBA(Vec4<TextureSwizzleParam>{TextureSwizzleParam::Alpha, TextureSwizzleParam::Blue,
+                                                           TextureSwizzleParam::Green, TextureSwizzleParam::Red});
     const MGPTextureParams params = Textures().LastParams();
     EXPECT_TRUE(params.Res == handle);
     // kMGPipeNullHandle is ILLEGAL here: every texture object owns a sampler object, so a null
@@ -869,8 +858,8 @@ TEST(TextureEmit, EveryTexturesParamsNameItsBuiltinSamplerCso) {
     EXPECT_GE(MGPipeSamplerCsoCacheInstance().RefCountOf(params.BuiltinSampler), 1u)
         << "the texture holds no reference on its built-in sampler, so an LRU eviction could take "
            "the handle out from under a standing set_texture_params record";
-    EXPECT_TRUE(MGPipeHandleIsNull(MGPipeSlots().FindByLifetimeId(
-        MGPipeKind::SamplerCso, texture->GetSamplerObject()->GetLifetimeId())))
+    EXPECT_TRUE(MGPipeHandleIsNull(
+        MGPipeSlots().FindByLifetimeId(MGPipeKind::SamplerCso, texture->GetSamplerObject()->GetLifetimeId())))
         << "a SamplerCso slot was minted against the SamplerObject's lifetime id; the cache "
            "deliberately allocates without one, so ~SamplerObject frees nothing for this kind";
     EXPECT_EQ(params.Swizzle[0], static_cast<Uint8>(TextureSwizzleParam::Alpha));
@@ -1023,18 +1012,15 @@ TEST(TextureEmit, TheApplierStoresTheRegionListTheEmitterBuiltAndNotAnEmptyOne) 
 
     const MGPipeResourceRecord* stored = AppliedTexture(handle);
     ASSERT_NE(stored, nullptr);
-    const MGPipeResourceRecord::PendingUpload* pending =
-        AppliedUpload(*stored, Textures().LastSubData().Target, 0);
+    const MGPipeResourceRecord::PendingUpload* pending = AppliedUpload(*stored, Textures().LastSubData().Target, 0);
     ASSERT_NE(pending, nullptr) << "the applier accumulated no pending upload for the level";
-    ASSERT_EQ(pending->Regions.size(), emitted.size())
-        << "the applier's stored region count is not the emitted one";
+    ASSERT_EQ(pending->Regions.size(), emitted.size()) << "the applier's stored region count is not the emitted one";
     for (SizeT i = 0; i < pending->Regions.size(); ++i) {
         EXPECT_EQ(pending->Regions[i].X, emitted[i].X) << "MGPSubRegion::X at region " << i;
         EXPECT_EQ(pending->Regions[i].Y, emitted[i].Y) << "MGPSubRegion::Y at region " << i;
         EXPECT_EQ(pending->Regions[i].W, emitted[i].W) << "MGPSubRegion::W at region " << i;
         EXPECT_EQ(pending->Regions[i].H, emitted[i].H) << "MGPSubRegion::H at region " << i;
-        EXPECT_EQ(pending->Regions[i].SrcOffset, emitted[i].SrcOffset)
-            << "MGPSubRegion::SrcOffset at region " << i;
+        EXPECT_EQ(pending->Regions[i].SrcOffset, emitted[i].SrcOffset) << "MGPSubRegion::SrcOffset at region " << i;
         EXPECT_EQ(pending->Regions[i].SrcRowStride, emitted[i].SrcRowStride)
             << "MGPSubRegion::SrcRowStride at region " << i;
         EXPECT_EQ(pending->Regions[i].SrcSliceStride, emitted[i].SrcSliceStride)
@@ -1112,8 +1098,7 @@ TEST(TextureEmit, WithNoBackendConsumerTheFamilyGateIsFalseAndNothingReachesTheA
 
         // All four families, because all four ride the one signal (D-D1: a texture and a
         // renderbuffer ARE resource rows, and the other three name texture handles).
-        EXPECT_FALSE(
-            MGPipeP4aFamilyEmits(kMGPipeSubsystemTextureResources, kMGPipeWiredTextureSubsystem));
+        EXPECT_FALSE(MGPipeP4aFamilyEmits(kMGPipeSubsystemTextureResources, kMGPipeWiredTextureSubsystem));
         EXPECT_FALSE(MGPipeP4aFamilyEmits(kMGPipeSubsystemFramebuffer, kMGPipeSubsystemFramebuffer));
         EXPECT_FALSE(MGPipeP4aFamilyEmits(kMGPipeSubsystemSamplers, kMGPipeSubsystemSamplers));
         EXPECT_FALSE(MGPipeP4aFamilyEmits(kMGPipeSubsystemPrograms, kMGPipeSubsystemPrograms));
@@ -1140,8 +1125,7 @@ TEST(TextureEmit, WithNoBackendConsumerTheFamilyGateIsFalseAndNothingReachesTheA
         EXPECT_EQ(Textures().RespecifyCount(), 0u);
         EXPECT_TRUE(MGPipeApplier().TextureResources.empty());
 
-        texture->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{0, 0, 0},
-                                        IntVec3{8, 8, 1});
+        texture->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{0, 0, 0}, IntVec3{8, 8, 1});
         EXPECT_EQ(Textures().DrainListSize(), 0u) << "a level was queued for a drain that has no consumer";
         EXPECT_EQ(Textures().SubDataCount(), 0u);
         // THE ONE THAT MATTERED. The frontend's flag is what Magma's legacy path uploads from,
@@ -1162,8 +1146,7 @@ TEST(TextureEmit, WithNoBackendConsumerTheFamilyGateIsFalseAndNothingReachesTheA
     ASSERT_FALSE(MGPipeHandleIsNull(live));
     EXPECT_TRUE(MGPipeHandleIsPublished(MGPipeKind::Texture, live));
     EXPECT_GT(Textures().CreateCount(), 0u);
-    consumed->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{0, 0, 0},
-                                     IntVec3{8, 8, 1});
+    consumed->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{0, 0, 0}, IntVec3{8, 8, 1});
     EXPECT_EQ(Textures().DrainListSize(), 1u);
     Textures().DrainTextureSubData(Ctx());
     EXPECT_EQ(Textures().SubDataCount(), 1u);
@@ -1209,8 +1192,7 @@ TEST(TextureEmit, WithTheSamplerBitClearTheTextureFamilyGateIsFalseAndNothingRea
     EXPECT_EQ(Textures().RespecifyCount(), 0u);
     EXPECT_TRUE(MGPipeApplier().TextureResources.empty());
 
-    texture->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{0, 0, 0},
-                                    IntVec3{8, 8, 1});
+    texture->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{0, 0, 0}, IntVec3{8, 8, 1});
     EXPECT_EQ(Textures().DrainListSize(), 0u);
     Textures().DrainTextureSubData(Ctx());
     EXPECT_EQ(Textures().SubDataCount(), 0u);
@@ -1230,8 +1212,7 @@ TEST(TextureEmit, WithTheSamplerBitClearTheTextureFamilyGateIsFalseAndNothingRea
     const MGPipeHandle liveHandle = Textures().FindTexture(*live);
     ASSERT_FALSE(MGPipeHandleIsNull(liveHandle));
     EXPECT_TRUE(MGPipeHandleIsPublished(MGPipeKind::Texture, liveHandle));
-    live->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{0, 0, 0},
-                                 IntVec3{8, 8, 1});
+    live->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{0, 0, 0}, IntVec3{8, 8, 1});
     EXPECT_EQ(Textures().DrainListSize(), 1u);
     Textures().DrainTextureSubData(Ctx());
     EXPECT_EQ(Textures().SubDataCount(), 1u);
@@ -1259,8 +1240,7 @@ TEST(TextureEmit, WithTheBufferResourceBitClearTheTextureFamilyGateIsFalseAndNot
     EXPECT_EQ(Textures().RespecifyCount(), 0u);
     EXPECT_TRUE(MGPipeApplier().TextureResources.empty());
 
-    texture->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{0, 0, 0},
-                                    IntVec3{8, 8, 1});
+    texture->MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, IntVec3{0, 0, 0}, IntVec3{8, 8, 1});
     EXPECT_EQ(Textures().DrainListSize(), 0u);
     Textures().DrainTextureSubData(Ctx());
     EXPECT_EQ(Textures().SubDataCount(), 0u);
@@ -1284,9 +1264,8 @@ TEST(TextureEmit, WithTheBufferResourceBitClearTheTextureFamilyGateIsFalseAndNot
 TEST(TextureEmit, EveryDKTwoDependencyRowGatesItsOwnFamilyAndTheMirrorPairsStayLive) {
     TextureScope scope;
     const auto emits = [](Uint64 family) { return MGPipeP4aFamilyEmits(family, family); };
-    const Uint64 kAll = kMGPipeSubsystemResources | kMGPipeSubsystemFramebuffer |
-                        kMGPipeSubsystemTextureResources | kMGPipeSubsystemSamplers |
-                        kMGPipeSubsystemPrograms;
+    const Uint64 kAll = kMGPipeSubsystemResources | kMGPipeSubsystemFramebuffer | kMGPipeSubsystemTextureResources |
+                        kMGPipeSubsystemSamplers | kMGPipeSubsystemPrograms;
 
     // ---- every dependency satisfied: all four families live ----
     MG_Config::Features.PipePush = kAll;
@@ -1321,7 +1300,7 @@ TEST(TextureEmit, EveryDKTwoDependencyRowGatesItsOwnFamilyAndTheMirrorPairsStayL
     EXPECT_TRUE(emits(kMGPipeSubsystemPrograms));
 
     // ---- THE MIRROR PAIRS, said out loud: an unreachable branch that says something different
-    //      is how the reachable one drifts (Managers.cpp:2377-2381's own words) ----
+    //      is how the reachable one drifts (words Managers.cpp's arm resolvers once used) ----
     // bits 10 + 11 without bit 9: FINE, and it is the 0xdff arm.
     MG_Config::Features.PipePush = kAll & ~kMGPipeSubsystemFramebuffer;
     EXPECT_TRUE(emits(kMGPipeSubsystemTextureResources));
@@ -1348,7 +1327,7 @@ TEST(TextureEmit, EveryDKTwoDependencyRowGatesItsOwnFamilyAndTheMirrorPairsStayL
 // THE CANONICAL ORDER FOR THE TEXTURES THE HINT WAS WRITTEN FOR: glTexStorage2D, then
 // glBindImageTexture. An IMMUTABLE texture has no further respecify - that is what immutable
 // means - so before this the applier's record kept ImageBindableHint = 0 for ever and the
-// PREVENTION half of the texture-remint stall class was a no-op for exactly its own target.
+// texture re-mint PREVENTION was a no-op for exactly its own target.
 TEST(TextureEmit, AnImmutableTexturesImageBindableHintReachesTheApplierAfterItsAllocation) {
     TextureScope scope;
     const auto texture = MakeTexture2D(18, 32);
@@ -1406,8 +1385,7 @@ TEST(TextureEmit, ALodWriteOnTheBuiltinSamplerRepublishesTheParams) {
 
     // NOTHING MOVED: the version-first skip reads both counters and emits nothing.
     MG_Pipe::MGPipeEmitTextureParams(*texture);
-    EXPECT_EQ(Textures().ParamCount(), paramsBefore)
-        << "an unchanged texture re-emitted its parameters";
+    EXPECT_EQ(Textures().ParamCount(), paramsBefore) << "an unchanged texture re-emitted its parameters";
 
     // A WRITE THAT ONLY THE SAMPLER OBJECT SEES.
     const Uint16 textureVersionBefore = texture->GetTextureParamsVersion();
@@ -1519,8 +1497,7 @@ TEST(TextureEmit, ALevelMarkedCleanIsCollectedAtTheNextDrain) {
     EXPECT_EQ(Textures().DrainListSize(), 1u) << "the entry is collected at the drain, not here";
     const Uint64 emissionsBefore = Textures().SubDataCount();
     Textures().DrainTextureSubData(Ctx());
-    EXPECT_EQ(Textures().SubDataCount(), emissionsBefore)
-        << "a level that is no longer dirty was uploaded anyway";
+    EXPECT_EQ(Textures().SubDataCount(), emissionsBefore) << "a level that is no longer dirty was uploaded anyway";
     EXPECT_EQ(Textures().DrainListSize(), 0u) << "the clean level was never collected";
 
     // And the key really was dropped from the per-slot list, so a later write re-appends.
@@ -1564,7 +1541,8 @@ TEST(TextureEmit, ALevelDefinedAfterAnEmittedButUnconsumedUploadKeepsThatUpload)
     EXPECT_TRUE(levelZeroPending)
         << "defining level 1 dropped level 0's accepted-but-unconsumed pending upload (PendingUploads.size()="
         << record->PendingUploads.size() << ") while level 0's client dirty flag is "
-        << (texture->IsStorageDirty(TextureUploadTarget::Texture2D, 0) ? "set" : "CLEAR - the texels are owed by nobody");
+        << (texture->IsStorageDirty(TextureUploadTarget::Texture2D, 0) ? "set"
+                                                                       : "CLEAR - the texels are owed by nobody");
     // And after the next drain both levels stand in the set.
     Textures().DrainTextureSubData(Ctx());
     record = AppliedTexture(handle);
@@ -1826,7 +1804,91 @@ TEST(TextureEmit, ATextureBornBeforeTheConsumerRegisteredGetsItsRecordFromItsFir
     EXPECT_EQ(Textures().RefusedParamCount(), 0u);
 }
 
-#endif // MOBILEGL_PIPE_PUSH
+// ============================ P14: textures of two share groups ============================
+//
+// THE SHAPE BEHIND A SERVED APPLICATION's BLACK TEXTURES. Two non-shared contexts each give a
+// texture the same sampler parameters. The server files texture and sampler-CSO records per
+// share group, while the client's sampler CSO cache is one per process - so the second texture's
+// set_texture_params named a built-in sampler handle that only the FIRST group's applier had a
+// record for. Magma sampled that texture with default parameters and Espryt declined the push,
+// leaving the driver's incomplete-texture default. Red without the per-group re-issue in
+// MGPipeSamplerCsoCache::AcquireCanonical.
+namespace {
+    thread_local Uint64 t_pairSession = 0;
+    thread_local Uint64 t_pairContext = 0;
+
+    Bool PairKeyResolver(MGPipeApplierKey* outKey) {
+        if (t_pairSession == 0) return false;
+        outKey->SessionKey = t_pairSession;
+        outKey->ContextToken = t_pairContext;
+        return true;
+    }
+
+    // Two contexts of one served session in two share groups, made current in turn on both halves
+    // a served client keeps in step: the frontend's GL state and the server's bound context
+    // (GLStreamScope rebinds the session before a GL entry point writes).
+    struct ShareGroupPair {
+        static constexpr Uint64 kSession = 0x5A3E7E50C0000000ull;
+        ShareGroupPair() : m_previous(MG_State::pGLContext) {
+            for (Uint64 i = 0; i < 2; ++i) {
+                m_contexts[i] = MakeShared<GLContext>(MakeShared<MG_State::GLState::ShareGroupState>(0x61 + i));
+                MGPipeApplierRegisterContext(kSession, i + 1, 0x61 + i);
+            }
+            MGPipeSetApplierKeyResolver(&PairKeyResolver);
+        }
+        ~ShareGroupPair() {
+            t_pairSession = 0;
+            t_pairContext = 0;
+            MGPipeSetApplierKeyResolver(nullptr);
+            MGPipeApplierReleaseSession(kSession);
+            MG_State::pGLContext = m_previous;
+        }
+        ShareGroupPair(const ShareGroupPair&) = delete;
+        ShareGroupPair& operator=(const ShareGroupPair&) = delete;
+
+        void MakeCurrent(Uint32 index) {
+            MG_State::pGLContext = m_contexts[index];
+            t_pairSession = kSession;
+            t_pairContext = index + 1;
+        }
+
+        SharedPtr<GLContext> m_previous;
+        SharedPtr<GLContext> m_contexts[2];
+    };
+} // namespace
+
+TEST(TextureEmit, ATextureInASecondShareGroupNamesABuiltinSamplerItsOwnGroupHolds) {
+    TextureScope scope;
+    ShareGroupPair groups;
+    const auto makeCurrent = [&](Uint32 index) { groups.MakeCurrent(index); };
+
+    makeCurrent(0);
+    auto first = MakeTexture2D(301, 8);
+    first->GetSamplerObject()->SetLodBias(1.25f);
+    MG_Pipe::MGPipeEmitTextureParams(*first);
+
+    makeCurrent(1);
+    auto second = MakeTexture2D(302, 8);
+    second->GetSamplerObject()->SetLodBias(1.25f);
+    MG_Pipe::MGPipeEmitTextureParams(*second);
+
+    const MGPipeResourceRecord* record = AppliedTexture(Textures().FindTexture(*second));
+    ASSERT_NE(record, nullptr) << "the second group holds no record for its own texture";
+    const MGPipeHandle sampler = record->Params.BuiltinSampler;
+    const auto& samplers = MGPipeApplier().SamplerCsos;
+    ASSERT_FALSE(MGPipeHandleIsNull(sampler));
+    ASSERT_LT(sampler.Slot, samplers.size()) << "the texture names built-in sampler {" << sampler.Slot << ", "
+                                             << sampler.Gen << "}, which its share group's applier was never sent";
+    EXPECT_TRUE(samplers[sampler.Slot].Live && samplers[sampler.Slot].Gen == sampler.Gen)
+        << "the texture names built-in sampler {" << sampler.Slot << ", " << sampler.Gen
+        << "}, which its share group's applier was never sent";
+    EXPECT_EQ(samplers[sampler.Slot].Params.lodBias, 1.25f);
+
+    // Each texture dies in its own group, where its record is.
+    second.reset();
+    makeCurrent(0);
+    first.reset();
+}
 
 // =========================================================================================
 // The APPLIER's half of the texture family (the wire commits'): set_texture_params on the
@@ -1836,7 +1898,6 @@ TEST(TextureEmit, ATextureBornBeforeTheConsumerRegisteredGetsItsRecordFromItsFir
 // is the client package's and lands beside these.
 // =========================================================================================
 
-#if MOBILEGL_PIPE_PUSH
 namespace {
     constexpr Uint16 kTex2D = static_cast<Uint16>(MGPipeResourceTarget::Tex2D);
 
@@ -1901,16 +1962,12 @@ namespace {
         return MGPipeApplier().TextureResources[slot];
     }
 } // namespace
-#endif
 
 // set_texture_params IS ADDRESSED BY RESOURCE AND BY NOTHING ELSE, which is the whole reason
 // the call exists: a texture that is only an FBO attachment, only an image-unit binding or
 // only a glCopyImageSubData endpoint has no sampler view to hang its parameters on. Deleting
 // the store or the ParamsSerial bump leaves this red.
 TEST(TextureEmit, ATexturesParametersLandOnItsOwnRecordAndMoveOnlyTheirOwnSerial) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const MGPipeHandle texture{7, 3};
     const MGPipeHandle sampler{2, 1};
@@ -1950,7 +2007,6 @@ TEST(TextureEmit, ATexturesParametersLandOnItsOwnRecordAndMoveOnlyTheirOwnSerial
     // is a refusal rather than a parameter push onto somebody else's record.
     MGPipeApplySetTextureParams(TextureParams(MGPipeHandle{9, 1}, sampler, 1));
     EXPECT_EQ(MGPipeApplier().RefusedObjectCalls, refusedBefore + 2);
-#endif
 }
 
 // EVERY ITextureObject OWNS A SamplerObject, so a null built-in sampler CSO is not "no
@@ -1958,9 +2014,6 @@ TEST(TextureEmit, ATexturesParametersLandOnItsOwnRecordAndMoveOnlyTheirOwnSerial
 // state the unit last left behind. It is the corrupt-record verdict rather than the dropped-
 // call one, so it must NOT be counted as a refusal.
 TEST(TextureEmit, ARecordWithNoBuiltinSamplerCsoIsRefusedNamingTheTexture) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const MGPipeHandle texture{6, 2};
     MGPipeApplyResourceCreate(TextureDesc(texture, 0, 77));
@@ -1976,7 +2029,6 @@ TEST(TextureEmit, ARecordWithNoBuiltinSamplerCsoIsRefusedNamingTheTexture) {
     EXPECT_EQ(TextureRecordOf(6).ParamsSerial, 1u);
     EXPECT_EQ(MGPipeApplier().RefusedObjectCalls, refusedBefore)
         << "a corrupt record is not a dropped call and must not be counted as one";
-#endif
 }
 
 // D-D5's safety net. The client clears its own dirty flags AT EMISSION and the backend's
@@ -1985,9 +2037,6 @@ TEST(TextureEmit, ARecordWithNoBuiltinSamplerCsoIsRefusedNamingTheTexture) {
 // side says "box only" the entry becomes box only - which is the frontend's own model, where
 // zero rects means "upload the union box instead" and covers every reason at once.
 TEST(TextureEmit, AnAccumulatedUploadUnionsItsBoxesAndCollapsesToTheBoxWhenARectListCannotDescribeIt) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const MGPipeHandle texture{4, 1};
     const Uint8 texels[4096] = {};
@@ -2030,16 +2079,12 @@ TEST(TextureEmit, AnAccumulatedUploadUnionsItsBoxesAndCollapsesToTheBoxWhenARect
     ASSERT_EQ(TextureRecordOf(4).PendingUploads.size(), 2u);
     EXPECT_EQ(TextureRecordOf(4).PendingUploads[1].Level, 3u);
     EXPECT_EQ(TextureRecordOf(4).PendingUploads[0].UnionBox.W, 64u) << "level 3 rewrote level 0's box";
-#endif
 }
 
 // The texture half of the sub-data validator. Each of its four statements is about a record
 // that would make the server upload texels it was never told about, or read a tail it was not
 // given; removing any one of them leaves this red.
 TEST(TextureEmit, TheSubDataValidatorRefusesALevelABoxAndARegionTheRecordCannotDescribe) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const MGPipeHandle texture{5, 2};
     const Uint8 texels[4096] = {};
@@ -2075,18 +2120,14 @@ TEST(TextureEmit, TheSubDataValidatorRefusesALevelABoxAndARegionTheRecordCannotD
     const MGPSubData escapes = TextureUpload(texture, 0, MGPBox{0, 0, 0, 8, 8, 1}, 1);
     ExpectRefusedNaming("resource_subdata {slot=5, gen=2, glName=99}: a sub-region is not inside the union "
                         "box the record declares",
-                        [&escapes, &texels, &outside]() {
-                            MGPipeApplyResourceSubData(escapes, texels, outside);
-                        });
+                        [&escapes, &texels, &outside]() { MGPipeApplyResourceSubData(escapes, texels, outside); });
 
     const MGPSubData nothing = TextureUpload(texture, 0, MGPBox{0, 0, 0, 0, 0, 0}, 0);
     ExpectRefusedNaming("resource_subdata {slot=5, gen=2, glName=99}: the record describes no texels at all",
                         [&nothing, &texels]() { MGPipeApplyResourceSubData(nothing, texels); });
 
-    EXPECT_EQ(TextureRecordOf(5).PendingUploads.size(), 1u)
-        << "a refused record was accumulated anyway";
+    EXPECT_EQ(TextureRecordOf(5).PendingUploads.size(), 1u) << "a refused record was accumulated anyway";
     EXPECT_EQ(TextureRecordOf(5).Serial, serialBefore) << "not one refusal may move the serial";
-#endif
 }
 
 // A WHOLE-RESOURCE respecify - a null MGPRespecifiedLevel*, which is every glBufferData,
@@ -2096,9 +2137,6 @@ TEST(TextureEmit, TheSubDataValidatorRefusesALevelABoxAndARegionTheRecordCannotD
 // whole-resource arm ONLY, and its per-level twin below proves that the other arm may not do
 // this.
 TEST(TextureEmit, ARespecifyDropsThePendingUploadsAgainstTheStorageItReplaces) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const MGPipeHandle texture{3, 1};
     const Uint8 texels[4096] = {};
@@ -2109,10 +2147,8 @@ TEST(TextureEmit, ARespecifyDropsThePendingUploadsAgainstTheStorageItReplaces) {
     ASSERT_EQ(TextureRecordOf(3).PendingUploads.size(), 2u);
 
     MGPipeApplyResourceRespecify(TextureDesc(texture, 8, 55), nullptr);
-    EXPECT_TRUE(TextureRecordOf(3).PendingUploads.empty())
-        << "a 64-wide box survived onto an 8-wide store";
+    EXPECT_TRUE(TextureRecordOf(3).PendingUploads.empty()) << "a 64-wide box survived onto an 8-wide store";
     EXPECT_EQ(TextureRecordOf(3).Desc.Width, 8u);
-#endif
 }
 
 // C1, AND IT IS THE CANONICAL MIP-BUILDING SEQUENCE. A mutable texture defines its levels one
@@ -2124,9 +2160,6 @@ TEST(TextureEmit, ARespecifyDropsThePendingUploadsAgainstTheStorageItReplaces) {
 // build, with no counter and no log line: this case goes red the moment the level scoping is
 // dropped and green with it.
 TEST(TextureEmit, ARespecifyOfOneLevelKeepsThePendingUploadsOfTheOthers) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const MGPipeHandle texture{10, 1};
     const Uint8 texels[4096] = {};
@@ -2180,7 +2213,7 @@ TEST(TextureEmit, ARespecifyOfOneLevelKeepsThePendingUploadsOfTheOthers) {
     EXPECT_EQ(TextureRecordOf(10).PendingUploads[1].UploadTarget, secondFace);
 
     // And the key it DOES name goes, because that level's coordinate system has been replaced.
-    // The redefinition modelled here is glTexImage2D(level 1) with a NEW internal format - a
+    // The redefinition modeled here is glTexImage2D(level 1) with a NEW internal format - a
     // legal thing to do to a mutable texture, and a real redefinition of that level's storage,
     // so the descriptor moves and the metadata arm does not claim it.
     ASSERT_TRUE(MGPipeApplyResourceSubData(TextureUpload(texture, 1, MGPBox{0, 0, 0, 32, 32, 1}, 0), texels));
@@ -2192,7 +2225,6 @@ TEST(TextureEmit, ARespecifyOfOneLevelKeepsThePendingUploadsOfTheOthers) {
         EXPECT_FALSE(entry.UploadTarget == kTex2D && entry.Level == 1u)
             << "the redefined (upload target, level) survived";
     }
-#endif
 }
 
 // THE OTHER HALF OF THE LEVEL-SCOPED ERASE KEY (wire review v2 MINOR-1, integrator grant).
@@ -2216,9 +2248,6 @@ TEST(TextureEmit, ARespecifyOfOneLevelKeepsThePendingUploadsOfTheOthers) {
 // above, so this is a real storage redefinition and not ID-18 M4's metadata update - which
 // drops nothing at all and would make the case vacuous in the other direction.
 TEST(TextureEmit, ARespecifyOfOneCubeFaceKeepsTheOtherFacesUploadOfTheSameLevel) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const MGPipeHandle texture{11, 1};
     const Uint8 texels[4096] = {};
@@ -2230,10 +2259,10 @@ TEST(TextureEmit, ARespecifyOfOneCubeFaceKeepsTheOtherFacesUploadOfTheSameLevel)
     // The packed Target's two bytes (ID-12): low = the RESOURCE target, high = the per-call
     // UPLOAD target, which for a cube map is the FACE. Both faces below name the same resource
     // target and the same level and differ only in the face, which is the whole point.
-    const Uint16 positiveX = MGPipePackSubDataTarget(
-        kTexCube, static_cast<Uint32>(TextureUploadTarget::CubeMapPositiveX));
-    const Uint16 negativeX = MGPipePackSubDataTarget(
-        kTexCube, static_cast<Uint32>(TextureUploadTarget::CubeMapNegativeX));
+    const Uint16 positiveX =
+        MGPipePackSubDataTarget(kTexCube, static_cast<Uint32>(TextureUploadTarget::CubeMapPositiveX));
+    const Uint16 negativeX =
+        MGPipePackSubDataTarget(kTexCube, static_cast<Uint32>(TextureUploadTarget::CubeMapNegativeX));
     ASSERT_NE(positiveX, negativeX);
     ASSERT_EQ(MGPipeSubDataResourceTargetOf(positiveX), MGPipeSubDataResourceTargetOf(negativeX))
         << "the two faces must differ in the UPLOAD byte alone, or this case would be measuring "
@@ -2296,7 +2325,6 @@ TEST(TextureEmit, ARespecifyOfOneCubeFaceKeepsTheOtherFacesUploadOfTheSameLevel)
     EXPECT_EQ(TextureRecordOf(11).PendingUploads[0].Level, 0u);
     EXPECT_EQ(TextureRecordOf(11).PendingUploads[0].UnionBox.W, 64u)
         << "the untouched face's box was rewritten by the other face's redefinition";
-#endif
 }
 
 // D-D5 step 1 says the client clears its dirty flag "only for levels whose record the applier
@@ -2305,9 +2333,6 @@ TEST(TextureEmit, ARespecifyOfOneCubeFaceKeepsTheOtherFacesUploadOfTheSameLevel)
 // shipped push build a refused upload and an accumulated one are otherwise identical from the
 // call site. An emitter that clears on the strength of having emitted loses those texels.
 TEST(TextureEmit, TheSubDataCallAnswersWhetherTheRecordWasAcceptedSoTheClientCanClearItsFlag) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const MGPipeHandle texture{8, 1};
     const Uint8 texels[4096] = {};
@@ -2321,8 +2346,7 @@ TEST(TextureEmit, TheSubDataCallAnswersWhetherTheRecordWasAcceptedSoTheClientCan
     // A stale generation is the refusal that is NOT a Fatal, so it is the one the answer has to
     // carry: the record is gone, the texels were never taken, and the flag may not be cleared.
     const Uint64 refusedBefore = MGPipeApplier().RefusedResourceCalls;
-    EXPECT_FALSE(
-        MGPipeApplyResourceSubData(TextureUpload(MGPipeHandle{8, 2}, 0, MGPBox{0, 0, 0, 8, 8, 1}, 0), texels))
+    EXPECT_FALSE(MGPipeApplyResourceSubData(TextureUpload(MGPipeHandle{8, 2}, 0, MGPBox{0, 0, 0, 8, 8, 1}, 0), texels))
         << "a refused upload answered 'accepted' and the client would clear a flag nothing owes";
     EXPECT_EQ(MGPipeApplier().RefusedResourceCalls, refusedBefore + 1);
     EXPECT_EQ(TextureRecordOf(8).PendingUploads.size(), 1u);
@@ -2344,7 +2368,6 @@ TEST(TextureEmit, TheSubDataCallAnswersWhetherTheRecordWasAcceptedSoTheClientCan
     EXPECT_TRUE(MGPipeApplyResourceSubData(write, texels));
     write.Res = MGPipeHandle{8, 9};
     EXPECT_FALSE(MGPipeApplyResourceSubData(write, texels));
-#endif
 }
 
 // m3. MGPSubData::Target is PACKED - low byte = MGPipeResourceTarget, high byte = the cube-face
@@ -2354,9 +2377,6 @@ TEST(TextureEmit, TheSubDataCallAnswersWhetherTheRecordWasAcceptedSoTheClientCan
 // ResourceTableForTarget makes for returning null on an unknown enumerator, and the same
 // verdict: acting outside the storage the record names is corruption, not a dropped call.
 TEST(TextureEmit, ASubDataRecordWhoseResourceTargetNamesNoTextureIsRefusedRatherThanRouted) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const MGPipeHandle texture{9, 1};
     const Uint8 texels[4096] = {};
@@ -2373,15 +2393,13 @@ TEST(TextureEmit, ASubDataRecordWhoseResourceTargetNamesNoTextureIsRefusedRather
                         "to upload into",
                         [&renderbuffer, &texels]() { MGPipeApplyResourceSubData(renderbuffer, texels); });
 
-    // And so is a value at or above the catalogue, and so is the buffer target arriving with a
+    // And so is a value at or above the catalog, and so is the buffer target arriving with a
     // non-zero upload-target half - which the whole-field buffer test above cannot see.
-    MGPSubData pastTheCatalogue = renderbuffer;
-    pastTheCatalogue.Target = static_cast<Uint16>(MGPipeResourceTarget::Count);
+    MGPSubData pastTheCatalog = renderbuffer;
+    pastTheCatalog.Target = static_cast<Uint16>(MGPipeResourceTarget::Count);
     ExpectRefusedNaming("resource_subdata {slot=9, gen=1}: the record's resource target names no texture "
                         "to upload into",
-                        [&pastTheCatalogue, &texels]() {
-                            MGPipeApplyResourceSubData(pastTheCatalogue, texels);
-                        });
+                        [&pastTheCatalog, &texels]() { MGPipeApplyResourceSubData(pastTheCatalog, texels); });
 
     MGPSubData packedBuffer = renderbuffer;
     packedBuffer.Target = static_cast<Uint16>(0x0100u | kMGPipeResourceTargetBuffer);
@@ -2394,16 +2412,12 @@ TEST(TextureEmit, ASubDataRecordWhoseResourceTargetNamesNoTextureIsRefusedRather
     EXPECT_EQ(TextureRecordOf(9).Serial, serialBefore) << "not one refusal may move the serial";
     EXPECT_EQ(MGPipeApplier().RefusedResourceCalls, refusedBefore)
         << "a corrupt record is not a dropped call and must not be counted as one";
-#endif
 }
 
 // D-J4, for the kind that made the rule matter: a TEXTURE lives in a share group exactly as a
 // buffer does, so its record - and the parameters and the pending uploads that ride on it -
 // outlives a make-current, and only the applier's own teardown takes it.
 TEST(TextureEmit, TheTextureRecordAndItsParamsAndPendingUploadsSurviveAMakeCurrent) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const MGPipeHandle texture{2, 5};
     const Uint8 texels[4096] = {};
@@ -2429,7 +2443,6 @@ TEST(TextureEmit, TheTextureRecordAndItsParamsAndPendingUploadsSurviveAMakeCurre
     // And the teardown scope - the only other thing that clears a record - does take it.
     MGPipeApplierReleaseObjectRecords();
     EXPECT_TRUE(MGPipeApplier().TextureResources.empty());
-#endif
 }
 
 // ID-18 M4, AND IT IS THE ONE ARM AN IMMUTABLE TEXTURE HAS. A sticky BindMask /
@@ -2442,9 +2455,6 @@ TEST(TextureEmit, TheTextureRecordAndItsParamsAndPendingUploadsSurviveAMakeCurre
 // system moved. A mask change landing between a glTexSubImage2D and the sync that consumes it
 // must not eat those texels, which is C1's bug with a different trigger and just as silent.
 TEST(TextureEmit, ARespecifyThatRedefinesNoStorageCarriesTheStickyMaskAndKeepsThePendingUploads) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const MGPipeHandle texture{11, 1};
     const Uint8 texels[4096] = {};
@@ -2453,7 +2463,7 @@ TEST(TextureEmit, ARespecifyThatRedefinesNoStorageCarriesTheStickyMaskAndKeepsTh
     // glTexStorage2D: an IMMUTABLE store, which is the whole reason this arm exists.
     MGPResourceDesc allocated = TextureDesc(texture, 64, 151);
     allocated.Immutable = 1;
-    allocated.Levels = 2; // level 1 exists for the named-level clause below
+    allocated.Levels = 2;               // level 1 exists for the named-level clause below
     allocated.InternalFormat = 0x8058u; // GL_RGBA8
     allocated.BindMask = static_cast<Uint16>(kMGPipeBindSampler);
     ASSERT_TRUE(MGPipeApplyResourceRespecify(allocated, nullptr));
@@ -2469,7 +2479,7 @@ TEST(TextureEmit, ARespecifyThatRedefinesNoStorageCarriesTheStickyMaskAndKeepsTh
     masked.BindMask = static_cast<Uint16>(allocated.BindMask | kMGPipeBindShaderImage);
     masked.ImageBindableHint = 1;
     ASSERT_FALSE(MGPipeResourceRespecifyNeedsAck(masked))
-        << "a metadata respecify must never ask for a reallocation acknowledgement";
+        << "a metadata respecify must never ask for a reallocation acknowledgment";
     ASSERT_TRUE(MGPipeApplyResourceRespecify(masked, nullptr));
 
     EXPECT_EQ(TextureRecordOf(11).Desc.BindMask, masked.BindMask)
@@ -2514,7 +2524,6 @@ TEST(TextureEmit, ARespecifyThatRedefinesNoStorageCarriesTheStickyMaskAndKeepsTh
     EXPECT_TRUE(TextureRecordOf(11).PendingUploads.empty())
         << "a 64-wide box survived a redefinition onto a 32-wide level";
     EXPECT_EQ(MGPipeApplier().RefusedResourceCalls, 0u);
-#endif
 }
 
 // D-D5 step 1 again, for the two calls that DEFINE the storage an upload lands in (ID-18 M3).
@@ -2524,9 +2533,6 @@ TEST(TextureEmit, ARespecifyThatRedefinesNoStorageCarriesTheStickyMaskAndKeepsTh
 // clear a level's dirty flags, or to advance its own descriptor dedupe, on the strength of
 // having emitted has lost those texels for good.
 TEST(TextureEmit, TheCreateAndRespecifyCallsAnswerWhetherTheRecordWasAccepted) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const MGPipeHandle texture{12, 1};
     EXPECT_TRUE(MGPipeApplyResourceCreate(TextureDesc(texture, 0, 161)));
@@ -2561,7 +2567,6 @@ TEST(TextureEmit, TheCreateAndRespecifyCallsAnswerWhetherTheRecordWasAccepted) {
     MGPResourceDesc deadBuffer = buffer;
     deadBuffer.Resource.Gen = 7;
     EXPECT_FALSE(MGPipeApplyResourceRespecify(deadBuffer, nullptr));
-#endif
 }
 
 int main(int argc, char** argv) {
@@ -2576,7 +2581,6 @@ int main(int argc, char** argv) {
 #else
     setenv("MOBILEGL_LOG_FILE_PATH", g_logPath.c_str(), 1);
 #endif
-#if MOBILEGL_PIPE_PUSH
     // ID-39: A BACKEND IS PRESENT, for the whole binary. Since ID-39 every P4a-family entry
     // point in MG_Pipe/PipeApply.cpp declines a record - and the client's own gate in
     // MG_Impl/Pipe/PipeFill.cpp emits none at all - when no backend has registered
@@ -2589,7 +2593,6 @@ int main(int argc, char** argv) {
     // WithNoBackendConsumerTheFamilyGateIsFalseAndNothingReachesTheApplier takes it away again.
     static const MGPipeResourceOps kConsumerPresent{};
     MGPipeSetResourceOps(&kConsumerPresent);
-#endif
     ::testing::InitGoogleTest(&argc, argv);
     const int rc = RUN_ALL_TESTS();
     fs::remove(path, ec);

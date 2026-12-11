@@ -6,40 +6,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
-// P12 (on-screen server window), D3/D6. THE SERVER'S OWN WINDOW, AS ONE PROCESS-WIDE HOLDER.
-//
-// WHAT IT IS FOR. A client that sets MOBILEGL_IPC_SURFACE=server is headless: it asks the server to
-// create its window surface on the SERVER's window (WindowKind::ServerOwned) and learns the
-// surface's geometry back from the server. That window belongs to the in-process display server -
-// on Android the display Activity's SurfaceView, handed in through JNI (the next stage's glue) -
-// and this class is where it is held between the UI thread that owns the window's lifecycle
-// (surfaceCreated / surfaceChanged / surfaceDestroyed) and the apply thread that renders into it.
-//
-// WHO HAS A DISPLAY. Nobody, until Install(): the Linux host server, the exec'd supervisor and
-// every session child it forks never call it, so HasDisplay() is false there and a ServerOwned
-// request is refused by name (ServerLoop.cpp's ServerOwned arm, SurfaceRefusal::NoServerDisplay).
-// Only the in-process display server installs one.
-//
-// THE WINDOW IS OPAQUE HERE. It is a `void*` with three hooks - acquire and release (Android:
-// ANativeWindow_acquire / ANativeWindow_release) and a geometry request (the native -> Java
-// up-call: SurfaceHolder.setFixedSize(w, h) for w, h > 0, setSizeFromLayout() for 0/0). That is
-// what lets the host unit tests drive attach / wait / detach with a fake handle, and it keeps this
-// file free of any platform header.
-//
-// THE LEASE. The apply thread that substitutes the window into a backend takes a LEASE on it
-// (AcquireFor) and names a hook that asks it to let go. Detach() - the surfaceDestroyed path -
-// calls that hook and then BLOCKS, bounded, until the holder has released its backend surface and
-// ended the lease (EndLease); only then is the window's reference released. That ordering is the
-// GLSurfaceView contract: after surfaceDestroyed returns nothing may render into the window. A
-// holder that does not answer in time does not get the window pulled out from under it - the
-// reference is kept and released when the lease finally ends - and Detach returns TimedOut, by
-// name, so the UI thread is never held longer than its bound.
-//
-// THREADS. Every method is thread-safe. The hooks are called from the thread that called the
-// method: acquire from Attach's caller, release from Detach's / EndLease's caller, requestGeometry
-// from the apply thread (AcquireFor), the lost hook from Detach's caller WITH THIS OBJECT'S LOCK
-// HELD - so it must not block and must not call back into this object (ServerLoop's sets an atomic
-// and rings its doorbell).
+// The server's own on-screen window, held process-wide between the UI thread that owns its
+// lifecycle (Attach / Detach on surfaceCreated, surfaceChanged, surfaceDestroyed) and the apply
+// thread that renders into it under a lease (AcquireFor / EndLease). Only the in-process display
+// server calls Install(); elsewhere a ServerOwned surface is refused (NoServerDisplay). The window
+// is an opaque `void*` driven through ServerDisplayHooks, so no platform header is needed here.
+// Nothing may render into the window after surfaceDestroyed returns, so Detach asks the holder to
+// let go and waits, bounded, for EndLease; on timeout it returns TimedOut and EndLease releases
+// the window later. A lease marked ending is waited for, not refused. See ARCHITECTURE.md §15.2.
 
 #pragma once
 #include <Includes.h>
@@ -63,12 +37,18 @@ namespace MobileGL::MG_Remote::Server {
 
     // Called with the display's lock held: must not block, must not re-enter the display.
     using ServerWindowLostHook = void (*)(void* holder);
-    // Asked about every 50 ms while AcquireFor waits; true ends the wait (Cancelled).
+    // A new window was attached while `holder` was suspended (SuspendLease). Same rules as the lost
+    // hook: called with the display's lock held.
+    using ServerWindowAttachedHook = void (*)(void* holder);
+    // The leased window changed size (surfaceChanged of the SAME window: the app's layout moved it).
+    // Same rules: called with the display's lock held; the holder reads the new extent with WindowExtent.
+    using ServerWindowResizedHook = void (*)(void* holder);
+    // Asked about every 50 ms while AcquireFor waits; true ends the wait (Canceled).
     using ServerWindowWaitCancel = Bool (*)(void* user);
 
     struct ServerWindowLease {
         void* window = nullptr;
-        Uint32 width = 0;  // the window's extent when the lease was taken
+        Uint32 width = 0; // the window's extent when the lease was taken
         Uint32 height = 0;
         Uint64 generation = 0;
         // False when a size was requested and the window had not reached it within the geometry
@@ -78,11 +58,16 @@ namespace MobileGL::MG_Remote::Server {
 
     enum class ServerWindowAcquire : Uint8 {
         Acquired,
-        NoDisplay,       // this process owns no display (HasDisplay() is false)
-        NoWindow,        // a display, but no window was attached within the wait
-        Cancelled,       // the caller's cancel predicate said so
-        Interrupted,     // Interrupt() (the in-process server is stopping)
-        LeasedElsewhere, // another holder has the window (sessions are sequential: a bug if seen)
+        NoDisplay,   // this process owns no display (HasDisplay() is false)
+        NoWindow,    // a display, but no window was attached within the wait
+        Canceled,    // the caller's cancel predicate said so
+        Interrupted, // Interrupt() (the in-process server is stopping)
+        // P14 S2: NOT A BUG ANY MORE. Several sessions share one process and the display's window
+        // is one window, so a second ON-SCREEN session asking for it is refused by name here
+        // (ServerLoop logs the holder); offscreen sessions take no lease and are unaffected. A holder
+        // whose session is ending (MarkLeaseEnding) is waited for instead, and this is the answer
+        // only when its lease outlasted the wait.
+        LeasedElsewhere, // another session in this process holds the window: see the note above
     };
 
     enum class ServerWindowDetach : Uint8 {
@@ -127,24 +112,51 @@ namespace MobileGL::MG_Remote::Server {
         // The apply thread's side. Requests the geometry (w, h; 0/0 = the window's own), then waits
         // until a window is attached - and, for a requested size, has reached it or the geometry
         // grace ran out - and leases it to `holder`, whose `onLost` Detach will call. The same holder
-        // may lease again while it holds the lease (a surface re-created at a new size).
+        // may lease again while it holds the lease (a surface re-created at a new size). `onResized`, when
+        // given, is called whenever the leased window changes size while the lease lasts.
         ServerWindowAcquire AcquireFor(Uint32 width, Uint32 height, Uint32 timeoutMs, void* holder,
-                                       ServerWindowLostHook onLost, ServerWindowWaitCancel cancel,
-                                       void* cancelUser, ServerWindowLease* out);
+                                       ServerWindowLostHook onLost, ServerWindowWaitCancel cancel, void* cancelUser,
+                                       ServerWindowLease* out, ServerWindowResizedHook onResized = nullptr);
+        // THE WINDOW'S EXTENT AS THE PLATFORM LAST REPORTED IT (surfaceCreated / surfaceChanged): the one
+        // source of truth for the size a session publishes to its client. False unless `holder` holds
+        // the lease on an attached window.
+        Bool WindowExtent(void* holder, void** window, Uint32* width, Uint32* height) const;
         // The holder has released everything that referenced the window (its backend surface, or the
         // whole backend). Wakes a waiting Detach; releases a reference Detach left behind on timeout.
         // A holder that holds no lease is a no-op.
         void EndLease(void* holder);
+        // `holder`'s session is ending (it latched, or it is stopping): its lease ends once its
+        // backend has let go of the window, and another holder's AcquireFor waits for that rather
+        // than being refused (see the header block). A no-op for a holder that holds no lease; the
+        // mark ends with the lease.
+        void MarkLeaseEnding(void* holder);
+        // EndLease for a holder that only SUSPENDED its use of the window (its backend let go of the
+        // window and kept everything else). Also registers `onAttached`, which the next Attach of a
+        // new window calls - at once when a window is already attached. The registration ends when
+        // the same holder's AcquireFor succeeds, or at CancelResume.
+        void SuspendLease(void* holder, ServerWindowAttachedHook onAttached);
+        // The holder is going away: no attached hook is called for it once this returns.
+        void CancelResume(void* holder);
         // Wakes every AcquireFor waiter with Interrupted (the in-process server is stopping).
         void Interrupt();
 
         // Diagnostics, for logs and tests.
         Bool Attached() const;
         Bool Leased() const;
+        // The lease is held by a holder whose session is ending (MarkLeaseEnding).
+        Bool LeaseEnding() const;
         Uint64 Generation() const;
+        // How many holders wait for a window to resume on (SuspendLease).
+        Uint32 SuspendedHolders() const;
 
     private:
         void ReleaseOutsideLock(const ServerDisplayHooks& hooks, void* window) const;
+        // m_mutex held: ends `holder`'s lease (false when it holds none); the references a timed-out
+        // Detach left behind are moved to `releases`, to be released outside the lock with `hooks`.
+        Bool EndLeaseLocked(void* holder, std::vector<void*>* releases, ServerDisplayHooks* hooks);
+        void ReleaseAfterLease(const ServerDisplayHooks& hooks, const std::vector<void*>& releases) const;
+        // m_mutex held: a new window is attached; every suspended holder is told.
+        void NotifySuspendedLocked() const;
         // m_mutex held: an Attach reported `width`x`height` (see m_extentReports).
         void NoteExtentReportLocked(Uint32 width, Uint32 height);
 
@@ -169,9 +181,18 @@ namespace MobileGL::MG_Remote::Server {
         Uint64 m_extentReports = 0;
         void* m_leaseHolder = nullptr;
         ServerWindowLostHook m_onLost = nullptr;
+        ServerWindowResizedHook m_onResized = nullptr;
         Bool m_lostRequested = false;
+        // The holder's session is ending (MarkLeaseEnding); cleared with the lease.
+        Bool m_leaseEnding = false;
         // References a timed-out Detach could not release yet; EndLease releases them.
         std::vector<void*> m_releaseAfterLease;
+        // SuspendLease's registrations, told about the next new window.
+        struct SuspendedHolder {
+            void* holder = nullptr;
+            ServerWindowAttachedHook onAttached = nullptr;
+        };
+        std::vector<SuspendedHolder> m_suspended;
     };
 
     // The process's one display (leaked at exit, like every MG_Remote singleton).

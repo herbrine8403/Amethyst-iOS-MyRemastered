@@ -1,11 +1,23 @@
+// MobileGL - MobileGL/MG_Remote/Transport/StreamLink.cpp
+// Copyright (c) 2025-2026 MobileGL-Dev
+// Licensed under the GNU Lesser General Public License v3.0:
+//   https://www.gnu.org/licenses/gpl-3.0.txt
+//   https://www.gnu.org/licenses/lgpl-3.0.txt
 // SPDX-License-Identifier: LGPL-3.0-only
+// End of Source File Header
+
 #include "StreamLink.h"
 #include "SessionRings.h"
 #include "ShmLink.h"
 #include "Doorbell.h"
 #include "ReplySlot.h"
 #include "Framing.h"
+#include "LinkMetrics.h"
+// P12: the declared-answer store's crossing log. Same include as LinkMetrics.cpp's, rather than
+// <Includes.h>, because this file is transport-layer and pulls nothing else from the tree.
+#include <MG_Util/Debug/Log.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -23,6 +35,16 @@
 #endif
 
 namespace MobileGL::MG_Remote::Transport {
+    // P65Read's counters: written by the server's io thread, drained by its apply thread (see
+    // LinkMetricsTakeReadStats).
+    static std::atomic<std::uint64_t> gReadBytes{0}, gReadCalls{0}, gReadReads{0};
+    static std::atomic<std::uint64_t> gReadNsInRecv{0}, gReadNsTotal{0};
+    // P65CLIENTPACE's send half: the io thread's side of the same question. A sendmsg that blocks
+    // is the socket full, i.e. the WRITE side's back-pressure - and on a client whose frame is 80%
+    // waiting, "is it waiting to hand bytes over, or waiting for the game to make them" is the
+    // whole question. Time spent inside sendmsg, not calls made.
+    static std::atomic<std::uint64_t> gSendBytes{0}, gSendCalls{0}, gSendNsInSend{0};
+    static std::atomic<std::uint64_t> gSendNsTotal{0};
     namespace {
         constexpr std::uint64_t kDataEnvelopeBytes = 20;
         constexpr std::uint64_t kMaxDataPayload = kMaxFramePayloadSize - kDataEnvelopeBytes;
@@ -91,9 +113,35 @@ namespace MobileGL::MG_Remote::Transport {
         std::mutex writeMutex, replyMutex;
         std::condition_variable replyReady;
         std::vector<LinkSpan> stage;
-        std::vector<std::uint8_t> reply, readReply;
+        std::vector<std::uint8_t> readReply;
         std::uint64_t replySeq = 0, sentCmd = 0, receivedCmd = 0, sentEvent = 0, receivedEvent = 0;
-        std::int32_t replyStatus = 0;
+        // Declared-answer store. ReadReply takes a seq, and the create window reads answers older
+        // than the newest, after on the order of a thousand other records, so a ring of recent
+        // answers loses them. An answer is retained only if the wire declared it will be read
+        // (ILink::DeclareReplyRead), so the client, not the server's answer count, bounds the
+        // store. Overflow is a Fatal, never an eviction: a lost wanted answer is unrecoverable,
+        // since a re-sent create wipes the server's pending uploads, which nobody re-sends.
+        // Measurements: docs/Performance/ipc-create-window.md. The cap is defined in the header
+        // because the client's window is bounded by it.
+        static constexpr std::size_t kRetainedCap = StreamLink::kRetainedAnswersMax;
+        struct StoredReply {
+            std::uint64_t seq = 0;
+            std::int32_t status = 0;
+            std::vector<std::uint8_t> bytes;
+        };
+        // MONOTONE ON BOTH SIDES, so a cursor beats a hash map: the wire declares in emission
+        // order, the server answers in apply order. It also makes a declared-but-never-answered
+        // seq visible for free - the cursor walks past it on the way to a later answer - which is
+        // counted rather than ignored, because the read that follows will fail and should fail
+        // with a number beside it.
+        std::vector<std::uint64_t> wanted;
+        std::size_t wantCursor = 0;
+        std::vector<StoredReply> retained;
+        std::uint64_t skippedUnwanted = 0, unansweredWanted = 0, retainedTotal = 0;
+        // P12: the most declared answers this store ever held at once. The cap is an overflow
+        // Fatal rather than an eviction, so the MAXIMUM is the number that says whether a given
+        // window depth has room - a sample at teardown answers a different question.
+        std::uint64_t retainedPeak = 0;
         std::uint64_t lastProgressSeq = 0;
         std::chrono::steady_clock::time_point lastProgress = std::chrono::steady_clock::now();
         LinkArena records{}, events{};
@@ -120,9 +168,32 @@ namespace MobileGL::MG_Remote::Transport {
         }
         bool Read(void* data, std::size_t size) {
 #if !defined(_WIN32)
+            // P65Read: THE SERVER'S SOCKET-READ PATH, WHICH NOTHING MEASURED. The per-frame
+            // clocks say the frame's time is NOT in the client's GL thread (13%) and NOT in
+            // PipeApplier::ApplyOne (11%) - 76% of a 105-185 ms frame is outside both, and the
+            // only stage between them is this loop. Two different worlds look identical from
+            // outside it and need opposite fixes:
+            //   * few BIG recvs with little time blocked -> the reader is copying, i.e. one
+            //     thread's throughput is the ceiling;
+            //   * many SMALL recvs, most of the wall spent blocked -> the reader is STARVED and
+            //     the client (or the batching on its side) sets the pace.
+            // Counted here rather than sampled from /proc because the question is per-call, not
+            // per-thread. Printed every kReadMarkBytes so a frame's worth of traffic yields
+            // several lines and no line can be lost to a quiet period.
+            constexpr std::uint64_t kReadMarkBytes = 8ull * 1024ull * 1024ull;
+            (void)kReadMarkBytes;
+            const auto readStarted = std::chrono::steady_clock::now();
+            std::uint64_t calls = 0;
             auto* p = static_cast<std::uint8_t*>(data);
+            const auto wanted = size;
             while (size) {
+                const auto recvStarted = std::chrono::steady_clock::now();
                 const auto n = ::recv(fd, p, size, 0);
+                gReadNsInRecv.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                                       std::chrono::steady_clock::now() - recvStarted)
+                                                                       .count()),
+                                        std::memory_order_relaxed);
+                ++calls;
                 if (n < 0 && errno == EINTR) continue;
                 if (n <= 0) {
                     Die(!stopping.load(std::memory_order_acquire));
@@ -131,6 +202,13 @@ namespace MobileGL::MG_Remote::Transport {
                 p += n;
                 size -= static_cast<std::size_t>(n);
             }
+            gReadCalls.fetch_add(calls, std::memory_order_relaxed);
+            gReadReads.fetch_add(1, std::memory_order_relaxed);
+            gReadBytes.fetch_add(wanted, std::memory_order_relaxed);
+            gReadNsTotal.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                                  std::chrono::steady_clock::now() - readStarted)
+                                                                  .count()),
+                                   std::memory_order_relaxed);
             return true;
 #else
             (void)data;
@@ -154,8 +232,17 @@ namespace MobileGL::MG_Remote::Transport {
             msghdr message{};
             message.msg_iov = vectors;
             message.msg_iovlen = size ? 2 : 1;
+            const auto sendStarted = std::chrono::steady_clock::now();
+            std::uint64_t sendCalls = 0;
             while (message.msg_iovlen) {
+                const auto syscallStarted = std::chrono::steady_clock::now();
                 const auto sent = ::sendmsg(fd, &message, MSG_NOSIGNAL);
+                gSendNsInSend.fetch_add(
+                    static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                   std::chrono::steady_clock::now() - syscallStarted)
+                                                   .count()),
+                    std::memory_order_relaxed);
+                ++sendCalls;
                 if (sent < 0 && errno == EINTR) continue;
                 if (sent <= 0) {
                     Die(!stopping.load(std::memory_order_acquire));
@@ -172,6 +259,12 @@ namespace MobileGL::MG_Remote::Transport {
                     message.msg_iov->iov_len -= consumed;
                 }
             }
+            gSendCalls.fetch_add(sendCalls, std::memory_order_relaxed);
+            gSendBytes.fetch_add(size, std::memory_order_relaxed);
+            gSendNsTotal.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                                  std::chrono::steady_clock::now() - sendStarted)
+                                                                  .count()),
+                                   std::memory_order_relaxed);
             return true;
 #else
             (void)payload;
@@ -309,8 +402,47 @@ namespace MobileGL::MG_Remote::Transport {
                         std::lock_guard<std::mutex> lock(replyMutex);
                         if (a <= replySeq) Corrupt("reply sequence moved backwards");
                         replySeq = a;
-                        replyStatus = static_cast<std::int32_t>(static_cast<std::uint32_t>(b));
-                        reply.assign(payload, payload + size);
+                        // DECLARED? The cursor walks past any DECLARED seq this answer has
+                        // overtaken: the server answers in apply order, so an answer with a
+                        // higher seq means those will never come. That is a broken invariant
+                        // rather than a race, and it is counted - the read that follows fails
+                        // and should fail with this number beside it.
+                        while (wantCursor < wanted.size() && wanted[wantCursor] < a) {
+                            ++wantCursor;
+                            ++unansweredWanted;
+                        }
+                        if (wantCursor < wanted.size() && wanted[wantCursor] == a) {
+                            ++wantCursor;
+                            // OVERFLOW IS NAMED, NOT ABSORBED. See the capacity note above:
+                            // an eviction here would throw away an answer somebody is waiting
+                            // for, and there is no path that recovers one.
+                            if (retained.size() >= kRetainedCap) {
+                                Corrupt("the declared-answer store overflowed; a declared answer"
+                                        " would have to be evicted and none is recoverable");
+                            }
+                            StoredReply& slot = retained.emplace_back();
+                            slot.seq = a;
+                            slot.status = static_cast<std::int32_t>(static_cast<std::uint32_t>(b));
+                            slot.bytes.assign(payload, payload + size);
+                            ++retainedTotal;
+                            // LOGGED AS IT CROSSES EVERY QUARTER OF THE CAP, not sampled: at most
+                            // four lines per run, and they are the ones a "how deep may the window
+                            // go" question is answered from without a rebuild (P12's
+                            // MOBILEGL_IPC_CREATE_WINDOW sweep reads exactly these).
+                            if (retained.size() > retainedPeak) {
+                                retainedPeak = retained.size();
+                                if (retainedPeak % (kRetainedCap / 4) == 0) {
+                                    MGLOG_I("P12 store: peak=%llu of cap=%llu declared answers "
+                                            "outstanding; the window's depth is what is spent here",
+                                            static_cast<unsigned long long>(retainedPeak),
+                                            static_cast<unsigned long long>(kRetainedCap));
+                                }
+                            }
+                        } else {
+                            // NOBODY DECLARED IT: drop it. This is what keeps the store bounded
+                            // against a server that answers records this client never reads.
+                            ++skippedUnwanted;
+                        }
                     }
                     replyReady.notify_all();
                     producer.Notify();
@@ -318,6 +450,25 @@ namespace MobileGL::MG_Remote::Transport {
             }
         }
     };
+
+    LinkIoStats LinkMetricsTakeSendStats() {
+        LinkIoStats out;
+        out.bytes = gSendBytes.exchange(0, std::memory_order_relaxed);
+        out.calls = gSendCalls.exchange(0, std::memory_order_relaxed);
+        out.nsInRecv = gSendNsInSend.exchange(0, std::memory_order_relaxed);
+        out.nsTotal = gSendNsTotal.exchange(0, std::memory_order_relaxed);
+        return out;
+    }
+
+    LinkIoStats LinkMetricsTakeReadStats() {
+        LinkIoStats out;
+        out.bytes = gReadBytes.exchange(0, std::memory_order_relaxed);
+        out.calls = gReadCalls.exchange(0, std::memory_order_relaxed);
+        out.reads = gReadReads.exchange(0, std::memory_order_relaxed);
+        out.nsInRecv = gReadNsInRecv.exchange(0, std::memory_order_relaxed);
+        out.nsTotal = gReadNsTotal.exchange(0, std::memory_order_relaxed);
+        return out;
+    }
 
     StreamLink::StreamLink() : m_impl(new Impl) {}
     StreamLink::~StreamLink() {
@@ -432,7 +583,12 @@ namespace MobileGL::MG_Remote::Transport {
     }
     LinkCapabilities StreamLink::Capabilities() const {
         if (!m_impl->memory) return {};
-        return {false, false, false, m_impl->memory->CmdRingCapacity() / 2, m_impl->MaxReply()};
+        return {false,
+                false,
+                false,
+                m_impl->memory->CmdRingCapacity() / 2,
+                m_impl->MaxReply(),
+                /*RetainsReplies=*/true};
     }
     LinkProgress* StreamLink::Progress() {
         return m_impl->memory ? &m_impl->C().Progress : nullptr;
@@ -492,10 +648,18 @@ namespace MobileGL::MG_Remote::Transport {
         auto& x = *m_impl;
         if (!x.Client() || span.Offset > x.memory->StageBytes() || span.Size > x.memory->StageBytes() - span.Offset)
             Corrupt("staged span outside window");
-        if (!x.stage.empty() && x.stage.back().Offset + x.stage.back().Size == span.Offset)
-            x.stage.back().Size += span.Size;
-        else
-            x.stage.push_back(span);
+        // Adjacent once the producer's 8-byte allocation granule is counted (StageAllocate rounds
+        // every blob up): one span then carries both, padding included, instead of one Stage
+        // message per small blob - a Minecraft chunk draw stages a 12-byte uniform span.
+        if (!x.stage.empty()) {
+            auto& back = x.stage.back();
+            const std::uint64_t end = back.Offset + back.Size;
+            if (span.Offset >= end && span.Offset - end < 8) {
+                back.Size = span.Offset + span.Size - back.Offset;
+                return;
+            }
+        }
+        x.stage.push_back(span);
     }
     MobileGLResult StreamLink::Flush() {
         auto& x = *m_impl;
@@ -557,12 +721,25 @@ namespace MobileGL::MG_Remote::Transport {
             return x.closed.load(std::memory_order_acquire) || x.replySeq >= seq ||
                    x.C().Progress.appliedSeq.load(std::memory_order_acquire) >= seq;
         });
-        if (x.replySeq != seq) return x.closed.load() ? MOBILEGL_ERR_TRANSPORT_CLOSED : MOBILEGL_ERR_PROTOCOL_MISMATCH;
-        x.readReply = x.reply;
-        *status = x.replyStatus;
-        *size = x.readReply.size();
-        *p = x.readReply.data();
-        return MOBILEGL_OK;
+        // BY SEQ, WHICH IS WHAT THE PARAMETER HAS ALWAYS SAID (P12). The equality this replaced
+        // was true only while every caller read the newest answer; it is what made a deferred
+        // answer unreadable and the create window inert on this transport.
+        for (auto it = x.retained.begin(); it != x.retained.end(); ++it) {
+            if (it->seq != seq) continue;
+            // TAKE-AND-DELETE IS ONE STEP UNDER THE LOCK. The bytes are SWAPPED into the shared
+            // scratch before the entry goes, so whoever is handed the answer is whoever consumed
+            // it - no copy of a large answer, and no window in which a second reader could see
+            // the same seq. (The pointer outlives the lock, as it always has here; this link has
+            // ONE reply reader, and the store's erase is what keeps that an invariant rather
+            // than a hope.)
+            x.readReply.swap(it->bytes);
+            *status = it->status;
+            *size = x.readReply.size();
+            *p = x.readReply.data();
+            x.retained.erase(it);
+            return MOBILEGL_OK;
+        }
+        return x.closed.load() ? MOBILEGL_ERR_TRANSPORT_CLOSED : MOBILEGL_ERR_PROTOCOL_MISMATCH;
     }
     std::uint64_t StreamLink::EventPublishedHead() const {
         return m_impl->memory ? m_impl->E().cmdHead.load(std::memory_order_acquire) : 0;
@@ -584,12 +761,53 @@ namespace MobileGL::MG_Remote::Transport {
     TransportRoleTag StreamLink::Role() const {
         return m_impl->role;
     }
+    void StreamLink::DeclareReplyRead(std::uint64_t seq) {
+        auto& x = *m_impl;
+        if (!x.Client() || !x.memory) return;
+        std::lock_guard<std::mutex> lock(x.replyMutex);
+        // MONOTONE, IN EMISSION ORDER (the wire declares before it publishes, and seqs only ever
+        // grow). An out-of-order or repeated declaration is dropped rather than stored: the first
+        // would break the cursor, and the second is a retry that must not grow the list.
+        if (!x.wanted.empty() && seq <= x.wanted.back()) return;
+        x.wanted.push_back(seq);
+        // AND THE CONSUMED PREFIX IS RELEASED, or the list would grow by one entry per declared
+        // record for the life of the session (4,536 a frame). The cursor's entries can never be
+        // needed again: a seq is answered once.
+        if (x.wantCursor >= 64) {
+            x.wanted.erase(x.wanted.begin(), x.wanted.begin() + static_cast<std::ptrdiff_t>(x.wantCursor));
+            x.wantCursor = 0;
+        }
+    }
+
+    std::uint64_t StreamLink::RetainedOutstanding() const {
+        auto& x = *m_impl;
+        std::lock_guard<std::mutex> lock(x.replyMutex);
+        return static_cast<std::uint64_t>(x.retained.size());
+    }
+    std::uint64_t StreamLink::RetainedTotal() const {
+        return m_impl->retainedTotal;
+    }
+    std::uint64_t StreamLink::SkippedUnwanted() const {
+        return m_impl->skippedUnwanted;
+    }
+    std::uint64_t StreamLink::UnansweredWanted() const {
+        return m_impl->unansweredWanted;
+    }
+
     void StreamLink::Detach() {
         auto& x = *m_impl;
         if (!x.memory) return;
         x.stopping.store(true, std::memory_order_release);
         x.Die(false);
         if (x.reader.joinable()) x.reader.join();
+        // P12: the declared-answer store does not outlive the link. Without this a detached
+        // session leaves up to a frame's worth of answers (and their seqs) resident.
+        {
+            std::lock_guard<std::mutex> lock(x.replyMutex);
+            x.wanted.clear();
+            x.wantCursor = 0;
+            x.retained.clear();
+        }
 #if !defined(_WIN32)
         if (x.fd >= 0) ::close(x.fd);
 #endif

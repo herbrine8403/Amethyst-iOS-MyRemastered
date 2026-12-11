@@ -24,7 +24,7 @@
 //
 // On DirectGLES none of this exists natively - ES has no depth or stencil readback in
 // core - so every assertion here is really an assertion about the shader-sampling
-// emulation. The catch is that some ES drivers accept the reads anyway (Mesa does,
+// emulation. The catch is that some ES drivers accept the reads anyway (llvmpipe does,
 // Adreno does not), which would make the emulation dead code on the very stack the
 // headless suite runs on. That is what the second ctest registration is for: the same
 // scenarios run again with MOBILEGL_ESPRYT_FORCE_DS_READBACK_EMULATION=1, which takes the
@@ -94,19 +94,24 @@ namespace MGITest {
         GLenum AttachmentPointFor(GLenum internalFormat) {
             switch (internalFormat) {
             case GL_DEPTH24_STENCIL8:
-            case GL_DEPTH32F_STENCIL8: return GL_DEPTH_STENCIL_ATTACHMENT;
-            case GL_STENCIL_INDEX8: return GL_STENCIL_ATTACHMENT;
-            default: return GL_DEPTH_ATTACHMENT;
+            case GL_DEPTH32F_STENCIL8:
+                return GL_DEPTH_STENCIL_ATTACHMENT;
+            case GL_STENCIL_INDEX8:
+                return GL_STENCIL_ATTACHMENT;
+            default:
+                return GL_DEPTH_ATTACHMENT;
             }
         }
 
-        bool FormatHasDepth(GLenum internalFormat) { return internalFormat != GL_STENCIL_INDEX8; }
+        bool FormatHasDepth(GLenum internalFormat) {
+            return internalFormat != GL_STENCIL_INDEX8;
+        }
         bool FormatHasStencil(GLenum internalFormat) {
             return internalFormat == GL_DEPTH24_STENCIL8 || internalFormat == GL_DEPTH32F_STENCIL8 ||
                    internalFormat == GL_STENCIL_INDEX8;
         }
 
-        // A framebuffer whose depth/stencil lives in a TEXTURE. The colour attachment is
+        // A framebuffer whose depth/stencil lives in a TEXTURE. The color attachment is
         // there so a stencil-only or depth-only framebuffer still has something to size it.
         DepthSource MakeTextureSource(GLenum internalFormat) {
             DepthSource source;
@@ -198,7 +203,7 @@ namespace MGITest {
 
             // "every value in the region is `expected`" rather than "the middle pixel is":
             // a staging blit that lands the wrong rectangle, or a conversion pass with a
-            // half-texel offset, still gets the centre right.
+            // half-texel offset, still gets the center right.
             static void ExpectAllDepth(const std::vector<float>& values, float expected, const char* what) {
                 size_t bad = 0;
                 float worst = expected;
@@ -208,8 +213,8 @@ namespace MGITest {
                         ++bad;
                     }
                 }
-                EXPECT_EQ(bad, 0u) << what << ": " << bad << " of " << values.size()
-                                   << " depth values differ from " << expected << "; first bad value " << worst
+                EXPECT_EQ(bad, 0u) << what << ": " << bad << " of " << values.size() << " depth values differ from "
+                                   << expected << "; first bad value " << worst
                                    << (std::fabs(worst - kDepthPoison) < 1e-6f
                                            ? " - which is the poison value, so nothing was written at all"
                                            : "");
@@ -224,8 +229,8 @@ namespace MGITest {
                         ++bad;
                     }
                 }
-                EXPECT_EQ(bad, 0u) << what << ": " << bad << " of " << values.size()
-                                   << " stencil values differ from " << expected << "; first bad value " << worst
+                EXPECT_EQ(bad, 0u) << what << ": " << bad << " of " << values.size() << " stencil values differ from "
+                                   << expected << "; first bad value " << worst
                                    << (worst == kStencilPoison
                                            ? " - which is the poison value, so nothing was written at all"
                                            : "");
@@ -258,7 +263,7 @@ namespace MGITest {
             // The claim is read off the SERVER's private log (the backend runs on the apply thread,
             // the server role, on every arm), where ResolveWireDepthStencil says once per arm which
             // one ran and ArmWireDepthResolveOrder states the verdict; keep the phrases in step with
-            // WireFramebuffer.inc and VulkanRenderer.cpp. Every other entry asserts nothing here.
+            // WireFramebuffer.cpp and VulkanRenderer.cpp. Every other entry asserts nothing here.
             //
             // Red once (executed, reverted): EvaluateWireDepthResolveProbe answering Clean for every
             // measurement fails the four Bug entries here (the render-pass line is in the log and
@@ -287,12 +292,14 @@ namespace MGITest {
                     server.find("ResolveWireDepthStencil: resolved by the VK_KHR_depth_stencil_resolve render pass") !=
                     std::string::npos;
                 if (forcedBug || elidedSubject || renderPassDropped) {
-                    EXPECT_TRUE(shaderResolved) << what << ": the server never resolved with the shader pass (probe="
-                                                << probe << ", force-shader=" << renderPassDropped << ")";
-                    EXPECT_FALSE(renderPassResolved)
-                        << what << ": the server resolved with the no-draw render pass, the arm the probe verdict "
-                                   "(or the knob) rules out (probe=" << probe
+                    EXPECT_TRUE(shaderResolved)
+                        << what << ": the server never resolved with the shader pass (probe=" << probe
                         << ", force-shader=" << renderPassDropped << ")";
+                    EXPECT_FALSE(renderPassResolved)
+                        << what
+                        << ": the server resolved with the no-draw render pass, the arm the probe verdict "
+                           "(or the knob) rules out (probe="
+                        << probe << ", force-shader=" << renderPassDropped << ")";
                     if (forcedBug) {
                         EXPECT_NE(server.find("verdict=render-pass-resolve-broken"), std::string::npos)
                             << what << ": the forced `bug` measurement did not evaluate to the defect verdict";
@@ -300,10 +307,11 @@ namespace MGITest {
                     if (elidedSubject) {
                         // The source phrase is the REAL measurement's (a canned one says "forced by"),
                         // and ArmWireDepthResolveOrder states it once per process.
-                        EXPECT_NE(server.find("depth/stencil resolve probe (measured on this device with its render-pass "
-                                              "resolve elided by MGITEST_MAGMA_DEPTH_RESOLVE_PROBE=elide-subject) "
-                                              "verdict=render-pass-resolve-broken"),
-                                  std::string::npos)
+                        EXPECT_NE(
+                            server.find("depth/stencil resolve probe (measured on this device with its render-pass "
+                                        "resolve elided by MGITEST_MAGMA_DEPTH_RESOLVE_PROBE=elide-subject) "
+                                        "verdict=render-pass-resolve-broken"),
+                            std::string::npos)
                             << what << ": the real probe, its render-pass resolve elided, did not report the defect";
                         // DescribeWireDepthResolveFormat's reading, one line per probed format: some
                         // format's render pass matched no texel and kept the sentinel in all 16, and its
@@ -321,8 +329,9 @@ namespace MGITest {
                                 line.find("sentinel 16), shader control 16/16") != std::string::npos;
                         }
                         EXPECT_TRUE(sentinelKeptBesideAResolvedControl)
-                            << what << ": no real reading shows the elided render pass's sentinel kept beside a "
-                                       "shader control that resolved";
+                            << what
+                            << ": no real reading shows the elided render pass's sentinel kept beside a "
+                               "shader control that resolved";
                     }
                     return;
                 }
@@ -331,8 +340,9 @@ namespace MGITest {
                     << what << ": the server's resolve probe did not measure this device's render pass clean";
                 EXPECT_TRUE(renderPassResolved)
                     << what << ": a clean probe verdict must leave the render pass first, and it never resolved";
-                EXPECT_FALSE(shaderResolved) << what << ": the shader pass resolved although the probe found the "
-                                                        "render pass clean";
+                EXPECT_FALSE(shaderResolved) << what
+                                             << ": the shader pass resolved although the probe found the "
+                                                "render pass clean";
             }
         };
 
@@ -516,25 +526,25 @@ namespace MGITest {
     // P7 wave 2-B2 (review round): A MULTISAMPLE DEPTH RESOLVE THAT FLIPS, AND ONE THAT SCALES.
     //
     // GL 4.6 core 18.3.1 asks a multisample blit for identical rectangle DIMENSIONS, not for
-    // identical corners - Mesa compares absolute spans - so `glBlitFramebuffer(0, h, w, 0, ...)`
+    // identical corners - a conforming check compares absolute spans - so `glBlitFramebuffer(0, h, w, 0, ...)`
     // out of a multisample framebuffer is legal and owes a mirrored picture, while a blit whose
     // sizes differ is INVALID_OPERATION and owes nothing. The wire arm used to end the SESSION
     // on both: `Magma:multisample-depth-resolve-region` covered the reversed rectangle and the
     // scaled one under one Fatal.
     //
-    // COLOUR AND DEPTH IN ONE CALL, because that is the shape that made this visible: the colour
+    // COLOR AND DEPTH IN ONE CALL, because that is the shape that made this visible: the color
     // arm has handled a flip since P5f and handles a scale as of this package, so
-    // GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT resolved its colour correctly and then died on its
+    // GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT resolved its color correctly and then died on its
     // depth. Asserting both aspects of the same blit is what pins them together.
     //
     // THE BANDS ARE UNEQUAL ON PURPOSE (0.25 bottom / 0.75 top): a flip that did not happen
     // returns the bands the right way up, and a "flip" that merely reordered the readback would
-    // move the colour too - so colour and depth are checked to agree about which way up they are.
+    // move the color too - so color and depth are checked to agree about which way up they are.
     //
     // THE CASE IS ARMED ON THE MAGMA WIRE ARM ONLY, and the two gates below say which of the
     // other arms that discover it (the suite is registered whole on the monolith DirectVulkan
     // arm and on every DirectGLES arm) owe this picture and do not yet produce it. Both are
-    // recorded debts (notes/p7/magma-b2.md §6), not agreements with the wrong answer:
+    // recorded debts (§6), not agreements with the wrong answer:
     //   - Espryt (DirectGLES, monolith and split alike): the flipped resolve writes nothing and
     //     raises no error, and the scaled one raises no error either. P3b/P4b.
     //   - the monolith DirectVulkan arm: `VulkanRenderer.cpp` refuses a depth blit with a
@@ -560,9 +570,10 @@ namespace MGITest {
     TEST_F(DepthStencilReadbackMatrixScenario, AFlippedMultisampleResolveMirrorsTheBandsAndAScaleDeclines) {
         if (!Ready()) return;
         if (Gl().BackendName() != "DirectVulkan") {
-            GTEST_SKIP() << "Espryt (" << Gl().BackendName() << ") does not produce this picture yet: a "
+            GTEST_SKIP() << "Espryt (" << Gl().BackendName()
+                         << ") does not produce this picture yet: a "
                             "flipped multisample depth resolve writes nothing with no error and a scaled "
-                            "one raises no INVALID_OPERATION - a P3b/P4b debt (notes/p7/magma-b2.md §6)";
+                            "one raises no INVALID_OPERATION - a P3b/P4b debt (§6)";
         }
         if (!PeekSplitRuntime().transportResolved) {
             GTEST_SKIP() << "the monolith DirectVulkan transport (this process resolved no split "
@@ -570,7 +581,7 @@ namespace MGITest {
                             "depth blit (\"depth blits with flipped rectangles are not supported yet\", "
                             "destination untouched, no error) and scales a multisample depth blit GL "
                             "calls INVALID_OPERATION - a wire-vs-monolith divergence where the wire arm "
-                            "is the correct one; the monolith fix is P13/G1-bound (notes/p7/magma-b2.md §6)";
+                            "is the correct one; the monolith fix is P13/G1-bound (§6)";
         }
         DepthSource multisampled = MakeRenderbufferSource(GL_DEPTH24_STENCIL8, 4);
         if (!SourceIsUsable()) {
@@ -611,8 +622,8 @@ namespace MGITest {
         glBindFramebuffer(GL_READ_FRAMEBUFFER, multisampled.fbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolved.fbo);
         glDisable(GL_SCISSOR_TEST);
-        glBlitFramebuffer(0, kHeight, kWidth, 0, 0, 0, kWidth, kHeight,
-                          GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+        glBlitFramebuffer(0, kHeight, kWidth, 0, 0, 0, kWidth, kHeight, GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT,
+                          GL_NEAREST);
         glFinish();
         EXPECT_EQ(FirstGLError(), 0u) << "a flipped multisample resolve is a legal blit";
 
@@ -624,11 +635,11 @@ namespace MGITest {
         const std::vector<float> top = ReadDepthFloat(0, kHeight - kHeight / 4, kWidth, kHeight / 4);
         EXPECT_EQ(FirstGLError(), 0u);
         ExpectAllDepth(top, 0.25f, "flipped resolve: the destination's top band");
-        // Colour went the same way up, through the arm that could already do this.
-        std::array<GLubyte, 4> colour{};
-        glReadPixels(kWidth / 2, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, colour.data());
-        EXPECT_EQ(colour, (std::array<GLubyte, 4>{0, 255, 0, 255}))
-            << "flipped resolve: colour and depth must agree about which way up the blit landed";
+        // Color went the same way up, through the arm that could already do this.
+        std::array<GLubyte, 4> color{};
+        glReadPixels(kWidth / 2, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, color.data());
+        EXPECT_EQ(color, (std::array<GLubyte, 4>{0, 255, 0, 255}))
+            << "flipped resolve: color and depth must agree about which way up the blit landed";
 
         // THE STENCIL ASPECT, NARROW AND OFFSET ON BOTH SIDES. The copy-out moves one aspect
         // through a buffer one row per region, and a depth/stencil buffer<->image copy wants
@@ -643,8 +654,8 @@ namespace MGITest {
             constexpr int kSx = 5, kSy = 8, kDx = 20, kDy = 4, kW = 29, kH = 32;
             glBindFramebuffer(GL_READ_FRAMEBUFFER, multisampled.fbo);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolved.fbo);
-            glBlitFramebuffer(kSx, kSy + kH, kSx + kW, kSy, kDx, kDy, kDx + kW, kDy + kH,
-                              GL_STENCIL_BUFFER_BIT, GL_NEAREST);
+            glBlitFramebuffer(kSx, kSy + kH, kSx + kW, kSy, kDx, kDy, kDx + kW, kDy + kH, GL_STENCIL_BUFFER_BIT,
+                              GL_NEAREST);
             glFinish();
             EXPECT_EQ(FirstGLError(), 0u) << "a flipped, narrow multisample stencil resolve is a legal blit";
             glBindFramebuffer(GL_FRAMEBUFFER, resolved.fbo);
@@ -661,14 +672,19 @@ namespace MGITest {
                     }
                     const int got = stencil[static_cast<size_t>(y) * kWidth + x];
                     if (got != want) {
-                        if (bad == 0) { firstX = x; firstY = y; firstGot = got; firstWant = want; }
+                        if (bad == 0) {
+                            firstX = x;
+                            firstY = y;
+                            firstGot = got;
+                            firstWant = want;
+                        }
                         ++bad;
                     }
                 }
             }
             EXPECT_EQ(bad, 0u) << "flipped narrow stencil resolve: " << bad << " of " << stencil.size()
-                               << " stencil values are wrong; first at (" << firstX << ", " << firstY
-                               << "): got " << firstGot << ", want " << firstWant;
+                               << " stencil values are wrong; first at (" << firstX << ", " << firstY << "): got "
+                               << firstGot << ", want " << firstWant;
         }
         // The two flipped resolves above are the only ones in this case that reach an arm: every
         // leg below declines on its shape first.
@@ -679,8 +695,7 @@ namespace MGITest {
         ASSERT_EQ(FirstGLError(), 0u);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, multisampled.fbo);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolved.fbo);
-        glBlitFramebuffer(0, 0, kWidth, kHeight, 0, 0, kWidth / 2, kHeight / 2,
-                          GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+        glBlitFramebuffer(0, 0, kWidth, kHeight, 0, 0, kWidth / 2, kHeight / 2, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
         glFinish(); // the decline's error rides a later reply under a transport
         EXPECT_EQ(FirstGLError(), GLenum(GL_INVALID_OPERATION))
             << "a scaled multisample resolve is INVALID_OPERATION, not a picture";
@@ -689,10 +704,10 @@ namespace MGITest {
                        "the declined scale must have left the destination alone");
         EXPECT_EQ(FirstGLError(), 0u) << "the session survived the decline";
 
-        // THE SAME SCALE WITH COLOUR IN THE MASK. An erroring blit writes nothing (18.3.1), so
-        // the colour attachment must come through untouched too. The colour arm CAN scale a
+        // THE SAME SCALE WITH COLOR IN THE MASK. An erroring blit writes nothing (18.3.1), so
+        // the color attachment must come through untouched too. The color arm CAN scale a
         // multisample resolve on its own, and it runs before the depth arm - so a decline
-        // decided per aspect scaled and wrote the colour and then raised the error on the
+        // decided per aspect scaled and wrote the color and then raised the error on the
         // depth. The shape is decided once, before any aspect, and this is what pins it.
         glBindFramebuffer(GL_FRAMEBUFFER, resolved.fbo);
         ClearDepthStencil(GL_DEPTH24_STENCIL8, 0.5f, kPrimeStencil);
@@ -710,7 +725,7 @@ namespace MGITest {
         std::array<GLubyte, 4> untouched{};
         glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, untouched.data());
         EXPECT_EQ(untouched, (std::array<GLubyte, 4>{0, 0, 255, 255}))
-            << "the declined COLOR|DEPTH scale must not have written its colour either";
+            << "the declined COLOR|DEPTH scale must not have written its color either";
         ExpectAllDepth(ReadDepthFloat(0, 0, kWidth, kHeight), 0.5f,
                        "the declined COLOR|DEPTH scale must have left the depth alone");
         EXPECT_EQ(FirstGLError(), 0u) << "the session survived the combined decline";
@@ -732,7 +747,7 @@ namespace MGITest {
         // destination the round-2 pre-pass left to the per-aspect lambdas, on the belief that a
         // default draw framebuffer behind a multisample read was the resolve arm's region Fatal
         // whatever the shape - but that arm asks the shape question BEFORE its region check, so
-        // a scaled COLOR|DEPTH resolve onto the window scaled and wrote its colour through the
+        // a scaled COLOR|DEPTH resolve onto the window scaled and wrote its color through the
         // swapchain blit and then recorded INVALID_OPERATION on its depth: the partial effect
         // the previous leg pins for a user framebuffer, reproduced on the only other kind of
         // destination there is. The window is primed MAGENTA at depth 0.625 - values no other
@@ -743,7 +758,7 @@ namespace MGITest {
         // surface, read the same priming and passed for nothing; pointing the probes at the
         // user framebuffer now fails on both aspects, shown once and restored. The source (red
         // below, green above) is blown up over the whole of the window, and three probes - a
-        // corner, the centre, the far corner - must all still read the priming on both
+        // corner, the center, the far corner - must all still read the priming on both
         // aspects. The harness's pbuffer default framebuffer has no other way of being looked
         // at than glReadPixels, which is what both probes use.
         {
@@ -776,13 +791,13 @@ namespace MGITest {
                 std::array<GLubyte, 4> window{};
                 glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, window.data());
                 EXPECT_EQ(window, (std::array<GLubyte, 4>{255, 0, 255, 255}))
-                    << "the declined COLOR|DEPTH scale onto the window must not have written its colour at ("
-                    << x << ", " << y << ")";
+                    << "the declined COLOR|DEPTH scale onto the window must not have written its color at (" << x
+                    << ", " << y << ")";
                 float depth = kDepthPoison;
                 glReadPixels(x, y, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
                 EXPECT_NEAR(depth, 0.625f, 1.0f / 4096.0f)
-                    << "the declined COLOR|DEPTH scale onto the window must have left its depth alone at ("
-                    << x << ", " << y << ")";
+                    << "the declined COLOR|DEPTH scale onto the window must have left its depth alone at (" << x << ", "
+                    << y << ")";
             }
             EXPECT_EQ(FirstGLError(), 0u) << "the session survived the default-framebuffer decline";
         }
@@ -829,7 +844,7 @@ namespace MGITest {
         // enough for a CPU rasterizer, plus the matrix's own rectangle.
         const Extent extents[] = {{1, 1}, {256, 1}, {1, 256}, {kWidth, kHeight}};
 
-        const auto makePair = [](GLenum internalFormat, int width, int height, GLuint (&fbo)[2], GLuint (&rbo)[2]) {
+        const auto makePair = [](GLenum internalFormat, int width, int height, GLuint(&fbo)[2], GLuint(&rbo)[2]) {
             glGenFramebuffers(2, fbo);
             glCreateRenderbuffers(2, rbo);
             for (int i = 0; i < 2; ++i) {
@@ -1123,7 +1138,13 @@ namespace MGITest {
         if (!Ready()) return;
         DepthSource source = MakeTextureSource(GL_DEPTH_COMPONENT32F);
         ASSERT_TRUE(SourceIsUsable());
-        struct Sample { float depth; GLbyte byte; GLshort shortValue; GLint intValue; GLushort halfBits; };
+        struct Sample {
+            float depth;
+            GLbyte byte;
+            GLshort shortValue;
+            GLint intValue;
+            GLushort halfBits;
+        };
         const Sample samples[] = {
             {0.0f, 0, 0, 0, 0x0000},
             {0.5f, 64, 16384, 1073741824, 0x3800},
@@ -1142,10 +1163,11 @@ namespace MGITest {
                 std::vector<Value> values(static_cast<size_t>(kWidth) * kHeight, static_cast<Value>(-37));
                 glGetTexImage(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT, type, values.data());
                 EXPECT_EQ(FirstGLError(), 0u) << "depth=" << sample.depth << " type=" << type;
-                const auto bad = std::count_if(values.begin(), values.end(), [&](Value value) { return value != expected; });
+                const auto bad =
+                    std::count_if(values.begin(), values.end(), [&](Value value) { return value != expected; });
                 EXPECT_EQ(bad, 0) << "depth=" << sample.depth << " type=" << type
-                                 << " first=" << static_cast<long long>(values[0])
-                                 << " expected=" << static_cast<long long>(expected);
+                                  << " first=" << static_cast<long long>(values[0])
+                                  << " expected=" << static_cast<long long>(expected);
             };
             read(GL_BYTE, sample.byte);
             read(GL_SHORT, sample.shortValue);
@@ -1188,8 +1210,8 @@ namespace MGITest {
         GLuint copy = 0;
         glGenTextures(1, &copy);
         glBindTexture(GL_TEXTURE_2D, copy);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, kWidth, kHeight, 0, GL_DEPTH_STENCIL,
-                     GL_UNSIGNED_INT_24_8, nullptr);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, kWidth, kHeight, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8,
+                     nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, 0, 0, kWidth, kHeight, 0);
@@ -1256,9 +1278,9 @@ namespace MGITest {
         Gl().EndFrame();
     }
 
-    // The PACK pixel-store parameters apply to a depth read exactly as they do to a colour
+    // The PACK pixel-store parameters apply to a depth read exactly as they do to a color
     // one, and the gap regions they create must be left alone.
-    TEST_F(DepthStencilReadbackMatrixScenario, DepthReadbackHonoursThePackPixelStoreParameters) {
+    TEST_F(DepthStencilReadbackMatrixScenario, DepthReadbackHonorsThePackPixelStoreParameters) {
         if (!Ready()) return;
         DepthSource source = MakeTextureSource(GL_DEPTH_COMPONENT24);
         ASSERT_TRUE(SourceIsUsable());

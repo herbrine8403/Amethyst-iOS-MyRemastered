@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+# MobileGL - scripts/ci/protocol_revision_pin.py
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Licensed under the GNU Lesser General Public License v3.0:
+#   https://www.gnu.org/licenses/gpl-3.0.txt
+#   https://www.gnu.org/licenses/lgpl-3.0.txt
+# SPDX-License-Identifier: LGPL-3.0-only
+# End of Source File Header
+
 """The control-schema revision pin (P7 wave 2-F, F fix round; PH-7 (4) review).
 
 MOBILEGL_PROTOCOL_CONTROL_REVISION (MobileGL/MG_Remote/Protocol/mg_protocol_base.h) is mixed into
@@ -10,7 +18,7 @@ surface as a silently absent field - the exact failure the revision was added to
 
 This script pins the two together. protocol_revision_pins.json beside it is a table
 {revision: sha256(protocol.fbs)} of the schema each revision was minted for. The check reads the
-header's current revision, hashes protocol.fbs (line endings normalised, so a CRLF checkout hashes
+header's current revision, hashes protocol.fbs (line endings normalized, so a CRLF checkout hashes
 the same bytes as an LF one) and refuses when the current revision has no row or its row is not
 the file's digest. Both directions are covered: a schema edit that forgot the bump is red (stale
 row), and a bump that forgot the table is red (no row), so the table cannot fall behind the header.

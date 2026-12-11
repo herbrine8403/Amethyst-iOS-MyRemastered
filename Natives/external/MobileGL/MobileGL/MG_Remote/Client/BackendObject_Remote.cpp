@@ -16,6 +16,7 @@
 
 #include "../Server/ServerLoop.h"
 
+#include <MG_Impl/Pipe/SlotAllocator.h>
 #include <MG_State/EGLState/Core.h>
 #include <MG_Util/Debug/Log.h>
 
@@ -24,7 +25,7 @@
 // library but never constructs one.
 namespace MobileGL::MG_Backend {
     extern UniquePtr<BackendObject>& pActiveBackendObject;
-}
+} // namespace MobileGL::MG_Backend
 
 namespace MobileGL::MG_Remote::Client {
 
@@ -32,29 +33,12 @@ namespace MobileGL::MG_Remote::Client {
 
         // ---- the EGL seam ------------------------------------------------------------------
         //
-        // THE NINE EGL VIRTUALS CALL v1's TWELVE FORWARDERS AND NOTHING ELSE. c1 round 1 built
-        // its own trampolines over ServerLoop's control channel and ServerLoop::Backend(),
-        // which ran the right driver call on the right thread and was still wrong, because
-        // three of the twelve do MORE than forward:
-        //
-        //   ServerMakeEGLCurrent   re-publishes the caps snapshot after the server's own
-        //                          InitCapabilities has run (R-12 arm (a))
-        //   ServerInitCapabilities the same, on the explicit path
-        //   ServerSetWindowHandle  hands the surface to the server's backend
-        //
-        // Calling `Backend()->MakeEGLCurrent(...)` skips the republish, so the client's mirror
-        // keeps the snapshot Accept() sent BEFORE any context existed - every limit, every
-        // advertised extension and the compile-env fingerprint read off an empty backend, with
-        // InitCapabilities below happily reporting success because a snapshot did arrive once.
-        // That is the failure this seam exists to make impossible: there is no second route to
-        // the server's EGL, so there is no route that can skip what the forwarder does.
-        //
-        // The forwarders pack a SurfaceControlFrame and block on mgl-srv-apply themselves (P5f
-        // fc; the channel was a function-pointer mailbox before that) and run INLINE when the
-        // caller is already on that thread, so this file needs no frame, no per-call args
-        // struct, and no null-backend check of its own - the dispatch's null-backend arm is the
-        // one place that answers "the bring-up did not complete", and it answers `false` rather
-        // than crashing or succeeding locally.
+        // The EGL virtuals call the Server* forwarders (ServerLoop.h) and nothing else, because
+        // some do more than forward: ServerMakeEGLCurrent and ServerInitCapabilities republish
+        // the caps snapshot after the server's InitCapabilities, and ServerSetWindowHandle hands
+        // the surface to the server's backend; calling the backend directly would leave the caps
+        // mirror on the pre-context snapshot. The forwarders block on mgl-srv-apply (inline when
+        // already on it) and answer false when the bring-up did not complete.
 
         // CapsMirror's adoption hook. A free function because the hook is a raw function
         // pointer (ID-8: this can fire on a path that must not allocate), and it reaches the
@@ -95,9 +79,9 @@ namespace MobileGL::MG_Remote::Client {
     // ---- the eight pure virtuals ----------------------------------------------------------
 
     void BackendObject_Remote::Initialize() {
-        // NOT FORWARDED. The server's own BackendObject_DirectGLES is created and initialised
+        // NOT FORWARDED. The server's own BackendObject_DirectGLES is created and initialized
         // by v1's ServerLoop, on the apply thread, before this object exists; forwarding here
-        // would be a second Initialize() on an already-initialised backend. What this call
+        // would be a second Initialize() on an already-initialized backend. What this call
         // does is drain whatever the handshake left and take the caps that came with it.
         if (ClientSession* session = ClientSession::Active()) {
             session->PumpControlPlane();
@@ -107,7 +91,7 @@ namespace MobileGL::MG_Remote::Client {
 
     Bool BackendObject_Remote::InitCapabilities() {
         // Reached from the base class's MakeEGLCurrent, lazily, once per surface lifetime
-        // (BackendObject.cpp:341-347). By this point MakeEGLCurrent below has already run the
+        // (EGLSurfaceRegistry::MakeCurrent). By this point MakeEGLCurrent below has already run the
         // SERVER's MakeEGLCurrent on the apply thread, whose own base class ran the server
         // backend's InitCapabilities and whose ServerSession re-published the snapshot - so
         // the client's job here is to pick that snapshot up. R-12: re-arrival IS the
@@ -145,12 +129,14 @@ namespace MobileGL::MG_Remote::Client {
 
     Bool BackendObject_Remote::InitWindowSurface() {
         // The real surface work happened on the apply thread inside the server backend's own
-        // ActivateEGLSurface; this is the client's half of the base state machine and has
+        // activation; this is the client's half of the base state machine and has
         // nothing of its own to do.
         return true;
     }
 
-    Bool BackendObject_Remote::InitPbufferSurface(EGLint, EGLint) { return true; }
+    Bool BackendObject_Remote::InitPbufferSurface(EGLint, EGLint) {
+        return true;
+    }
 
     const RendererInfo& BackendObject_Remote::GetRendererInfo() const {
         // TRAP 1: a reference, so the storage is the mirror's and not a temporary's.
@@ -198,7 +184,7 @@ namespace MobileGL::MG_Remote::Client {
     // ---- the nine EGL lifecycle virtuals ---------------------------------------------------
     //
     // FORWARD FIRST, THEN RUN THE BASE. The server has to own the context before the client's
-    // base class latches "the surface is initialised" and calls InitCapabilities, because
+    // base class latches "the surface is initialized" and calls InitCapabilities, because
     // InitCapabilities' answer comes from a snapshot the server can only publish once its own
     // InitCapabilities has run.
 
@@ -208,15 +194,14 @@ namespace MobileGL::MG_Remote::Client {
         return MG_Backend::BackendObject::InitializeEGLDisplay(dpy, major, minor);
     }
 
-    Bool BackendObject_Remote::CreateEGLWindowSurface(EGLSurface surface,
-                                                      const MG_Backend::WindowHandle& handle) {
+    Bool BackendObject_Remote::CreateEGLWindowSurface(EGLSurface surface, const MG_Backend::WindowHandle& handle) {
         // The handle first: the server's backend has to know which window it is about to make
         // a surface for, and ServerSetWindowHandle is the only way to tell it.
         WaitForApplyBeforeEglForwarder("CreateEGLWindowSurface");
         // P12 (D1): unless the window is the SERVER's - then there is no handle of ours to tell.
         if (MG_Config::ServerOwnedWindowSurfaces()) return CreateServerOwnedWindowSurface(surface, handle);
         Server::ServerSetWindowHandle(handle);
-        if (!Server::ServerCreateEGLWindowSurface(surface, handle)) return false;
+        if (!Server::ServerCreateEGLWindowSurface(surface, handle, EGLRegistry().RegistrationDisplay())) return false;
         // The server's surface init published the default framebuffer's shape as a
         // surface-changed EVENT (P5c ev): DirectGLES' depth/stencil format, Magma's
         // swapchain extent. Apply it NOW - the RPC's return is a moment the apply thread
@@ -225,11 +210,24 @@ namespace MobileGL::MG_Remote::Client {
         // depth24+stencil8 surface, and every buffer allocated from that answer is
         // blit-incompatible with the real thing).
         if (ClientSession* session = ClientSession::Active()) session->DrainPublishedEvents();
-        return MG_Backend::BackendObject::CreateEGLWindowSurface(surface, handle);
+        if (!MG_Backend::BackendObject::CreateEGLWindowSurface(surface, handle)) return false;
+        NoteHomed(surface);
+        return true;
     }
 
     Bool BackendObject_Remote::ResizeEGLWindowSurface(EGLSurface surface, Uint32 width, Uint32 height) {
         WaitForApplyBeforeEglForwarder("ResizeEGLWindowSurface");
+        // A surface with no server side on this session (its session was lost) takes the size
+        // into its registration only; it is re-created at that size when it is next used.
+        {
+            const auto lock = EGLRegistry().Lock();
+            if (EGLRegistry().IsRegistered(surface) && m_homedSurfaces.count(surface) == 0) {
+                // A server-owned one asks the fresh session's window for this size, as a resize would.
+                if (ClientSession::IsServerOwnedWindowSurface(surface))
+                    m_serverOwnedRequests[surface] = {width, height};
+                return MG_Backend::BackendObject::ResizeEGLWindowSurface(surface, width, height);
+            }
+        }
         // P12 review fix: a surface on the SERVER's window is resized by resizing that window. The
         // server asks its display for the size and answers with the extent the window really took,
         // and that - not the size asked for, which EGLImpl already wrote into the EGL state - is what
@@ -240,9 +238,11 @@ namespace MobileGL::MG_Remote::Client {
             if (!reply.ok) {
                 MGLOG_E("MG_Remote client: the server could not resize the server-owned window surface to %ux%u "
                         "(channel rc=%d, refusal %s)",
-                        width, height, static_cast<int>(reply.transport), Server::SurfaceRefusalCodeName(reply.refusal));
+                        width, height, static_cast<int>(reply.transport),
+                        Server::SurfaceRefusalCodeName(reply.refusal));
                 return false;
             }
+            NoteServerOwnedRequest(surface, width, height);
             const Uint32 realWidth = reply.width != 0 ? reply.width : width;
             const Uint32 realHeight = reply.height != 0 ? reply.height : height;
             if (MG_State::pEGLContext) {
@@ -267,10 +267,37 @@ namespace MobileGL::MG_Remote::Client {
         return MG_Backend::BackendObject::ResizeEGLWindowSurface(surface, width, height);
     }
 
+    void BackendObject_Remote::RefreshSurfaceExtent(EGLSurface surface) {
+        if (!ClientSession::IsServerOwnedWindowSurface(surface)) return;
+        ClientSession* session = ClientSession::Active();
+        if (session == nullptr) return;
+        // The known-idle instant every EGL forwarder drains at: the server has applied what this client
+        // published, so the events it posted for it - a resized window's extent - are all there.
+        WaitForApplyBeforeEglForwarder("QuerySurface");
+        session->DrainPublishedEvents();
+    }
+
     Bool BackendObject_Remote::CreateEGLPbufferSurface(EGLSurface surface, EGLint width, EGLint height) {
+        return CreatePbufferOnServer(surface, width, height, /*standIn=*/false);
+    }
+
+    Bool BackendObject_Remote::CreateEGLSurfacelessStandIn(EGLDisplay display, EGLSurface surface, EGLint width,
+                                                           EGLint height) {
+        const auto lock = EGLRegistry().Lock();
+        const auto previousDisplay = EGLRegistry().SetRegistrationDisplay(display);
+        const Bool created = CreatePbufferOnServer(surface, width, height, /*standIn=*/true);
+        EGLRegistry().SetRegistrationDisplay(previousDisplay);
+        if (!created) return false;
+        m_standInSurfaces.insert(surface);
+        return true;
+    }
+
+    Bool BackendObject_Remote::CreatePbufferOnServer(EGLSurface surface, EGLint width, EGLint height, Bool standIn) {
         WaitForApplyBeforeEglForwarder("CreateEGLPbufferSurface");
         Server::SurfaceRefusalCode refusal = Server::SurfaceRefusalCode::None;
-        if (!Server::ServerCreateEGLPbufferSurface(surface, width, height, &refusal)) {
+        if (!Server::ServerCreateEGLPbufferSurface(surface, width, height, &refusal,
+                                                   standIn ? Server::kPbufferFlagSurfacelessStandIn : 0u,
+                                                   EGLRegistry().RegistrationDisplay())) {
             if (refusal == Server::SurfaceRefusalCode::SurfaceModeMismatch) {
                 // P12 (D4), named on THIS side too: the server logged its half.
                 MGLOG_E("MG_Remote client: SurfaceModeMismatch - eglCreatePbufferSurface (%dx%d) in a session "
@@ -284,13 +311,15 @@ namespace MobileGL::MG_Remote::Client {
         // Same drain as the window surface: InitPbufferSurface publishes the default
         // framebuffer's depth/stencil format on SEG_EVENT from inside this very RPC.
         if (ClientSession* session = ClientSession::Active()) session->DrainPublishedEvents();
-        return MG_Backend::BackendObject::CreateEGLPbufferSurface(surface, width, height);
+        if (!MG_Backend::BackendObject::CreateEGLPbufferSurface(surface, width, height)) return false;
+        NoteHomed(surface);
+        return true;
     }
 
     namespace {
         // THE CLIENT'S OWN RECORD OF A SERVER-OWNED WINDOW NEEDS A NON-NULL HANDLE, and a headless
-        // client has none: BackendObject::RegisterEGLWindowSurface refuses a null handle, and that
-        // base class is in the pull build (G1). This address stands in for it. It is never
+        // client has none: EGLSurfaceRegistry::RegisterWindowSurface refuses a null handle, and that
+        // class is in the pull build (G1). This address stands in for it. It is never
         // dereferenced - the client's InitWindowSurface is a no-op - and never crosses the wire
         // (the ServerOwned frame carries token 0).
         char g_serverOwnedWindowPlaceholder = 0;
@@ -298,8 +327,8 @@ namespace MobileGL::MG_Remote::Client {
 
     Bool BackendObject_Remote::CreateServerOwnedWindowSurface(EGLSurface surface,
                                                               const MG_Backend::WindowHandle& handle) {
-        const Server::ServerOwnedWindowReply reply =
-            Server::ServerCreateServerOwnedWindowSurface(surface, handle.Width, handle.Height);
+        const Server::ServerOwnedWindowReply reply = Server::ServerCreateServerOwnedWindowSurface(
+            surface, handle.Width, handle.Height, EGLRegistry().RegistrationDisplay());
         if (!reply.ok) {
             // P12: FAILS BY NAME ON THIS SIDE TOO. The server logged its reason; the reply's refusal
             // code is what lets this line say the same thing instead of "ok=false".
@@ -356,24 +385,42 @@ namespace MobileGL::MG_Remote::Client {
         if (local.Handle == nullptr) local.Handle = &g_serverOwnedWindowPlaceholder;
         local.Width = reply.width;
         local.Height = reply.height;
-        return MG_Backend::BackendObject::CreateEGLWindowSurface(surface, local);
+        if (!MG_Backend::BackendObject::CreateEGLWindowSurface(surface, local)) return false;
+        NoteServerOwnedRequest(surface, handle.Width, handle.Height);
+        NoteHomed(surface);
+        return true;
     }
 
-    Bool BackendObject_Remote::MakeEGLCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read,
-                                              EGLContext ctx) {
+    Bool BackendObject_Remote::MakeEGLCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx) {
         // FORWARD FIRST, THEN RUN THE BASE. The server has to own the context before the base
-        // class latches "the surface is initialised" and calls InitCapabilities, because
+        // class latches "the surface is initialized" and calls InitCapabilities, because
         // InitCapabilities' answer comes from a snapshot the server can only publish once its
         // own InitCapabilities has run - and ServerMakeEGLCurrent is what publishes it.
         WaitForApplyBeforeEglForwarder("MakeEGLCurrent");
-        if (!Server::ServerMakeEGLCurrent(dpy, draw, read, ctx)) return false;
+        const Bool release = draw == EGL_NO_SURFACE && read == EGL_NO_SURFACE && ctx == EGL_NO_CONTEXT;
+        // A RELEASE ALWAYS SUCCEEDS ON A LOST SESSION. Its server has nothing left to unbind, and
+        // an application releasing a lost context before it destroys it - the order EGL asks for -
+        // must not be told EGL_BAD_ACCESS and left with the lost context still current.
+        if (release && ClientSession::SessionLatchedLost()) {
+            return MG_Backend::BackendObject::MakeEGLCurrent(dpy, draw, read, ctx);
+        }
+        // A surface a lost session had gets its server side back before anything is bound to it.
+        if (!release && (!EnsureSurfaceHomed(draw) || (read != draw && !EnsureSurfaceHomed(read)))) return false;
+        // The frame carries the context's CLIENT TOKEN rather than its handle (the server's
+        // MakeCurrent arm binds the session to it before the native bind). Identity is all the
+        // server reads from the field otherwise, and a token is as unique as a handle.
+        const Uint64 contextToken =
+            (ctx != EGL_NO_CONTEXT && MG_State::pEGLContext) ? MG_State::pEGLContext->GetContextClientToken(ctx) : 0;
+        const EGLContext wireContext =
+            contextToken != 0 ? reinterpret_cast<EGLContext>(static_cast<std::uintptr_t>(contextToken)) : ctx;
+        if (!Server::ServerMakeEGLCurrent(dpy, draw, read, wireContext)) return false;
         if (!MG_Backend::BackendObject::MakeEGLCurrent(dpy, draw, read, ctx)) return false;
 
         // R-12 ARM (a) ON EVERY SUCCESSFUL MAKE-CURRENT (codex 12). ServerMakeEGLCurrent above
         // republishes the caps snapshot on every call (ServerLoop.cpp:613-628), but the base
         // class only runs InitCapabilities - the one place that pumps and refreshes - on the
-        // FIRST make-current per surface (BackendObject.cpp:341-347). A repeated make-current
-        // onto an already-initialised surface therefore left the client mirror one generation
+        // FIRST make-current per surface (EGLSurfaceRegistry::MakeCurrent). A repeated make-current
+        // onto an already-initialized surface therefore left the client mirror one generation
         // behind while unpumped snapshots accumulated, so a cap getter or a shader compile before
         // the next Present read the prior mirror. Adopting here closes that: "a second snapshot
         // arrival IS the invalidation" (R-12) now holds AT the make-current that caused it. It is
@@ -394,38 +441,308 @@ namespace MobileGL::MG_Remote::Client {
 
     Bool BackendObject_Remote::SwapEGLBuffers(EGLDisplay dpy, EGLSurface draw) {
         // NOT FORWARDED, and this is the one that must not be. The base implementation's last
-        // act is GetBackendFunctions().Present() (BackendObject.cpp:396) - which is this
+        // act is GetBackendFunctions().Present() - which is this
         // client's class-B Present EMITTER, the only route by which Present is reached at all
         // (it has zero MG_Impl call sites). Calling Server::ServerSwapEGLBuffers would present
         // on the server directly and put no record on the wire, which is the shape every gate
         // in this phase exists to catch. The forwarder exists for a spawned P6 client whose
         // Present record cannot carry the swap; in P5 it has no caller and that is deliberate.
+        if (!EnsureSurfaceHomed(draw)) return false;
         return MG_Backend::BackendObject::SwapEGLBuffers(dpy, draw);
     }
 
-    void BackendObject_Remote::SetEGLSwapInterval(Int interval) {
-        // OVERRIDDEN BECAUSE THE BASE WOULD FATAL. BackendObject.cpp:402 null-checks
-        // GetBackendFunctions().SetSwapInterval and calls it when non-null - one of the 41
-        // null checks R-4 turns into "always supported" - and SetSwapInterval is class C, so
-        // the base implementation would abort on every eglSwapInterval. The answer is the
-        // caps-mirror-read rule's general shape: the question "can the presentation path take
-        // an interval" belongs to the server, so it is asked of the server.
-        Server::ServerSetEGLSwapInterval(interval);
+    // The damage rides in the present record the base's Present emitter writes (EmitPresent takes it
+    // from the session); the swap is otherwise the plain one above.
+    Bool BackendObject_Remote::SwapEGLBuffersWithDamage(EGLDisplay dpy, EGLSurface draw,
+                                                        const MG_Util::Damage::Region& damage) {
+        ClientSession* session = ClientSession::Active();
+        if (session != nullptr) session->SetPendingPresentDamage(damage);
+        const Bool swapped = SwapEGLBuffers(dpy, draw);
+        // A swap refused before it reached the emitter must not leave its damage for the next one.
+        if (session != nullptr) session->SetPendingPresentDamage(MG_Util::Damage::Region::Full());
+        return swapped;
     }
+
+    // No SetEGLSwapInterval here any more (P10 B): the base class calls the emit table's slot,
+    // which is now Server::ServerSetEGLSwapInterval itself (EmitTables.cpp).
 
     void BackendObject_Remote::ReleaseEGLSurface(EGLSurface surface) {
         // P12: a released server-owned surface stops taking the server window's geometry.
         if (ClientSession* session = ClientSession::Active()) session->ForgetServerOwnedWindowSurface(surface);
-        Server::ServerReleaseEGLSurface(surface);
+        // Only a surface the current session's server has: one a lost session had is gone with it.
+        Bool homed = false;
+        {
+            const auto lock = EGLRegistry().Lock();
+            homed = m_homedSurfaces.erase(surface) != 0;
+            m_standInSurfaces.erase(surface);
+            m_serverOwnedRequests.erase(surface);
+        }
+        if (homed && !ClientSession::SessionLatchedLost()) Server::ServerReleaseEGLSurface(surface);
         MG_Backend::BackendObject::ReleaseEGLSurface(surface);
     }
 
     void BackendObject_Remote::ReleaseEGLResources() {
         // BLOCKING BY CONTRACT (ServerLoop.h's header note): MobileGL::Destroy()
         // (MobileGL/Init.cpp:68) walks on the moment this returns, and the server still holds
-        // the context until the apply thread has run it.
-        Server::ServerReleaseEGLResources();
+        // the context until the apply thread has run it. A lost session's server holds nothing.
+        if (!ClientSession::SessionLatchedLost()) Server::ServerReleaseEGLResources();
+        {
+            const auto lock = EGLRegistry().Lock();
+            m_homedSurfaces.clear();
+            m_standInSurfaces.clear();
+        }
         MG_Backend::BackendObject::ReleaseEGLResources();
+    }
+
+    void BackendObject_Remote::OnSessionReplaced() {
+        const auto lock = EGLRegistry().Lock();
+        EGLRegistry().ResetRuntimeState();
+        m_homedSurfaces.clear();
+        for (const auto& [id, references] : m_sessionSharedImages)
+            m_lostSessionSharedImages.insert(id);
+        m_sessionSharedImages.clear();
+        // The display the application initialized is initialized on the new server too: its
+        // surfaces and contexts are created against it from here on.
+        for (const EGLDisplay display : EGLRegistry().InitializedDisplays()) {
+            if (!Server::ServerInitializeEGLDisplay(display, nullptr, nullptr)) {
+                MGLOG_E("MG_Remote client: the fresh session's server did not initialize the display; "
+                        "surfaces and contexts on it will fail");
+            }
+        }
+        if (ClientSession* session = ClientSession::Active()) session->PumpControlPlane();
+        RefreshFormatCapabilities();
+    }
+
+    Bool BackendObject_Remote::EnsureSurfaceHomed(EGLSurface surface) {
+        if (surface == EGL_NO_SURFACE) return true;
+        const auto lock = EGLRegistry().Lock();
+        if (m_homedSurfaces.count(surface) != 0) return true;
+        const auto registered = EGLRegistry().Find(surface);
+        // Unknown to this object: the base class's own checks answer for it.
+        if (!registered) return true;
+        const MG_Backend::EGLSurfaceRegistry::SurfaceState state = *registered;
+        Bool recreated = false;
+        const char* kind = "pbuffer";
+        if (state.Kind == MG_Backend::EGLSurfaceRegistry::SurfaceKind::Pbuffer) {
+            const Uint32 flags = m_standInSurfaces.count(surface) != 0 ? Server::kPbufferFlagSurfacelessStandIn : 0u;
+            recreated = Server::ServerCreateEGLPbufferSurface(surface, state.Width, state.Height, nullptr, flags,
+                                                              state.Display);
+        } else if (ClientSession::IsServerOwnedWindowSurface(surface)) {
+            kind = "server-owned window";
+            // The window is asked for what the application asked for (its own size for a surface
+            // created without one), not for the extent it had: that would fix its size for good.
+            const auto requested = m_serverOwnedRequests.find(surface);
+            const Uint32 wantWidth = requested != m_serverOwnedRequests.end() ? requested->second.first : 0u;
+            const Uint32 wantHeight = requested != m_serverOwnedRequests.end() ? requested->second.second : 0u;
+            const Server::ServerOwnedWindowReply reply =
+                Server::ServerCreateServerOwnedWindowSurface(surface, wantWidth, wantHeight, state.Display);
+            recreated = reply.ok;
+            if (recreated && reply.width != 0 && reply.height != 0) {
+                if (MG_State::pEGLContext) {
+                    (void)MG_State::pEGLContext->SetSurfaceExtent(surface, static_cast<EGLint>(reply.width),
+                                                                  static_cast<EGLint>(reply.height));
+                }
+                if (ClientSession* session = ClientSession::Active())
+                    session->NoteServerOwnedWindowSurface(surface, reply.width, reply.height);
+            }
+        } else {
+            kind = "window";
+            Server::ServerSetWindowHandle(state.Window);
+            recreated = Server::ServerCreateEGLWindowSurface(surface, state.Window, state.Display);
+        }
+        if (!recreated) {
+            MGLOG_E("MG_Remote client: the %s surface %p (%dx%d) of a lost session could not be re-created on "
+                    "the fresh one",
+                    kind, static_cast<void*>(surface), state.Width, state.Height);
+            return false;
+        }
+        if (ClientSession* session = ClientSession::Active()) session->DrainPublishedEvents();
+        m_homedSurfaces.insert(surface);
+        MGLOG_I("MG_Remote client: the %s surface %p (%dx%d) of a lost session is re-created on the fresh one "
+                "(EGL keeps surfaces across a context loss; their contents are undefined)",
+                kind, static_cast<void*>(surface), state.Width, state.Height);
+        return true;
+    }
+
+    // ---- shared images ----------------------------------------------------------------------
+    //
+    // One shared_image record each (ClientSession::EmitSharedImage). Allocate/Import/Release are
+    // table operations and order against nothing; Present and Attach ride the ring behind the GL
+    // calls they follow, which is the order they need.
+    Bool BackendObject_Remote::AllocateSharedImage(Uint32 width, Uint32 height, Uint32 fourcc,
+                                                   MG_Backend::SharedImageExport* out) {
+        ClientSession* session = ClientSession::Active();
+        if (session == nullptr || out == nullptr) return false;
+        // A table operation, not a draw: the calling thread's GL state (a lost context, or none) has
+        // no say in whether the server allocates.
+        const ClientSession::ScopedCurrentSessionWork tableOp;
+        MG_Pipe::MGPSharedImageOp op{};
+        op.Op = MG_Pipe::kMGPSharedImageAllocate;
+        op.Format = fourcc;
+        op.Width = width;
+        op.Height = height;
+        MG_Pipe::MGPSharedImageReply reply{};
+        int fd = -1;
+        if (!session->EmitSharedImage(op, -1, &reply, &fd)) return false;
+        out->Id = reply.ImageId;
+        out->Fd = fd;
+        out->Width = reply.Width;
+        out->Height = reply.Height;
+        out->Fourcc = reply.Format;
+        out->Stride = reply.Stride;
+        out->Offset = reply.Offset;
+        out->Modifier = reply.Modifier;
+        out->Plane1Stride = reply.Plane1Stride;
+        out->Plane1Offset = reply.Plane1Offset;
+        {
+            const auto lock = EGLRegistry().Lock();
+            ++m_sessionSharedImages[reply.ImageId];
+        }
+        return true;
+    }
+
+    Bool BackendObject_Remote::ImportSharedImage(int fd, Uint32 width, Uint32 height, Uint32 fourcc, Uint64* outId) {
+        ClientSession* session = ClientSession::Active();
+        if (session == nullptr || fd < 0) return false;
+        const ClientSession::ScopedCurrentSessionWork tableOp;
+        MG_Pipe::MGPSharedImageOp op{};
+        op.Op = MG_Pipe::kMGPSharedImageImport;
+        op.Format = fourcc;
+        op.Width = width;
+        op.Height = height;
+        MG_Pipe::MGPSharedImageReply reply{};
+        if (!session->EmitSharedImage(op, fd, &reply, nullptr)) return false;
+        if (outId != nullptr) *outId = reply.ImageId;
+        {
+            const auto lock = EGLRegistry().Lock();
+            ++m_sessionSharedImages[reply.ImageId];
+        }
+        return true;
+    }
+
+    Bool BackendObject_Remote::ImportSharedImagePlanes(int fd, Uint32 width, Uint32 height, Uint32 fourcc,
+                                                       const MG_Backend::SharedImageImportLayout& layout,
+                                                       Uint64* outId) {
+        ClientSession* session = ClientSession::Active();
+        if (session == nullptr || fd < 0) return false;
+        const ClientSession::ScopedCurrentSessionWork tableOp;
+        MG_Pipe::MGPSharedImageOp op{};
+        op.Op = MG_Pipe::kMGPSharedImageImport;
+        op.Format = fourcc;
+        op.Width = width;
+        op.Height = height;
+        // The planes and hints ride in Damage (MGPImportPlaneWord).
+        op.DamageCount = MG_Pipe::kMGPImportPlaneWords;
+        op.Damage[MG_Pipe::kMGPImportPlaneCount] = static_cast<Int32>(layout.PlaneCount);
+        op.Damage[MG_Pipe::kMGPImportPlane0Offset] = static_cast<Int32>(layout.Offset[0]);
+        op.Damage[MG_Pipe::kMGPImportPlane1Offset] = static_cast<Int32>(layout.Offset[1]);
+        op.Damage[MG_Pipe::kMGPImportPlane0Pitch] = static_cast<Int32>(layout.Pitch[0]);
+        op.Damage[MG_Pipe::kMGPImportPlane1Pitch] = static_cast<Int32>(layout.Pitch[1]);
+        op.Damage[MG_Pipe::kMGPImportYuvColorSpace] = static_cast<Int32>(layout.ColorSpace);
+        op.Damage[MG_Pipe::kMGPImportYuvRange] = static_cast<Int32>(layout.Range);
+        op.Damage[MG_Pipe::kMGPImportYuvSiting] =
+            static_cast<Int32>((layout.SitingX & 0xffffu) | (layout.SitingY << 16));
+        op.Damage[MG_Pipe::kMGPImportModifierLo] = static_cast<Int32>(static_cast<Uint32>(layout.Modifier));
+        op.Damage[MG_Pipe::kMGPImportModifierHi] = static_cast<Int32>(static_cast<Uint32>(layout.Modifier >> 32));
+        op.Damage[MG_Pipe::kMGPImportHasModifier] = layout.HasModifier ? 1 : 0;
+        MG_Pipe::MGPSharedImageReply reply{};
+        if (!session->EmitSharedImage(op, fd, &reply, nullptr)) return false;
+        if (outId != nullptr) *outId = reply.ImageId;
+        {
+            const auto lock = EGLRegistry().Lock();
+            ++m_sessionSharedImages[reply.ImageId];
+        }
+        return true;
+    }
+
+    Bool BackendObject_Remote::ReleaseSharedImage(Uint64 id) {
+        ClientSession* session = ClientSession::Active();
+        if (session == nullptr || !session->Started()) return false;
+        // An image of a lost session is gone with its server; the fresh one never issued its id.
+        {
+            const auto lock = EGLRegistry().Lock();
+            const auto held = m_sessionSharedImages.find(id);
+            // Nothing to release on the new server, and nothing that failed: the reference died with
+            // its session.
+            if (held == m_sessionSharedImages.end()) return m_lostSessionSharedImages.erase(id) != 0;
+            if (--held->second == 0) m_sessionSharedImages.erase(held);
+        }
+        const ClientSession::ScopedCurrentSessionWork tableOp;
+        MG_Pipe::MGPSharedImageOp op{};
+        op.Op = MG_Pipe::kMGPSharedImageRelease;
+        op.ImageId = id;
+        return session->EmitSharedImage(op, -1, nullptr, nullptr);
+    }
+
+    Bool BackendObject_Remote::PresentToSharedImage(Uint64 id, const MG_Util::Damage::Region& region) {
+        ClientSession* session = ClientSession::Active();
+        if (session == nullptr) return false;
+        if (!HoldsSharedImage(id)) return false; // a lost session's image: gone with its server
+        MG_Pipe::MGPSharedImageOp op{};
+        op.Op = MG_Pipe::kMGPSharedImagePresent;
+        op.ImageId = id;
+        op.DamageCount = MG_Util::Damage::PackRects(region, op.Damage, MG_Pipe::kMGPMaxDamageRects);
+        return session->EmitSharedImage(op, -1, nullptr, nullptr);
+    }
+
+    // In the stream, so the server answers for the buffer the records after it draw into.
+    Bool BackendObject_Remote::QueryBufferAge(Bool damageRegionFollows, EGLint* age) {
+        ClientSession* session = ClientSession::Active();
+        if (session == nullptr || age == nullptr) return false;
+        MG_Pipe::MGPSharedImageOp op{};
+        op.Op = MG_Pipe::kMGPSharedImageQueryBufferAge;
+        op.Format = damageRegionFollows ? MG_Pipe::kMGPBufferAgeDamageRegionFollows : 0u;
+        MG_Pipe::MGPSharedImageReply reply{};
+        if (!session->EmitSharedImage(op, -1, &reply, nullptr)) return false;
+        *age = std::max<EGLint>(reply.BufferAge, 0);
+        return true;
+    }
+
+    // In the stream too: it has to reach the server before the frame's first draw.
+    Bool BackendObject_Remote::SetDamageRegion(const MG_Util::Damage::Region& region) {
+        ClientSession* session = ClientSession::Active();
+        if (session == nullptr) return false;
+        MG_Pipe::MGPSharedImageOp op{};
+        op.Op = MG_Pipe::kMGPSharedImageSetDamageRegion;
+        op.DamageCount = MG_Util::Damage::PackRects(region, op.Damage, MG_Pipe::kMGPMaxDamageRects);
+        return session->EmitSharedImage(op, -1, nullptr, nullptr);
+    }
+
+    Bool BackendObject_Remote::AttachSharedImageToTexture(Uint64 textureLifetimeId, Uint64 id) {
+        ClientSession* session = ClientSession::Active();
+        if (session == nullptr) return false;
+        if (!HoldsSharedImage(id)) return false; // an EGLImage of a lost session: its image is gone
+        MG_Pipe::MGPSharedImageOp op{};
+        op.Op = MG_Pipe::kMGPSharedImageAttach;
+        op.ImageId = id;
+        // The handle the texture's resource records were published under (TextureEmit's own
+        // AcquireTexture is this call on the same lifetime id).
+        op.Texture = MG_Pipe::MGPipeSlots().Acquire(MG_Pipe::MGPipeKind::Texture, textureLifetimeId);
+        return session->EmitSharedImage(op, -1, nullptr, nullptr);
+    }
+
+    Bool BackendObject_Remote::FlushSharedImageAccesses() {
+        ClientSession* session = ClientSession::Active();
+        if (session == nullptr || !session->Started()) return false;
+        if (m_sharedImageFlushedAt != 0 && session->LastPublishedSeq() == m_sharedImageFlushedAt) return true;
+        MG_Pipe::MGPSharedImageOp op{};
+        op.Op = MG_Pipe::kMGPSharedImageFlush;
+        const Bool published = session->EmitSharedImage(op, -1, nullptr, nullptr);
+        m_sharedImageFlushedAt = session->LastPublishedSeq();
+        return published;
+    }
+
+    Bool BackendObject_Remote::CreateNativeFence(int* fence) {
+        *fence = -1;
+        ClientSession* session = ClientSession::Active();
+        if (session == nullptr || !session->Started()) return false;
+        MG_Pipe::MGPSharedImageOp op{};
+        op.Op = MG_Pipe::kMGPSharedImageNativeFence;
+        MG_Pipe::MGPSharedImageReply reply{};
+        if (!session->EmitSharedImage(op, -1, &reply, fence)) return false;
+        // It published what a flush would: a flush right after it has nothing new to say.
+        m_sharedImageFlushedAt = session->LastPublishedSeq();
+        return true;
     }
 
     // NO strong CreateRemoteBackendObject() lives here, and the reason is a link fact, not an

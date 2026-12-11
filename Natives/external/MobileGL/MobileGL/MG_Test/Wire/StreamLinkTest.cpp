@@ -1,4 +1,11 @@
+// MobileGL - MobileGL/MG_Test/Wire/StreamLinkTest.cpp
+// Copyright (c) 2025-2026 MobileGL-Dev
+// Licensed under the GNU Lesser General Public License v3.0:
+//   https://www.gnu.org/licenses/gpl-3.0.txt
+//   https://www.gnu.org/licenses/lgpl-3.0.txt
 // SPDX-License-Identifier: LGPL-3.0-only
+// End of Source File Header
+
 #include <MG_Remote/Transport/StreamLink.h>
 #include <MG_Remote/Transport/SessionRings.h>
 #include <gtest/gtest.h>
@@ -116,6 +123,11 @@ namespace {
         Queue(2, 2);
         ASSERT_EQ(client.Flush(), MOBILEGL_OK);
         ASSERT_EQ(apply.WaitForWork(2000), SessionWait::Reached);
+        // P12: AN ANSWER IS KEPT ONLY IF SOMEBODY DECLARED IT WILL BE READ. Seq 1 is deliberately
+        // NOT declared - this case is about an unwanted reply not disturbing a later one - and
+        // seq 2 is, because the case reads it. Both records cross either way: the declaration
+        // changes whether the LINK keeps the answer, never whether the server sends it.
+        client.DeclareReplyRead(2);
         ASSERT_TRUE(apply.ApplyOne([&](const RingRecordView&) {
             const std::uint64_t value = 11;
             EXPECT_EQ(server.PostReply(1, 0, &value, sizeof value), MOBILEGL_OK);
@@ -135,6 +147,95 @@ namespace {
         std::uint64_t value;
         std::memcpy(&value, p, sizeof value);
         EXPECT_EQ(value, 22u);
+    }
+
+    // ---- P12: AND THE REPLY A READER COMES BACK FOR IS READABLE BY ITS SEQ ----
+    //
+    // The case above reads the NEWEST answer, which is the only one a single-slot link could ever
+    // hand back. The create window defers up to four answers and takes them in order, so the OLDEST
+    // of them has to still be readable after newer ones have arrived - and against a
+    // replace-on-arrival slot it was not: every drain read failed PROTOCOL_MISMATCH for ever, the
+    // window stayed full, and every create fell back to the blocking path. Measured on the device
+    // before this: 4,536 creates, 4,536 of them blocking, `pending` pinned at 4, refusals 0, wall
+    // clock 29.0 s against 30.1 s with the window off. This is the transport half of that fix.
+    TEST_F(StreamPair, AnOlderReplyIsStillReadableByItsSeq) {
+        Queue(1, 1);
+        Queue(2, 2);
+        Queue(3, 3);
+        ASSERT_EQ(client.Flush(), MOBILEGL_OK);
+        ASSERT_EQ(apply.WaitForWork(2000), SessionWait::Reached);
+        for (std::uint64_t seq = 1; seq <= 3; ++seq)
+            client.DeclareReplyRead(seq);
+        for (std::uint64_t seq = 1; seq <= 3; ++seq) {
+            ASSERT_TRUE(apply.ApplyOne([&](const RingRecordView&) {
+                const std::uint64_t value = seq * 11;
+                EXPECT_EQ(server.PostReply(seq, 0, &value, sizeof value), MOBILEGL_OK);
+            }));
+        }
+        apply.RetireThrough(3);
+        ASSERT_EQ(server.FlushProgress(), MOBILEGL_OK);
+        ASSERT_EQ(publish.WaitForApplied(3, 2000), SessionWait::Reached);
+        // OLDEST FIRST, which is the order the window's drain takes them in.
+        for (std::uint64_t seq = 1; seq <= 3; ++seq) {
+            std::int32_t status = -1;
+            const void* p = nullptr;
+            std::uint64_t size = 0;
+            ASSERT_EQ(client.ReadReply(seq, &status, &p, &size), MOBILEGL_OK) << "seq " << seq;
+            ASSERT_EQ(size, sizeof(std::uint64_t)) << "seq " << seq;
+            std::uint64_t value = 0;
+            std::memcpy(&value, p, sizeof value);
+            EXPECT_EQ(value, seq * 11) << "seq " << seq;
+            EXPECT_EQ(status, 0) << "seq " << seq;
+        }
+    }
+
+    // =====================================================================================
+    // P12: THE DECLARED-ANSWER STORE - WHAT A BOUNDED BUFFER OF "THE LAST N" COULD NOT DO
+    // =====================================================================================
+    //
+    // The create window defers an answer across an unbounded amount of other traffic (measured on
+    // the device: ~1,000 records between two creates) and a buffer of the last N answers has always
+    // moved on by the time the reader comes back - `want=310` on every miss while the ring spanned
+    // [1175..1504]. Ring 8 -> 1024 as an experiment made every deferred answer come back, and these
+    // two cases are what replaces that stand-in: an answer is kept because somebody DECLARED it
+    // will be read, so the retained set is bounded by the client's own deferral depth.
+    TEST_F(StreamPair, ADeclaredAnswerSurvivesFarMoreInterveningAnswersThanAnyFixedBuffer) {
+        constexpr std::uint64_t kIntervening = 64;
+        client.DeclareReplyRead(1);
+        const std::uint64_t wanted = 0x5EED;
+        ASSERT_EQ(server.PostReply(1, 0, &wanted, sizeof wanted), MOBILEGL_OK);
+        // SIXTY-FOUR answers nobody declared. Under "keep the last N" - any N this link has ever
+        // had - seq 1 is gone by the end of this loop; under a declaration it is untouched, which
+        // is the whole difference between a bound and a probability.
+        for (std::uint64_t seq = 2; seq <= kIntervening + 1; ++seq) {
+            const std::uint64_t junk = seq;
+            ASSERT_EQ(server.PostReply(seq, 0, &junk, sizeof junk), MOBILEGL_OK);
+        }
+        EXPECT_TRUE(Eventually([&] { return client.SkippedUnwanted() >= kIntervening; }))
+            << "the undeclared answers were not dropped: " << client.SkippedUnwanted();
+        std::int32_t status = -1;
+        const void* p = nullptr;
+        std::uint64_t size = 0;
+        ASSERT_EQ(client.ReadReply(1, &status, &p, &size), MOBILEGL_OK)
+            << "the declared answer did not survive " << kIntervening << " intervening ones";
+        ASSERT_EQ(size, sizeof(std::uint64_t));
+        std::uint64_t value = 0;
+        std::memcpy(&value, p, sizeof value);
+        EXPECT_EQ(value, wanted);
+        EXPECT_EQ(status, 0);
+        // AND TAKING IT RELEASED IT: the store holds only what is still outstanding, which is why
+        // its capacity can be tied to the window's depth rather than to the server's answer rate.
+        EXPECT_EQ(client.RetainedOutstanding(), 0u);
+        EXPECT_EQ(client.RetainedTotal(), 1u);
+    }
+
+    TEST_F(StreamPair, AnAnswerNobodyDeclaredIsNotKeptAtAll) {
+        const std::uint64_t value = 7;
+        ASSERT_EQ(server.PostReply(1, 0, &value, sizeof value), MOBILEGL_OK);
+        EXPECT_TRUE(Eventually([&] { return client.SkippedUnwanted() >= 1; }));
+        EXPECT_EQ(client.RetainedOutstanding(), 0u)
+            << "an undeclared answer was retained: the store would grow with the SERVER's answer"
+               " rate, which is what makes any capacity a matter of luck";
     }
 
     TEST_F(StreamPair, EventDrainReturnsCreditAndClearsRemoteFullLatch) {
@@ -270,7 +371,7 @@ namespace {
 
     // PH-7 (4), ID-P7-3, through the Transport factory pair ServerSession::Accept uses so that
     // session code never names the concrete link (scripts/ci/link_seam_purity.py). In the
-    // production order: created without a descriptor, endpoints initialised, then bound once.
+    // production order: created without a descriptor, endpoints initialized, then bound once.
     // A second bind, and a bind onto a link the factory did not make as a stream, are refused
     // and leave the descriptor with the caller; the bound link then carries a record.
     TEST(StreamLinkFactory, DeferredServerLinkBindsOnceAndThenCarriesARecord) {

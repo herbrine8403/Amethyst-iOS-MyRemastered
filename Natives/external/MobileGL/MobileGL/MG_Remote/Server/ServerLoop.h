@@ -6,66 +6,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
-// The apply thread and the server's private backend object. Owner: package v1 - the highest
-// risk item in P5. Signatures by c0.
-//
-// WHY THE THREAD IS THE POINT. DirectGLES has 16 IsBackendContextCurrentOnThisThread() guards
-// (DirectGLES.cpp:12034..12428) and Managers.cpp has 16 CanTouchGLNow() guards (:1494..:3428);
-// every one of them DEGRADES when the answer is false - fences become always-signaled, queries
-// return null handles, Present creates no frame fence so the buffer pool's recycle watermark
-// never advances, and the two persistent-map acquisitions (Managers.cpp:1494, :2170) DECLINE,
-// which would make PersistentCoherentMapScenario unreachable. Making the apply thread the
-// context owner for life turns all 32 of those answers true on the server and removes the
-// whole degradation class at once. It is also exactly the shape P6's spawned server inherits.
-//
-// P5 BUILDS ONE THREAD, NOT TWO. No mgl-srv-io: inproc's control plane is in the same process.
-// P6 splits it.
-//
-// PARKING AND SHUTDOWN. The thread parks on Doorbell::Wait(consumerParked, ready, spinUs,
-// kWaitForever) and shuts down when Wait returns false with Dead() set. TWO things can un-park a
-// kWaitForever waiter, not one, and the difference is the whole of review m-4: for the STOP case a
-// plain Doorbell::Notify() is sufficient, because m_stopRequested is in the park predicate and
-// Stop() publishes it BEFORE it rings (Doorbell.h re-tests ready() after every Park return);
-// Doorbell::Kill() (Doorbell.h, CondVarDoorbell::Kill) is load-bearing only for a predicate
-// that has NOTHING to see, which is why the redcheck's park-predicate-loses-control entry - the one that drops the
-// control flag FROM the predicate - is the case that actually times out. Kill BEFORE join; join
-// before the client frees any emitter-owned Vector; and the join must be bounded (that test uses
-// 5 s) so a regression is a red test and not a hung CI job.
-//
-// THE EGL OWNERSHIP MOVE, AS MEASURED (ID-54; review v2 item 10 and N-3). The native
-// eglMakeCurrent for a surface runs ONCE PER CONTEXT LIFETIME on this thread and the context is
-// then held for life. That "once" lives in TWO layers, because one is not enough:
-// DirectGLES::MakeCurrent always calls native eglMakeCurrent and rewrites the owner (codex C7),
-// and it is reached twice per bring-up - once from InitPbufferSurface/InitWindowSurface when the
-// surface is CREATED, and once more from the client's first eglMakeCurrent. So (1)
-// ServerMakeEGLCurrent classifies the request against the tuple it last bound
-// (ClassifyEglMakeCurrent): an identical repeat is a no-op, and the R-12 republish decision for
-// it is "nothing to republish" (ID-67: the client's mirror generation must not move); a different
-// tuple is a real forwarded bind AND a caps republish; a client release-current is RECORDED
-// (ClientReleaseCount) and NOT forwarded. And (2) BackendObject_DirectGLES::MakeEGLCurrent, under
-// an active transport only, skips the native call when the requested draw surface is the one
-// already natively current on this thread (IsBackendContextCurrentOnThisThread, which is EGL
-// ground truth) AND the virtual tuple is the one that bind was for - or the bind is the surface's
-// own creation, which the first tuple adopts; a different virtual context onto the same surface
-// binds natively again, because MakeCurrent's invalidations describe the frontend context that
-// changed (ID-67). Measured at the EGL function
-// table by ServerLoopTest's C7 control on a real llvmpipe context: surface creation + two
-// identical make-currents + a client release + a bind after the release = ONE native
-// eglMakeCurrent, ZERO native releases, and the apply thread still the owner afterwards. So
-// DirectGLES.cpp's six cache invalidations run once per context lifetime rather than once per
-// client make-current, and the 16 IsBackendContextCurrentOnThisThread() / 16 CanTouchGLNow()
-// sites answer TRUE on the server. The tuple is FORGOTTEN (N-3) on every event after which the
-// native context it names may be gone - ReleaseEGLResources, ReleaseEGLSurface of the surface it
-// names, a surface (re)creation, backend destruction - so a recycled handle value after a destroy
-// is a real bind again and never a silent no-context-current. The client's nine EGL virtuals
-// become BLOCKING control requests executed here. ReleaseEGLResources and
-// ~BackendObject_DirectGLES MUST be blocking: MobileGL::Destroy() (MobileGL/Init.cpp:68)
-// otherwise walks on while the server still holds the context.
-//
-// THE FALLBACK IS PRE-DECLARED, NOT INVENTED UNDER PRESSURE (R-1). If the context migration is
-// still not running ClearThenReadPixels at the end of v1's fourth working day, the integrator -
-// not the package - declares `inproc-inline`: the client thread drains the ring itself, no
-// thread is created, no context migrates, and a second package picks up the thread arm.
+// The apply thread (mgl-srv-apply) and the server's private backend object. The apply thread
+// owns the backend's native EGL context for the context's whole life, so the backend's
+// IsBackendContextCurrentOnThisThread() / CanTouchGLNow() guards answer true on the server
+// instead of degrading. The client's EGL calls reach it as blocking control requests (the
+// Server* forwarders below); ARCHITECTURE.md §15.5 has the make-current dedup and teardown rules.
+// Stop() publishes m_stopRequested, which is in the park predicate, before it rings, so a plain
+// Notify un-parks the thread; the join is bounded so a lost wakeup fails instead of hanging.
 
 #pragma once
 #include <Includes.h>
@@ -85,125 +32,47 @@
 
 namespace MobileGL::MG_Remote::Server {
 
-    // ---------------------------------------------------------------------------------
-    // THE APPLY-THREAD IDENTITY, AS ONE INTEGER (P5d round 3, package D)
-    // ---------------------------------------------------------------------------------
-    //
-    // OnApplyThread() is the predicate under EVERY role guard on both hot paths -
-    // RefuseLegacyBufferArmFromApplyThread in BufferObject's accessors, PersistentMapTracker::
-    // OnServerRole, ClientSession::RefusePipeInputsTouchWhileApplierOwnsIt, RunsAsTheServerRole,
-    // MGPipeRefuseAllocatorFromApplyThread, RefuseLegacyTextureArmFromApplyThread. simpleperf at
-    // head 56a77348 (FCL + Minecraft, VD12, Adreno 830) measured it at 2.66% self / 3.64%
-    // inclusive ON THE CLIENT THREAD, for an answer that is "no" every single time.
-    //
-    // The old body paid five times over for that "no": ServerLoopInstance()'s function-static
-    // guard byte, an acquire load of m_running, an acquire load of an atomic<std::thread::id>,
-    // std::this_thread::get_id(), and a thread::id comparison that is an out-of-line
-    // pthread_equal through the PLT (@plt was 6.1% of the apply thread). None of it carries
-    // information the guard needs. A live thread's identity is already sitting in a
-    // register-cheap place - the thread pointer, TPIDR_EL0 on aarch64 - so the loop publishes
-    // ITS identity as a plain integer here and every caller compares one relaxed load against
-    // one register read, inline, with no call and no singleton.
-    //
-    // ZERO MEANS "NO APPLY THREAD IS RUNNING", which is exactly the answer m_running == false
-    // used to give: the key is published as the apply thread's FIRST act (ApplyThreadMain) and
-    // cleared in the same m_controlMutex critical section that clears m_running on the way out
-    // (ApplyThreadMain's C2 exit block), so "key != 0" and "m_running" move together and the
-    // window in which a live-but-exiting apply thread answers true is byte-for-byte the old
-    // one. The ServerLoop object still OWNS the key - nothing but ApplyThreadMain writes it -
-    // it simply no longer has to be reached through the singleton to be read.
+    // The apply-thread identity. OnApplyThread() sits under every role guard on the per-draw hot
+    // paths, so it is one inline read of the caller's own TLS word: no call, atomic or singleton.
+    // It is a per-thread fact because a process runs one apply thread per served session.
+    //   t_onApplyThread   the calling thread is an apply thread. ApplyThreadMain raises it before
+    //                     it applies anything and lowers it in the m_controlMutex section that
+    //                     clears m_running.
+    //   g_applyThreadKey  how many apply threads this process runs; Managers.cpp reads `!= 0` as
+    //                     "an apply thread is running somewhere". No hot path reads it.
     namespace Detail {
-        // RELAXED ON BOTH SIDES, and that is a claim about recycling, not a shrug. The only
-        // dangerous outcome would be a NEW thread that reuses the exited apply thread's TLS
-        // block (hence its thread pointer) while still reading the pre-clear key. It cannot
-        // happen: the clear is sequenced before the apply thread's exit, the exit releases the
-        // TLS block under libc's own lock, and the thread that later receives that block takes
-        // the same lock - so the clear happens-before any load the new thread performs, and
-        // coherence forbids a relaxed load from reading a value that a happens-before store
-        // overwrote. A stale ZERO is harmless in the other direction: a thread that is not the
-        // apply thread wants "false" anyway, and the apply thread always reads its own store.
-        //
-        // No acquire is needed for a second reason: this is an IDENTITY, not a handshake. No
-        // caller publishes data through it; the real ordering lives in the ring, the doorbell
-        // and m_controlMutex.
-        inline std::atomic<Uint64> g_applyThreadKey{0};
+        // A fresh thread's TLS word is zero-initialized, so a thread that inherits the exited
+        // apply thread's TLS block - the recycling case the old relaxed-load argument was about -
+        // starts out answering false and can only become the apply thread by running
+        // ApplyThreadMain. There is no stale value to read and nothing to order.
+        inline thread_local Bool t_onApplyThread = false;
 
-        // The calling thread's identity as the same integer. aarch64 - the split's only
-        // measured target - reads TPIDR_EL0 with a single instruction and no call. Everywhere
-        // else falls back to std::this_thread::get_id() memcpy'd into the key: still one libc
-        // call, but the atomic<thread::id> load and the out-of-line pthread_equal that
-        // dominated the old body are gone either way. x86_64 is deliberately NOT on the
-        // builtin path - __builtin_thread_pointer only grew x86 support in clang 17 / GCC 11
-        // and older toolchains accept __has_builtin for it and then fail in codegen, which is
-        // a build break on the desktop ctest lane for a target whose frame rate nobody
-        // measures.
-        //
-        // A LIVE THREAD'S KEY IS NEVER 0 on either path (a thread pointer is a real TLS
-        // address; std::this_thread::get_id() on a running thread is never the
-        // default-constructed id, whose object representation is the all-zero one on every
-        // library in scope), which is what lets 0 mean "nobody".
-        //
-        // THE SELECTOR IS A BUILD KNOB, NOT A HEADER SECRET (review round 3). This header is
-        // pulled into MG_State, MG_Impl and MG_Test translation units now, so the name carries
-        // the MOBILEGL_DETAIL_ prefix to read as internal, it is #ifndef-guarded so a toolchain
-        // whose __has_builtin(__builtin_thread_pointer) answers 1 and then fails in codegen can
-        // be steered off the path with -DMOBILEGL_DETAIL_APPLY_THREAD_POINTER=0 instead of a
-        // header edit, and it is always DEFINED - to 0 when unavailable - and tested with #if
-        // rather than #ifdef, so that a -D...=0 really disables it instead of being ignored.
-#ifndef MOBILEGL_DETAIL_APPLY_THREAD_POINTER
-#if defined(__aarch64__) && defined(__has_builtin)
-#if __has_builtin(__builtin_thread_pointer)
-#define MOBILEGL_DETAIL_APPLY_THREAD_POINTER 1
-#endif
-#endif
-#endif
-#ifndef MOBILEGL_DETAIL_APPLY_THREAD_POINTER
-#define MOBILEGL_DETAIL_APPLY_THREAD_POINTER 0
-#endif
-        inline Uint64 CurrentThreadKey() {
-#if MOBILEGL_DETAIL_APPLY_THREAD_POINTER
-            return static_cast<Uint64>(reinterpret_cast<std::uintptr_t>(__builtin_thread_pointer()));
-#else
-            const std::thread::id id = std::this_thread::get_id();
-            static_assert(sizeof(std::thread::id) <= sizeof(Uint64),
-                          "std::thread::id does not fit the apply-thread key; this fallback has "
-                          "to hash rather than copy on that platform");
-            // AND IT MUST HAVE NO PADDING (review round 3). Copying the OBJECT REPRESENTATION of
-            // a type that has padding bytes would let two calls ON THE SAME THREAD return
-            // different keys, and OnApplyThread() would then answer FALSE ON THE APPLY THREAD -
-            // a role guard that has stopped guarding, which is the one direction CONTRACT-P5C
-            // rule E says a guard may never fail in (RunSurfaceControlFrame would also lose its
-            // re-entrancy shortcut and the EGL teardown post would deadlock on m_controlDone).
-            // Every library this fallback is built against today wraps a single scalar
-            // (libstdc++ __gthread_t, libc++ __libcpp_thread_id, MSVC unsigned int) and
-            // satisfies this; one that did not is a BUILD ERROR here rather than a silently
-            // dead guard at run time.
-            static_assert(std::has_unique_object_representations_v<std::thread::id>,
-                          "std::thread::id has padding on this platform: copying its object "
-                          "representation would make the apply-thread key unstable within one "
-                          "thread. Hash the id (std::hash<std::thread::id>) instead.");
-            Uint64 key = 0;
-            std::memcpy(&key, &id, sizeof(id));
-            return key;
-#endif
-        }
+        // The count of live apply threads, as a relaxed atomic: an identity-like gauge, not a
+        // handshake (the real ordering lives in the ring, the doorbell and m_controlMutex), and
+        // its one reader wants "is it zero".
+        inline std::atomic<Uint64> g_applyThreadKey{0};
     } // namespace Detail
 
-    // ---------------------------------------------------------------------------------
-    // P12 (on-screen server window), D4: ONE SURFACE MODE PER SESSION
-    // ---------------------------------------------------------------------------------
-    //
-    // "Only one of the two rendering paths is active at a time, decided at context creation": a
-    // session's mode latches at its FIRST successful surface creation - a ServerOwned window makes
-    // it on-screen, a pbuffer makes it offscreen - and a later surface of the OTHER kind in the same
-    // session is refused by name (SurfaceRefusal::SurfaceModeMismatch: reply ok=false, logged, the
-    // session NOT latched). Windows the client names itself (the X11/Win32/None tokens CONTRACT-P6
-    // D8 has yet to close) are neither kind and neither latch nor are refused: nothing about them
-    // changes here. Reset by ServerLoop::Start, i.e. per session.
-    enum class SessionSurfaceMode : Uint8 { None, OnScreen, Offscreen };
+    // One surface mode per session. It latches at the session's first successful surface
+    // creation: a ServerOwned window makes it on-screen, a pbuffer offscreen. A later surface of
+    // the other kind is refused with SurfaceModeMismatch (reply ok=false, nothing latched).
+    // Client-named windows (X11/Win32/None) and the surfaceless stand-in pbuffer neither latch
+    // nor are refused. The mode is a loop member reset by ServerLoop::Start, so each session
+    // latches on its own; it is not read from MOBILEGL_IPC_SURFACE, because one process's
+    // environment cannot speak for every session a unified server runs.
+    enum class SessionSurfaceMode : Uint8 {
+        None,
+        OnScreen,
+        Offscreen
+    };
     const char* SessionSurfaceModeName(SessionSurfaceMode mode);
     // The decision, pure, so a unit case can drive all six pairs without a backend.
     Bool SessionSurfaceModeAdmits(SessionSurfaceMode current, Bool serverOwnedWindow);
+
+    // P14 S2 (SessionRuntime.h): WHICH SESSION THIS LOOP IS, when it is one of several served by
+    // the process. Set by ServerMain::RunSession before Start(); null for every other shape (the
+    // inproc one-process client+server, a unit case), which is what keeps those byte-for-byte.
+    class SessionRuntime;
 
     class ServerLoop {
     public:
@@ -213,6 +82,11 @@ namespace MobileGL::MG_Remote::Server {
         // from one that worked, and the split's whole performance claim rests on both halves
         // landing on fast cores.
         MobileGLResult Start(ServerSession& session);
+
+        // P14 S2. The session this loop belongs to, so its apply thread can open the same thread
+        // scope the control thread has (session/loop/inputs/latch domain/segment resolver).
+        void SetRuntime(SessionRuntime& runtime) { m_runtime = &runtime; }
+        SessionRuntime* Runtime() const { return m_runtime; }
 
         // Kill the doorbell, join the thread (bounded), then destroy the private backend object
         // ON THAT THREAD before it exits. Blocking by contract - see the header note.
@@ -237,31 +111,18 @@ namespace MobileGL::MG_Remote::Server {
         // lookups - take the format cache as a parameter instead. That is six functions across
         // two files, and it is why no thread-keyed shim is needed for MOBILEGL_BUILD_DISAGGREGATED_INPROC.
         MG_Backend::BackendObject* Backend();
+        // Its server hooks (BackendRoles.h); null with no backend. Asked at each use, never kept: a
+        // test may swap the backend under a running apply thread.
+        MG_Backend::ServerHooks* BackendHooks();
 
-        // Run one blocking control request on the apply thread and wait for it. This is how all
-        // nine EGL lifecycle virtuals cross; it is deliberately NOT a queue of async messages,
-        // because every one of them has a return value the caller acts on immediately.
-        //
-        // THE REQUEST IS A VALUE FRAME (P5f, package fc). It used to be a raw function pointer
-        // plus a void* to a stack-local Args struct - neither has a meaning across a process
-        // boundary, which is the whole of P5c audit row G4. Now the slot carries one
-        // SurfaceControlFrame BY VALUE: the op's identity is the frame's `kind`, its arguments
-        // are scalars, and its reply fields come back in the same value when the wait returns.
-        // What did NOT move: the blocking handshake, the one slot, and the apply-thread
-        // ownership. Under spawn the same frame is what SurfaceOpCodec encodes into a
-        // Wire::SurfaceOp - this signature is the seam both transports share.
-        // P6 `cp`: where a control frame goes when the server is ANOTHER PROCESS.
-        //
-        // All twelve Server* forwarders funnel through RunSurfaceControlFrame, so
-        // this is ONE seam rather than twelve (a6 row A4-13 counted them). The
-        // client installs a sink at handshake; with none installed the behaviour
-        // is exactly what it was - post into the one-slot mailbox, or run inline
-        // when we are already on the apply thread.
-        //
-        // A HOOK RATHER THAN A CALL INTO ClientSession, deliberately: the server
-        // half calling the client half is four of the six symbols a6 found
-        // MG_Remote owes itself (a6-link-experiment §5), and this is the one
-        // place that would have added a fifth.
+        // Runs one blocking control request on the apply thread and waits for it; every Server*
+        // EGL forwarder funnels through here. Blocking rather than async, because each caller
+        // acts on the reply at once. The frame crosses by value: `kind` names the op and the
+        // reply fields come back in the same frame; under spawn SurfaceOpCodec encodes it as a
+        // Wire::SurfaceOp. When the server is another process the client installs a
+        // RemoteControlSink at handshake; with none, the frame goes to the one-slot mailbox, or
+        // runs inline when already on the apply thread. A hook rather than a call into
+        // ClientSession, so the server half does not depend on the client half.
         using RemoteControlSink = MobileGLResult (*)(void* user, SurfaceControlFrame& frame);
         void SetRemoteControlSink(RemoteControlSink sink, void* user);
 
@@ -327,11 +188,9 @@ namespace MobileGL::MG_Remote::Server {
         // or more per draw, so the call itself - a cross-library PLT hop - was a measurable
         // share of the cost of the answer.
         static Bool OnApplyThread() {
-            const Uint64 key = Detail::g_applyThreadKey.load(std::memory_order_relaxed);
-            // Short-circuit ON PURPOSE: with TransportMode::Monolith, and in every process
-            // before Start() and after Stop(), the key is 0 and the caller pays one relaxed
-            // load and one branch - it never even reads its own identity.
-            return key != 0 && key == Detail::CurrentThreadKey();
+            // P14 S2: the caller's own TLS word. One constant-initialized load, no atomic, no
+            // comparison and - unlike the process-wide key - the right answer with N sessions.
+            return Detail::t_onApplyThread;
         }
 
         // The CPU mask MOBILEGL_IPC_SERVER_AFFINITY resolved to and sched_setaffinity accepted.
@@ -387,11 +246,11 @@ namespace MobileGL::MG_Remote::Server {
         // a release without forwarding it, and returns whether a native bind happened so the
         // caller (ServerMakeEGLCurrent) knows whether to re-publish the caps snapshot (R-12).
         struct MakeCurrentOutcome {
-            Bool ok = false;            // the request was honoured
+            Bool ok = false;            // the request was honored
             Bool boundNatively = false; // a native eglMakeCurrent ran (=> republish caps)
         };
-        MakeCurrentOutcome ApplyMakeCurrent(MG_Backend::BackendObject* backend, EGLDisplay dpy,
-                                            EGLSurface draw, EGLSurface read, EGLContext ctx);
+        MakeCurrentOutcome ApplyMakeCurrent(MG_Backend::BackendObject* backend, EGLDisplay dpy, EGLSurface draw,
+                                            EGLSurface read, EGLContext ctx);
 
         // N-3: forget the tuple ApplyMakeCurrent last bound. Apply thread only, like the tuple
         // itself (the forwarders that call these run their Args::Run there). Called on every
@@ -407,31 +266,14 @@ namespace MobileGL::MG_Remote::Server {
         void ForgetCurrentTuple();
         void ForgetCurrentTupleIfItNames(EGLSurface surface);
 
-        // Part of the apply thread's park predicate: a posted control request must be able to
-        // un-park a thread waiting on kWaitForever, which a Notify alone cannot do.
-        //
-        // IT READS ONE ATOMIC AND TAKES NO LOCK (P5d round 3, package T item 1). It used to
-        // take m_controlMutex on every call, and the idle poll calls it on every iteration -
-        // once inside the `ready` lambda and once more through PumpControlRequest - which
-        // simpleperf at head 56a77348 measured as ~49% of the whole apply thread's cycles
-        // (mutex::lock 12.4 + mutex::unlock 13.6 + the two pthread_* halves, 58-60% of them
-        // with ApplyThreadMain as the DIRECT caller). An idle poll on an empty ring must cost
-        // loads, not a futex-backed critical section. m_controlPosted is that load; the
-        // mailbox's own fields stay under the mutex and the handshake below is unchanged.
-        //
-        // PUBLIC because ServerLoopTest reads it: the clear side of the shadow has a failure
-        // mode - a shadow left set makes `ready` permanently true and the loop never parks
-        // again - that no other public surface can see.
-        //
-        // READ THE PREDICATE LITERALLY: "a request is POSTED AND NOT YET TAKEN", which is
-        // narrower than the name's "a control request is in flight". The shadow is cleared
-        // when the pump takes the work, not when the work returns, so for the whole duration
-        // of `work(user)` this answers false although m_controlPending is still true and the
-        // poster is still blocked in RunSurfaceControlFrame. That is deliberate - it is a PARK
-        // PREDICATE, and the thread that would act on it is the one running the work - but it
-        // means this is not a liveness query and must not be used as one. The only in-tree
-        // reader outside the test is the apply thread's own `ready` lambda, which by
-        // construction cannot be inside that window.
+        // Part of the apply thread's park predicate: a posted control request must un-park a
+        // thread waiting on kWaitForever, which a Notify alone cannot do. It reads only
+        // m_controlPosted, without the lock, because the idle poll calls it on every iteration and
+        // a mutex here cost about half the apply thread's cycles. It means "posted and not yet
+        // taken": the pump clears it when it takes the work, so it reads false while the work runs
+        // and the poster still waits. Not a liveness query; the only reader is the apply thread's
+        // `ready` lambda. Public so ServerLoopTest can catch a flag left set, which would stop the
+        // loop from ever parking.
         Bool ControlIsPending() const;
 
         // ---- P12 (on-screen server window), D3/D6 -------------------------------------------
@@ -446,12 +288,36 @@ namespace MobileGL::MG_Remote::Server {
         // (NoServerWindow). The ServerOwned arm of the dispatch is its production caller; a test
         // reaches it through RunProbeOnApplyThreadForTesting. The lease is held until the backend
         // has let go of the window: ServerDisplay::Detach's lost hook (D6) or the session's end.
-        MobileGLResult AcquireServerWindow(Uint32 width, Uint32 height, Uint32 timeoutMs,
-                                           ServerWindowLease* out, SurfaceRefusalCode* refusal);
+        MobileGLResult AcquireServerWindow(Uint32 width, Uint32 height, Uint32 timeoutMs, ServerWindowLease* out,
+                                           SurfaceRefusalCode* refusal);
         // APPLY THREAD ONLY: this session's surface mode (D4).
         SessionSurfaceMode SurfaceMode() const { return m_surfaceMode; }
-        // How many times this loop released a lost server window and latched ServerWindowLost (D6).
+        // How many times this loop released a lost server window and latched ServerWindowLost (D6) -
+        // the path of a backend that cannot suspend.
         Uint64 ServerWindowsLost() const { return m_serverWindowsLost.load(std::memory_order_acquire); }
+        // SUSPEND, NOT END. How many times a lost server window SUSPENDED this session (its backend let
+        // go of the window and kept everything else) and how many times a new window resumed it. A
+        // suspended session holds no lease and keeps applying records; its window surfaces draw into
+        // a placeholder until the display attaches a window again.
+        Uint64 ServerWindowsSuspended() const { return m_serverWindowsSuspended.load(std::memory_order_acquire); }
+        Uint64 ServerWindowsResumed() const { return m_serverWindowsResumed.load(std::memory_order_acquire); }
+        // How many times a resize of the leased window was published to the client (the display's
+        // surfaceChanged, answered on the apply thread without waiting for a present).
+        Uint64 ServerWindowResizesPublished() const { return m_serverWindowResizes.load(std::memory_order_acquire); }
+        Bool ServerWindowSuspended() const { return m_serverWindowSuspended.load(std::memory_order_acquire); }
+
+        // TEST SEAM: the backend this loop owns, instead of CreateBackend's (a fake that can or cannot
+        // suspend, for the window-loss cases). Before Start(); fails when one is already installed.
+        MobileGLResult InstallBackendForTesting(UniquePtr<MG_Backend::BackendObject> backend);
+
+        // PROCESS-WIDE TEST SEAM for a server forked from a test (every session's loop reads it; null -
+        // the default - is the production path): the backend surface behind a ServerOwned window
+        // surface. A host has no window a backend can draw into, so a case that serves a stand-in
+        // window gives the backend a surface of the window's extent another way (a pbuffer). Called on
+        // the apply thread with the lease held, in place of CreateEGLWindowSurface.
+        using ServerOwnedSurfaceHook = Bool (*)(MG_Backend::BackendObject* backend, EGLSurface surface,
+                                                const MG_Backend::WindowHandle& window);
+        static void SetServerOwnedSurfaceHookForTesting(ServerOwnedSurfaceHook hook);
 
     private:
         RemoteControlSink m_remoteSink = nullptr;
@@ -459,11 +325,26 @@ namespace MobileGL::MG_Remote::Server {
 
         // P12. The ServerOwned arm of the CreateWindowSurface dispatch (D3, D4).
         MobileGLResult ApplyServerOwnedWindowSurface(MG_Backend::BackendObject* backend, SurfaceControlFrame& frame);
-        // P12 (D6), apply thread: the lost window's backend surface goes, the lease ends, and the
-        // session latches ServerWindowLost. Runs from PumpControlRequest when Detach asked.
+        // P12 (D6), apply thread: the lost window is let go of before the lease ends. A backend that
+        // can suspend releases only what is bound to the window and the session carries on, waiting
+        // for the next window (SuspendLease); otherwise the backend's EGL resources go and the session
+        // latches ServerWindowLost. Runs from PumpControlRequest / DrainRing when Detach asked.
         void ReleaseLostServerWindow();
+        // The old ending: the backend's EGL resources go, the session latches ServerWindowLost by
+        // name with `why`, the lease ends.
+        void LatchServerWindowLost(const char* why);
+        // Apply thread: the window requests ServerWindowLostThunk / ServerWindowAttachedThunk posted.
+        void HandleServerWindowRequests();
+        // Apply thread: a suspended session leases the display's new window and its backend
+        // rebuilds the suspended surfaces on it.
+        void ResumeSuspendedServerWindow();
+        // Apply thread, holding a fresh lease on `lease.window`: the backend rebuilds what it
+        // suspended. False: it could not, and the session latched (LatchServerWindowLost).
+        Bool ResumeServerWindowOnLease(const ServerWindowLease& lease);
         // Ends this loop's display lease if it holds one (after the backend let go of the window).
         void EndServerWindowLease();
+        // The session's end: the lease, and any wait for a window to resume on.
+        void ForgetServerWindow();
         // Review fix: the ResizeWindowSurface arm for a server-owned surface - a geometry request to
         // the display, the backend surface at the window's real extent, that extent in the reply.
         MobileGLResult ApplyServerOwnedWindowResize(MG_Backend::BackendObject* backend, SurfaceControlFrame& frame);
@@ -474,16 +355,47 @@ namespace MobileGL::MG_Remote::Server {
         // ServerDisplay's lost hook: called under the display's lock from Detach's thread. Sets the
         // request and rings the apply thread's bell; never blocks.
         static void ServerWindowLostThunk(void* self);
+        // ServerDisplay's attached hook for a suspended session: the same discipline as the lost one.
+        static void ServerWindowAttachedThunk(void* self);
+        // ServerDisplay's resized hook for the lease holder: the same discipline again.
+        static void ServerWindowResizedThunk(void* self);
+        // Apply thread: the leased window's new extent (the display's) is handed to the backend, which
+        // publishes it to the client now.
+        void PublishServerWindowResize();
+        // Apply thread: the extent a backend publishes for the server window from here on (MGPipe's), and
+        // what this session last handed it.
+        void NoteServerWindowExtent(void* window, Uint32 width, Uint32 height);
         // AcquireFor's cancel predicate: the loop is stopping, or the session latched.
-        static Bool ServerWindowWaitCancelled(void* self);
-        // D4: latched at the session's first successful surface creation; reset by Start().
+        static Bool ServerWindowWaitCanceled(void* self);
+        // D4: latched at the session's first successful surface creation; reset by Start(). Per
+        // session, because the loop is (P14 S2).
         SessionSurfaceMode m_surfaceMode = SessionSurfaceMode::None;
-        // Apply thread only: this loop holds the display's lease.
+        // P14 S2: the session this loop serves, when the process serves several; see SetRuntime.
+        SessionRuntime* m_runtime = nullptr;
+        // Apply thread only: this loop holds the display's lease, on this window.
         Bool m_holdsWindowLease = false;
-        // Set by ServerWindowLostThunk (any thread), taken by the apply thread. Part of the park
-        // predicate, so a parked apply thread wakes for it.
-        std::atomic<Bool> m_windowLostRequested{false};
+        void* m_leasedWindow = nullptr;
+        // The window requests: kWindowLost set by ServerWindowLostThunk, kWindowAttached by
+        // ServerWindowAttachedThunk (any thread), taken by the apply thread. ONE word, so the idle
+        // poll and DrainRing's per-pop check stay one load. Part of the park predicate, so a parked
+        // apply thread wakes for it.
+        static constexpr Uint32 kWindowLost = 1u;
+        static constexpr Uint32 kWindowAttached = 2u;
+        static constexpr Uint32 kWindowResized = 4u;
+        std::atomic<Uint32> m_windowRequests{0};
         std::atomic<Uint64> m_serverWindowsLost{0};
+        // Written by the apply thread, read by tests.
+        std::atomic<Bool> m_serverWindowSuspended{false};
+        std::atomic<Uint64> m_serverWindowsSuspended{0};
+        std::atomic<Uint64> m_serverWindowsResumed{0};
+        // Apply thread only: the geometry this session last asked the display for (0/0 = the
+        // layout's), which a resume asks for again.
+        Uint32 m_serverWindowWantWidth = 0;
+        Uint32 m_serverWindowWantHeight = 0;
+        // Apply thread only: the leased window's extent this session last published.
+        Uint32 m_publishedWindowWidth = 0;
+        Uint32 m_publishedWindowHeight = 0;
+        std::atomic<Uint64> m_serverWindowResizes{0};
 
         void ApplyThreadMain();
         // Runs a posted control frame, if there is one. Returns true if it ran one.
@@ -491,13 +403,15 @@ namespace MobileGL::MG_Remote::Server {
         // The dispatch, on the apply thread (or inline for a re-entrant post): executes the
         // frame's op against the private backend and fills the frame's reply half. The eleven
         // wire+inproc op bodies from the old forwarder Args structs live here now.
-        MobileGLResult ApplySurfaceControlFrame(SurfaceControlFrame& frame,
-                                                 ControlProbeHook probeHook = nullptr, void* probeUser = nullptr);
+        MobileGLResult ApplySurfaceControlFrame(SurfaceControlFrame& frame, ControlProbeHook probeHook = nullptr,
+                                                void* probeUser = nullptr);
         // The caller already holds m_callerMutex; shared by normal and test-probe posting so
         // the probe's metadata is protected for the same lifetime as its frame.
         MobileGLResult PostSurfaceControlFrameWithCallerLock(SurfaceControlFrame& frame);
         // Pops and applies every record currently in the ring; returns how many it applied.
-        Uint64 DrainRing();
+        // `polledHead`: the command ring's head as loaded just before the caller's own fault poll
+        // (0 when the caller did not poll) - records below it need no poll of their own.
+        Uint64 DrainRing(std::uint64_t polledHead = 0);
         void SignalExited();
 
         ServerSession* m_session = nullptr;
@@ -515,10 +429,10 @@ namespace MobileGL::MG_Remote::Server {
         UniquePtr<MG_Backend::BackendObject> m_backend;
 
         // The blocking control channel. ONE slot, because the verb barrier already leaves one
-        // client thread runnable at a time; m_callerMutex serialises anything that is not.
+        // client thread runnable at a time; m_callerMutex serializes anything that is not.
         // The slot carries ONE SurfaceControlFrame BY VALUE (P5f, package fc) - no function
         // pointer, no address of caller storage. The poster's frame is copied in at publish and
-        // the dispatch's reply half is copied back over it before m_controlDone is signalled.
+        // the dispatch's reply half is copied back over it before m_controlDone is signaled.
         std::mutex m_callerMutex;
         std::mutex m_controlMutex;
         // THE MAILBOX'S ONE-BIT SHADOW, and the only field of it the idle poll may read.
@@ -560,6 +474,10 @@ namespace MobileGL::MG_Remote::Server {
         std::mutex m_exitMutex;
         std::condition_variable m_exitCv;
         Bool m_exited = false;
+        // True only while mgl-srv-apply is parked on its consumer bell - the one place a lost
+        // wakeup can strand it. Stop()'s join reads it to tell a lost wakeup (parked: Fatal at
+        // the bound) from a thread that is BUSY in the backend (a GPU stall: waited for longer).
+        std::atomic<Bool> m_applyParked{false};
 
         Uint64 m_affinityMask = 0;
         std::atomic<Uint64> m_drained{0};
@@ -569,10 +487,25 @@ namespace MobileGL::MG_Remote::Server {
         std::atomic<Uint64> m_parkBlocks{0};
         std::atomic<void (*)()> m_beforeRetireHook{nullptr};
         std::atomic<void (*)()> m_betweenRecordsHook{nullptr};
+        // P9 W3, fault injection F2: MOBILEGL_TEST_APPLY_LOG_FLOOD, read by Start(). Zero - the only
+        // value a production run has - makes the per-record test a load of this and nothing else.
+        Uint32 m_testLogFloodLines = 0;
 
         // C7 / ID-54: the (dpy, draw, read, ctx) currently bound on the apply thread. Written and
         // read ONLY on the apply thread inside ApplyMakeCurrent, so it needs no lock; the two
         // counters beside it are atomic because a test reads them from another thread.
+        //
+        // P14 S4 LOOKED AT MAKING THIS A PER-CONTEXT TABLE AND DID NOT, with the reason recorded
+        // here rather than in a review thread: ID-67's pinned control
+        // (ServerLoopEglTest.ADifferentTupleBindsNativelyAndRepublishesAnIdenticalRepeatDoesNeither)
+        // defines "a different tuple" as a change of the CURRENTLY BOUND tuple, and asserts that
+        // A -> B -> A costs three native binds. A table that remembered each context's tuple would
+        // make the third one a RepeatNoOp - and it would be wrong for a real reason, not just for
+        // the assertion: only ONE EGLContext can be current on the apply thread, so coming back to A
+        // really does have to run the driver call that DirectGLES' seven frontend-context
+        // invalidations hang off. "Each context holds its own native triple" is satisfied by the
+        // backend's per-(session, token) registry; the dedup here is about the thread's CURRENT
+        // binding and stays one tuple.
         Bool m_haveCurrentTuple = false;
         EGLDisplay m_curDpy = EGL_NO_DISPLAY;
         EGLSurface m_curDraw = EGL_NO_SURFACE;
@@ -589,55 +522,39 @@ namespace MobileGL::MG_Remote::Server {
     // (the native bind itself needs the joint lane). Given the tuple currently held on the apply
     // thread and the request, is this a native bind, an identical no-op repeat, or a client
     // release-current the server must record without forwarding?
-    enum class EglBindAction { NativeBind, RepeatNoOp, ClientRelease };
-    EglBindAction ClassifyEglMakeCurrent(Bool haveCurrent, EGLDisplay curDpy, EGLSurface curDraw,
-                                         EGLSurface curRead, EGLContext curCtx, EGLDisplay dpy,
-                                         EGLSurface draw, EGLSurface read, EGLContext ctx);
+    enum class EglBindAction {
+        NativeBind,
+        RepeatNoOp,
+        ClientRelease
+    };
+    EglBindAction ClassifyEglMakeCurrent(Bool haveCurrent, EGLDisplay curDpy, EGLSurface curDraw, EGLSurface curRead,
+                                         EGLContext curCtx, EGLDisplay dpy, EGLSurface draw, EGLSurface read,
+                                         EGLContext ctx);
 
-    // ---------------------------------------------------------------------------------
-    // THE EGL OWNERSHIP MOVE - the part that can sink the phase, expressed as twelve calls
-    // ---------------------------------------------------------------------------------
-    //
-    // Under split the app thread must never reach the driver's eglMakeCurrent. Today it does:
-    // EGLImpl.cpp:284 -> BackendObject_DirectGLES.cpp:963 -> DirectGLES.cpp:11925, and the
-    // owner slot g_backendContextOwnerThread (DirectGLES.cpp:11865) is stamped with whatever
-    // thread got there. So BackendObject_Remote's nine EGL virtuals - package c1's - call these
-    // twelve, each of which is a BLOCKING control request that runs the SERVER's backend object
-    // on mgl-srv-apply. The native eglMakeCurrent then runs once per context lifetime on that
-    // thread (the surface's own creation binds; the client's make-currents onto that surface
-    // are deduped at both layers, header block above) and a client release is never forwarded,
-    // so g_backendContextOwnerThread is written once per context lifetime, DirectGLES.cpp's six
-    // cache invalidations run once per context lifetime rather than once per client
-    // make-current, the per-frame EGL re-verification stamp holds, and the 16
-    // IsBackendContextCurrentOnThisThread() sites plus the 16 CanTouchGLNow() sites answer TRUE
-    // on the server instead of silently degrading. Measured, not assumed: ServerLoopTest's C7
-    // control counts the driver's eglMakeCurrent calls at the EGL function table.
-    //
-    // TWO OF THEM MUST BLOCK OR THE PROCESS TEARS ITS OWN CONTEXT DOWN UNDER ITSELF:
-    // ReleaseEGLResources (reached from EGLImpl.cpp:326, which for DirectGLES runs
-    // DestroyEGLContext) and ~BackendObject_DirectGLES (reached from
-    // pActiveBackendObject.reset() at MobileGL/Init.cpp:68). Both are blocking here - the first
-    // by being one of these calls, the second because ServerLoop::Stop() destroys the private
-    // backend ON the apply thread before that thread exits and Stop() itself waits.
-    //
-    // WHY THEY ARE FREE FUNCTIONS AND NOT MEMBERS: c1 needs exactly this surface and nothing
-    // else of the server, so the seam between the two packages is a list of twelve signatures
-    // rather than a class with a lifecycle.
-    //
-    // P5f (package fc): each of the twelve packs its arguments into a SurfaceControlFrame and
-    // posts it through RunSurfaceControlFrame - the wire-shaped value channel that replaced the
-    // function-pointer mailbox (P5c audit row G4). Nine of them map onto the ten wire ops of
-    // protocol.fbs's SurfaceOp; ServerSwapEGLBuffers, ServerInitCapabilities and
-    // ServerInitWindowSurface ride the same channel as inproc-only kinds (present travels as a
-    // record, capabilities are answered by the CapsSnapshot frame, and the third has no caller -
-    // f0-egl's census, findings F8/§4.2).
+    // P11 B1 (CONTRACT-P11 B1): the cpu core this process's `auto` policy reserves for a dialed-in
+    // shared-segment client's apply thread (ApplyThreadPolicy.h ReservedApplyCoreForConfig over this
+    // machine's topology and MOBILEGL_IPC_SERVER_AFFINITY), 0 when none; `outRule` receives the reason.
+    // The supervisor announces it at start-up; the server app's broker relays it to the helper.
+    Uint64 ReservedApplyCoreForThisProcess(const char** outRule);
+
+    // The EGL control forwarders. BackendObject_Remote's EGL virtuals call these, so the app
+    // thread never reaches the driver's eglMakeCurrent: each packs its arguments into a
+    // SurfaceControlFrame and blocks in RunSurfaceControlFrame while mgl-srv-apply runs it against
+    // the server's backend (ARCHITECTURE.md §15.5). ServerReleaseEGLResources must block, and so
+    // must ~BackendObject_DirectGLES, which ServerLoop::Stop() runs on the apply thread before it
+    // exits; otherwise teardown runs on while the server still holds the context. Free functions,
+    // because the client needs only these calls. SwapBuffers and InitWindowSurface are
+    // inproc-only frame kinds with no wire op: present travels as a record.
     Bool ServerInitializeEGLDisplay(EGLDisplay dpy, EGLint* major, EGLint* minor);
-    Bool ServerCreateEGLWindowSurface(EGLSurface surface, const MG_Backend::WindowHandle& handle);
+    Bool ServerCreateEGLWindowSurface(EGLSurface surface, const MG_Backend::WindowHandle& handle,
+                                      EGLDisplay display = EGL_NO_DISPLAY);
     Bool ServerResizeEGLWindowSurface(EGLSurface surface, Uint32 width, Uint32 height);
     // P12: `refusal`, when given, receives the server's named refusal (SurfaceModeMismatch for a
-    // pbuffer in an on-screen session), None otherwise.
+    // pbuffer in an on-screen session), None otherwise. `flags`: kPbufferFlagSurfacelessStandIn
+    // for the hidden pbuffer of a surfaceless make-current, which takes no surface mode.
     Bool ServerCreateEGLPbufferSurface(EGLSurface surface, EGLint width, EGLint height,
-                                       SurfaceRefusalCode* refusal = nullptr);
+                                       SurfaceRefusalCode* refusal = nullptr, Uint32 flags = 0,
+                                       EGLDisplay display = EGL_NO_DISPLAY);
     // P12 (on-screen server window), D1/D2. CreateWindowSurface on the SERVER's window: one frame,
     // WindowKind::ServerOwned with nativeToken 0 on the wire, no SetWindowHandle. `width`/`height`
     // is the size the client asked for (0/0 = the server window's own size); the reply carries the
@@ -649,16 +566,26 @@ namespace MobileGL::MG_Remote::Server {
         Uint32 width = 0;
         Uint32 height = 0;
     };
-    ServerOwnedWindowReply ServerCreateServerOwnedWindowSurface(EGLSurface surface, Uint32 width, Uint32 height);
+    ServerOwnedWindowReply ServerCreateServerOwnedWindowSurface(EGLSurface surface, Uint32 width, Uint32 height,
+                                                                EGLDisplay display = EGL_NO_DISPLAY);
     // P12 review fix: ResizeWindowSurface for a surface created on the server's window. The server
     // resizes its WINDOW (a geometry request) and replies with the window's real extent.
     ServerOwnedWindowReply ServerResizeServerOwnedWindowSurface(EGLSurface surface, Uint32 width, Uint32 height);
     // Also RE-PUBLISHES THE CAPS SNAPSHOT on success (R-12). BackendObject::MakeEGLCurrent runs
-    // InitCapabilities() on the first make-current per surface (BackendObject.cpp:341-347), so
+    // InitCapabilities() on the first make-current per surface (EGLSurfaceRegistry::MakeCurrent), so
     // this is the moment the server's answers stop being the empty ones Accept() published -
     // and a SECOND arrival IS the invalidation signal, which is how DirectGLES, which has no
     // OnCapsInvalidated producer at all, tells the client without a dev-shaped backend edit.
     Bool ServerMakeEGLCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx);
+    // P14 S1 (docs/Disaggregated/design/11-state-ownership.md). The EGL CONTEXT LIFECYCLE's two
+    // frames, on the same channel and with the same blocking handshake as the twelve above.
+    // `clientContextToken` is the token EGLState minted for the new context (never 0), and
+    // `shareGroupToken` the group it joins - the sharing context's group, or a fresh one.
+    // S1 creates a PLACEHOLDER server-side runtime: the token enters the session's table and
+    // nothing native is built (S4 is what gives the entry a native context). DestroyContext
+    // drops the entry and unbinds it if it was the current one.
+    Bool ServerCreateEGLContext(Uint64 clientContextToken, Uint64 shareGroupToken, Uint32 flags);
+    Bool ServerDestroyEGLContext(Uint64 clientContextToken);
     Bool ServerSwapEGLBuffers(EGLDisplay dpy, EGLSurface draw);
     void ServerSetEGLSwapInterval(Int interval);
     void ServerReleaseEGLSurface(EGLSurface surface);

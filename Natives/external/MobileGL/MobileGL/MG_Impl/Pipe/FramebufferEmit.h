@@ -9,23 +9,9 @@
 #pragma once
 #include <Includes.h>
 
-// The CLIENT side of P4a's framebuffer family: set_framebuffer_state, emitted at the validate
-// point once per bound TARGET that moved, or once with Target = Both when the two bindings
-// name the same object.
-//
-// THIS FILE IS CREATED BY THE CONTRACT COMMIT AND FILLED BY THE PACKAGE THAT OWNS IT, and the
-// split is the whole reason it exists this early. MG_Impl/Pipe/PipeFill.cpp is the contract
-// package's for the entire phase - it carries Coverage.def's enum-coupled block, the validate
-// point and the death helpers - so the emitter package must not edit it. What it edits instead
-// is this header: the emitter's BODY, and the value of kMGPipeWiredFramebufferSubsystem below.
-// That is what makes "no file is touched twice by two packages" structural rather than a
-// convention, and it is what the bb2a236d semantic-merge trap taught (two branches green
-// separately, the integrated tree not compiling).
-//
-// HEADER-ONLY, for the ownership reason Tracker.h and ResourceTracker.h both state: the root
-// CMakeLists.txt that would name a new .cpp is the contract package's and is frozen behind the
-// tag. MG_Impl/Pipe/PipeFill.cpp is the one translation unit that includes it in the library.
-#if MOBILEGL_PIPE_PUSH
+// Client side of the framebuffer family: set_framebuffer_state, emitted at the validate point
+// once per bound target that moved, or once with Target = Both when both bindings name the
+// same object, and before a DSA call that names a framebuffer (EmitFramebufferByName).
 #include <MG_Impl/Pipe/SetHashSuppressor.h>
 #include <MG_Impl/Pipe/SlotAllocator.h>
 #include <MG_Impl/Pipe/TextureEmit.h>
@@ -100,7 +86,7 @@ namespace MobileGL::MG_Pipe {
     // `res` is handed in because resolving it needs the slot allocator and this function stays
     // pure; `internalFormat` is INLINE in the record on purpose, so the four cross-object masks
     // fall out at push time with no lookup on the far side.
-    // THE EMPTY POINT IS THE ZERO-INITIALISED RECORD EXCEPT FOR ITS TWO TARGET FIELDS. Both
+    // THE EMPTY POINT IS THE ZERO-INITIALIZED RECORD EXCEPT FOR ITS TWO TARGET FIELDS. Both
     // are Uint16 enumerations whose zero is a REAL value - TextureTarget::Texture1D and
     // TextureUploadTarget::Texture1D - so a reader that forgot to gate on Kind would read a
     // plausible wrong answer rather than a nonsense one. Unknown (0xFFFF) is what the contract
@@ -123,7 +109,8 @@ namespace MobileGL::MG_Pipe {
             surface.Kind = kMGPipeSurfaceKindTexture;
             surface.InternalFormat = static_cast<Uint32>(texture->GetFormat());
             surface.Layered = attachment.IsLayered() ? 1 : 0;
-            surface.Level = static_cast<Uint16>(std::max<Int>(attachment.GetTextureLevel(), 0));
+            surface.Level = static_cast<Uint8>(std::clamp<Int>(attachment.GetTextureLevel(), 0, 0xFF));
+            surface.NumViews = static_cast<Uint8>(std::clamp<Int>(attachment.GetNumViews(), 0, 0xFF));
             surface.Layer = static_cast<Uint32>(std::max<Int>(attachment.GetTextureLayer(), 0));
             surface.UploadTarget = static_cast<Uint16>(MGPipeResolveAttachmentUploadTarget(attachment));
             // ID-12 DV-5: the field that WAS Pad0, and the size did not move. The four
@@ -132,7 +119,7 @@ namespace MobileGL::MG_Pipe {
             // TextureUploadTarget -> TextureTarget inverse exists anywhere in the tree, so
             // without this the inline InternalFormat cannot make them fall out at push time and
             // the backend keeps reading the frontend attachment objects.
-            surface.TextureTarget = static_cast<Uint16>(texture->GetTarget());
+            surface.TextureTarget = static_cast<Uint16>(MGPipeWireTextureTarget(texture->GetTarget()));
             return surface;
         }
         const auto& renderbuffer = attachment.GetRenderbuffer();
@@ -140,6 +127,7 @@ namespace MobileGL::MG_Pipe {
         surface.InternalFormat = static_cast<Uint32>(renderbuffer->GetInternalFormat());
         surface.Layered = 0;
         surface.Level = 0;
+        surface.NumViews = 0;
         surface.Layer = 0;
         return surface;
     }
@@ -148,7 +136,7 @@ namespace MobileGL::MG_Pipe {
     // -1 for NONE, which is the field's documented convention read literally.
     //
     // THE FOUR DEFAULT-FRAMEBUFFER TOKENS map to 0, and that is a deliberate narrowing rather
-    // than an oversight: a default framebuffer has one colour surface, this record carries it
+    // than an oversight: a default framebuffer has one color surface, this record carries it
     // in Color[0] (see MGPipeBuildFramebufferState), and IsDefault is what tells the server
     // which framebuffer it is looking at. The distinction the narrowing loses is FRONT versus
     // BACK and LEFT versus RIGHT, which MobileGL's frontend never gives a default framebuffer
@@ -163,7 +151,7 @@ namespace MobileGL::MG_Pipe {
         return 0;
     }
 
-    // m2: A DRAW-BUFFER TOKEN CAN NAME A COLOUR POINT THE RECORD CANNOT CARRY, and D-C3's
+    // m2: A DRAW-BUFFER TOKEN CAN NAME A COLOR POINT THE RECORD CANNOT CARRY, and D-C3's
     // refusal loop only ever scanned ATTACHMENTS. `glDrawBuffers(1, {GL_COLOR_ATTACHMENT10})`
     // with nothing attached at 10 is legal state - draw-incomplete, but legal - and the index
     // above would have written 10 into a record whose Color[] is 8 wide, so the server would
@@ -180,30 +168,20 @@ namespace MobileGL::MG_Pipe {
     }
 
     // ---------------------------------------------------------------------------------
-    // D-C4: ContentHash, and the one input it must not swallow
+    // ContentHash
     // ---------------------------------------------------------------------------------
-    //
-    // XXH64 over the WHOLE record with ContentHash itself zeroed, computed field-wise into a
-    // zero-initialised staging copy so that no padding byte can enter the hash. Two jobs: the
-    // server's render-pass memo key, and this client's emission suppressor.
-    //
-    // IT MUST COVER Fbo. A recycled framebuffer handle whose successor happens to carry an
-    // identical attachment set would otherwise be suppressed against its predecessor; Fbo
-    // carries Gen, so it cannot be.
-    //
-    // IT MUST COVER DrawBuffers[8], and this is the trap worth naming. The backend derives the
-    // fragColor BROADCAST COUNT from the draw-buffer array, and it does that at the verb, from
-    // the framebuffer state it then holds, precisely so a program can relink inside the same
-    // draw. A hash that did not cover the array would let a suppressed set_framebuffer_state
-    // mean "the draw buffers did not move" when they had, and the shader would be specialised
-    // for the previous output shape. With the array in the hash, a suppression provably means
-    // the array did not move, which provably means the broadcast count did not move.
+    // XXH64 over the whole record with ContentHash zeroed, copied field by field into a zeroed
+    // staging record so padding never enters it. It keys the server's render-pass memo and this
+    // client's suppressor, so it must cover Fbo (its Gen separates a recycled handle with the
+    // same attachments) and DrawBuffers (the backend derives the fragColor broadcast count from
+    // them at the verb, so a suppressed record must mean that count did not move).
     inline void MGPipeCopySurfaceForHash(MGPSurface& dst, const MGPSurface& src) {
         dst.Res = src.Res;
         dst.InternalFormat = src.InternalFormat;
         dst.Kind = src.Kind;
         dst.Layered = src.Layered;
         dst.Level = src.Level;
+        dst.NumViews = src.NumViews;
         dst.Layer = src.Layer;
         dst.UploadTarget = src.UploadTarget;
         // MANDATORY, not optional: TextureTarget is a PipeFields.def row now, so a
@@ -265,7 +243,7 @@ namespace MobileGL::MG_Pipe {
             if (!drawFbo && !readFbo) return 0;
 
             // ONE OBJECT BOUND TO BOTH TARGETS IS ONE RECORD WITH Target = Both, and that is
-            // not an optimisation: Espryt's "same FBO as draw" skip is the habitat of the
+            // not an optimization: Espryt's "same FBO as draw" skip is the habitat of the
             // read-buffer defect class, and a record that says which target it describes turns
             // "apply the draw buffers only for the draw target" from call-site discipline into
             // a one-line test on the far side.
@@ -276,13 +254,13 @@ namespace MobileGL::MG_Pipe {
             Bool drawOk = false;
             Bool readOk = false;
             if (shared) {
-                drawOk = BuildFramebufferState(*drawFbo, MGPipeFramebufferTarget::Both, drawState);
+                drawOk = BuildBoundFramebufferState(*drawFbo, MGPipeFramebufferTarget::Both, drawState);
             } else {
                 if (drawFbo) {
-                    drawOk = BuildFramebufferState(*drawFbo, MGPipeFramebufferTarget::Draw, drawState);
+                    drawOk = BuildBoundFramebufferState(*drawFbo, MGPipeFramebufferTarget::Draw, drawState);
                 }
                 if (readFbo) {
-                    readOk = BuildFramebufferState(*readFbo, MGPipeFramebufferTarget::Read, readState);
+                    readOk = BuildBoundFramebufferState(*readFbo, MGPipeFramebufferTarget::Read, readState);
                 }
             }
             if (!drawOk && !readOk) return 0;
@@ -293,10 +271,8 @@ namespace MobileGL::MG_Pipe {
             // that "nothing moved" costs one compare rather than two.
             const Uint64 drawHash = drawOk ? drawState.ContentHash : 0;
             const Uint64 readHash = readOk ? readState.ContentHash : 0;
-            const Uint64 combined =
-                MGPipeMixShutter(MGPipeMixShutter(drawHash, readHash), shared ? 1u : 0u);
-            if (!MGPipeSetHashSuppressorInstance().ShouldEmit(MGPipeSuppressorSlot::SetFramebufferState,
-                                                             combined)) {
+            const Uint64 combined = MGPipeMixShutter(MGPipeMixShutter(drawHash, readHash), shared ? 1u : 0u);
+            if (!MGPipeSetHashSuppressorInstance().ShouldEmit(MGPipeSuppressorSlot::SetFramebufferState, combined)) {
                 return 0;
             }
 
@@ -320,23 +296,12 @@ namespace MobileGL::MG_Pipe {
             return bytes;
         }
 
-        // ID-19(c): EVERY DSA ENTRY POINT THAT HANDS A FRAMEBUFFER TO THE SERVER BY NAME IS
-        // PRECEDED BY A RECORD FOR IT, and that is the phase's main correction rather than a
-        // nicety. With only the two BOUND-target records, glClearNamedFramebufferfv(fbo) on an
-        // unbound fbo made the backend mint a fresh driver framebuffer with NO ATTACHMENTS,
-        // find no record for it, decline, and issue the clear against it anyway -
-        // GL_INVALID_FRAMEBUFFER_OPERATION and nothing cleared, where the legacy arm cleared
-        // correctly (esprytobj C-1).
-        //
-        // THE TARGET IS Named ONLY WHEN THE OBJECT IS BOUND TO NEITHER BINDING. A record always
-        // writes FramebufferRecords[Fbo.Slot]; Draw/Read/Both ADDITIONALLY set the bound
-        // handle(s). So handing a currently-bound framebuffer a Named record would overwrite
-        // the bound record's Target with one that says "no binding" while BoundFramebuffer
-        // still names it, and the server would read a record whose Target contradicts the
-        // binding it is resolved through. Re-asserting the binding the object already has is
-        // free (the content hash suppresses it) and keeps the two consistent.
-        //
-        // Returns the bytes that went on the wire.
+        // Emits a record for `fbo` before a DSA call hands it to the server by name; without
+        // it, a named clear of an unbound framebuffer would find no record and run against an
+        // empty driver framebuffer. Target is Named only when `fbo` is bound to neither binding:
+        // every record writes FramebufferRecords[Fbo.Slot], and a Named record for a bound
+        // object would leave a Target that contradicts BoundFramebuffer. Re-asserting the
+        // existing binding is suppressed by the content hash. Returns the bytes sent.
         Uint64 EmitFramebufferByName(const FramebufferObject& fbo) {
             if (!MGPipeFramebufferSubsystemEnabled()) return 0;
             MGPipeFramebufferTarget target = MGPipeFramebufferTarget::Named;
@@ -415,6 +380,8 @@ namespace MobileGL::MG_Pipe {
         const MGPFramebufferState& LastNamed() const { return m_lastNamed; }
         Uint64 EmissionCount() const { return m_emissions; }
         Uint64 RefusedCount() const { return m_refusals; }
+        // P15: bound-target builds answered from the memo (BuildBoundFramebufferState).
+        Uint64 MemoHitCount() const { return m_memoHits; }
 
         // A fresh context: what the server has is no longer what this emitter last sent. Only
         // LATCHES reset here - MGPipeApplierReset clears the applier's DrawFramebuffer and
@@ -436,9 +403,13 @@ namespace MobileGL::MG_Pipe {
 
         void ResetCounters() { m_emissions = m_refusals = 0; }
 
-        void ResetForTest() {
+        // A session that replaced an ended one (MGPipeForgetEndedSession), and a unit fixture:
+        // the latches and the counters, and the build memo and last states beside them.
+        void ForgetSession() {
             Reset();
             ResetCounters();
+            for (auto& memo : m_buildMemo)
+                memo.Valid = false;
             m_lastDraw = MGPFramebufferState{};
             m_lastRead = MGPFramebufferState{};
             m_lastNamed = MGPFramebufferState{};
@@ -486,33 +457,31 @@ namespace MobileGL::MG_Pipe {
             // truncating it silently is exactly the bug class this phase is closing. The
             // backend half of the same refusal (bit 9 declined at its first lookup, with one
             // ERROR naming the cap) rides ResolveFramebufferSubsystemArm.
-            for (Int point = static_cast<Int>(FramebufferAttachmentType::Color0) +
-                             static_cast<Int>(kMGPipeMaxColorAttachments);
+            for (Int point =
+                     static_cast<Int>(FramebufferAttachmentType::Color0) + static_cast<Int>(kMGPipeMaxColorAttachments);
                  point <= static_cast<Int>(FramebufferAttachmentType::ColorMax); ++point) {
                 if (fbo.GetAttachment(static_cast<FramebufferAttachmentType>(point)).IsEmpty()) continue;
-                MGLOG_E_ONCE("MGPipe: framebuffer %u has an attachment at colour point %d, which is at or "
+                MGLOG_E_ONCE("MGPipe: framebuffer %u has an attachment at color point %d, which is at or "
                              "above the wire width of %u - set_framebuffer_state is refused rather than "
                              "truncated and the legacy arm runs",
-                             fbo.GetExternalIndex(),
-                             point - static_cast<Int>(FramebufferAttachmentType::Color0),
+                             fbo.GetExternalIndex(), point - static_cast<Int>(FramebufferAttachmentType::Color0),
                              static_cast<Uint>(kMGPipeMaxColorAttachments));
                 ++m_refusals;
                 return false;
             }
 
-            // m2, THE SAME REFUSAL ONE FIELD OVER. A draw-buffer token may name a colour point
+            // m2, THE SAME REFUSAL ONE FIELD OVER. A draw-buffer token may name a color point
             // at or above the wire width with nothing attached there, which the loop above
             // cannot see; MGPipeDrawBufferIndex would then write 8..31 into an 8-wide array.
             {
                 const auto& tokens = fbo.GetDrawBuffers();
                 for (SizeT i = 0; i < kMGPipeMaxColorAttachments; ++i) {
                     if (MGPipeDrawBufferIsInsideTheWireWidth(tokens[i])) continue;
-                    MGLOG_E_ONCE("MGPipe: framebuffer %u names colour point %d in draw buffer %u, which is "
+                    MGLOG_E_ONCE("MGPipe: framebuffer %u names color point %d in draw buffer %u, which is "
                                  "at or above the wire width of %u - set_framebuffer_state is refused "
                                  "rather than truncated and the legacy arm runs",
                                  fbo.GetExternalIndex(),
-                                 static_cast<Int>(tokens[i]) -
-                                     static_cast<Int>(FramebufferAttachmentType::Color0),
+                                 static_cast<Int>(tokens[i]) - static_cast<Int>(FramebufferAttachmentType::Color0),
                                  static_cast<Uint>(i), static_cast<Uint>(kMGPipeMaxColorAttachments));
                     ++m_refusals;
                     return false;
@@ -524,22 +493,28 @@ namespace MobileGL::MG_Pipe {
             out.Target = static_cast<Uint8>(target);
             out.IsDefault = fbo.IsDefaultFramebuffer() ? 1 : 0;
 
-            // THE COLOUR POINTS. A default framebuffer keeps its one colour surface under
-            // BackLeft rather than under Color0, and the record has exactly one place to put
-            // it: Color[0], which is also the index MGPipeDrawBufferIndex maps that token to,
-            // so the array and the draw-buffer indices agree by construction.
-            if (out.IsDefault != 0) {
-                out.Color[0] = SurfaceOf(fbo, FramebufferAttachmentType::BackLeft);
-            } else {
+            // THE SURFACES - and a DEFAULT framebuffer's record names none. Its storage on the
+            // server is the surface the context is current on (the native window or pbuffer,
+            // Magma's swapchain); both servers answer every default-framebuffer question from
+            // IsDefault and never resolve a surface of this record. The frontend's attachments
+            // are placeholders: one process-wide set of textures every context's framebuffer 0
+            // shares, created once, so their records live in the ONE share group that was
+            // bound when they were born. Naming them here sent every other group a handle it
+            // holds no record for ("texture {12, 0} has no applier resource record" on each of
+            // its draws) and marked bind bits on them under whichever context drew next.
+            // Publishing them into every group instead would build a driver texture per group
+            // for storage nothing reads. The extent still comes from them (FillGeometry), and
+            // the draw-buffer indices below still map BackLeft to slot 0.
+            if (out.IsDefault == 0) {
                 for (SizeT i = 0; i < kMGPipeMaxColorAttachments; ++i) {
-                    out.Color[i] = SurfaceOf(fbo, static_cast<FramebufferAttachmentType>(
-                                                      static_cast<Int>(FramebufferAttachmentType::Color0) +
-                                                      static_cast<Int>(i)));
+                    out.Color[i] =
+                        SurfaceOf(fbo, static_cast<FramebufferAttachmentType>(
+                                           static_cast<Int>(FramebufferAttachmentType::Color0) + static_cast<Int>(i)));
                 }
+                out.Depth = SurfaceOf(fbo, FramebufferAttachmentType::Depth);
+                out.Stencil = SurfaceOf(fbo, FramebufferAttachmentType::Stencil);
+                out.ReadSurface = SurfaceOf(fbo, fbo.GetReadBuffer());
             }
-            out.Depth = SurfaceOf(fbo, FramebufferAttachmentType::Depth);
-            out.Stencil = SurfaceOf(fbo, FramebufferAttachmentType::Stencil);
-            out.ReadSurface = SurfaceOf(fbo, fbo.GetReadBuffer());
 
             const auto& drawBuffers = fbo.GetDrawBuffers();
             for (SizeT i = 0; i < kMGPipeMaxColorAttachments; ++i) {
@@ -555,6 +530,40 @@ namespace MobileGL::MG_Pipe {
             // exactly as it does today.
             out.Complete = fbo.CheckCompleteness() ? 1 : 0;
             out.ContentHash = MGPipeFramebufferStateContentHash(out);
+            return true;
+        }
+
+        // BuildFramebufferState for a BOUND target, reusing the last record built for the same
+        // framebuffer and target while nothing the build reads has moved. The build runs per draw
+        // and its answer is a function of:
+        //   - the framebuffer: lifetime id (identity) and object version (attachments, draw and
+        //     read buffers, no-attachment defaults all move it);
+        //   - each attached texture: lifetime id, shape version (sizes, level set, internal
+        //     format: completeness and geometry) and its samples / fixed-locations pair, which
+        //     move the params version rather than the shape;
+        //   - each attached renderbuffer: lifetime id plus its size, format and samples, read
+        //     directly (its storage has no version);
+        //   - the handles it minted: the slot allocator's reset epoch, and the texture emitter's
+        //     table epoch for the sticky bind bits SurfaceOf notes (a dropped table must be
+        //     re-noted).
+        // Not for the default framebuffer, whose geometry follows the current surface.
+        // Kill switch MOBILEGL_PIPE_FRAMEBUFFER_STATE_MEMO=0.
+        Bool BuildBoundFramebufferState(const FramebufferObject& fbo, MGPipeFramebufferTarget target,
+                                        MGPFramebufferState& out) {
+            const Bool memoOn = MG_Config::Features.PipeFramebufferStateMemo != MG_Config::QuirkOverride::ForceOff &&
+                                !fbo.IsDefaultFramebuffer();
+            // Direct-mapped on (framebuffer, target): the build only runs when the bound framebuffer
+            // changed, so a per-target single entry would miss on every A/B/A switch between targets.
+            const Uint64 key = fbo.GetLifetimeId() * 4u + static_cast<Uint64>(target);
+            BuildMemo& memo = m_buildMemo[static_cast<SizeT>((key * 0x9E3779B97F4A7C15ull) >> 60) % m_buildMemo.size()];
+            if (memoOn && memo.Valid && MemoHolds(memo, fbo, target)) {
+                out = memo.State;
+                ++m_memoHits;
+                return true;
+            }
+            memo.Valid = false;
+            if (!BuildFramebufferState(fbo, target, out)) return false;
+            if (memoOn) FillMemo(memo, fbo, target, out);
             return true;
         }
 
@@ -585,10 +594,9 @@ namespace MobileGL::MG_Pipe {
             MGPipeTextureEmitter& textures = MGPipeTextureEmitterInstance();
             // D-A4's two producers: an attachment point is what sets RENDER_TARGET and
             // DEPTH_STENCIL, the two sticky bind bits nothing set before P4a. Sticky and ORed,
-            // so a texture that was ever a colour attachment keeps saying so, and the mask is
+            // so a texture that was ever a color attachment keeps saying so, and the mask is
             // republished on the resource's next respecify.
-            const Uint16 bit = (type == FramebufferAttachmentType::Depth ||
-                                type == FramebufferAttachmentType::Stencil)
+            const Uint16 bit = (type == FramebufferAttachmentType::Depth || type == FramebufferAttachmentType::Stencil)
                                    ? static_cast<Uint16>(kMGPipeBindDepthStencil)
                                    : static_cast<Uint16>(kMGPipeBindRenderTarget);
             MGPipeHandle res = kMGPipeNullHandle;
@@ -615,15 +623,13 @@ namespace MobileGL::MG_Pipe {
                 if (!found) {
                     out.Width = static_cast<Uint16>(std::clamp<Int>(size.x(), 0, 0xFFFF));
                     out.Height = static_cast<Uint16>(std::clamp<Int>(size.y(), 0, 0xFFFF));
-                    out.Layers = static_cast<Uint16>(
-                        attachment.IsLayered() ? std::clamp<Int>(size.z(), 1, 0xFFFF) : 1);
+                    out.Layers = static_cast<Uint16>(attachment.IsLayered() ? std::clamp<Int>(size.z(), 1, 0xFFFF) : 1);
                     if (attachment.IsTexture()) {
                         const auto& texture = attachment.GetTexture();
                         out.Samples = static_cast<Uint16>(std::max<Int>(texture->GetSamples(), 0));
                         out.FixedSampleLocations = texture->HasFixedSampleLocations() ? 1 : 0;
                     } else {
-                        out.Samples = static_cast<Uint16>(
-                            std::max<Int>(attachment.GetRenderbuffer()->GetSamples(), 0));
+                        out.Samples = static_cast<Uint16>(std::max<Int>(attachment.GetRenderbuffer()->GetSamples(), 0));
                         out.FixedSampleLocations = 1;
                     }
                     found = true;
@@ -637,6 +643,95 @@ namespace MobileGL::MG_Pipe {
             out.FixedSampleLocations = fbo.GetDefaultFixedSampleLocations() ? 1 : 0;
         }
 
+        struct MemoAttachment {
+            Uint32 Point = 0;
+            Bool IsTexture = false;
+            Uint64 LifetimeId = 0;
+            Uint64 ShapeVersion = 0;
+            Int Width = 0, Height = 0, Samples = 0;
+            Uint32 Format = 0;
+            Bool FixedSampleLocations = false;
+        };
+        struct BuildMemo {
+            Bool Valid = false;
+            Uint8 Target = 0;
+            Uint16 ObjectVersion = 0;
+            Uint64 FboLifetimeId = 0;
+            Uint64 AllocatorEpoch = 0;
+            Uint64 TextureTableEpoch = 0;
+            Uint32 AttachmentCount = 0;
+            Array<MemoAttachment, static_cast<SizeT>(FramebufferAttachmentType::FramebufferAttachmentTypeCount)>
+                Attachments{};
+            MGPFramebufferState State{};
+        };
+
+        static Bool AttachmentMatches(const MemoAttachment& entry,
+                                      const MG_State::GLState::FramebufferAttachmentObject& attachment) {
+            if (attachment.IsEmpty() || attachment.IsTexture() != entry.IsTexture) return false;
+            if (entry.IsTexture) {
+                const auto& texture = attachment.GetTexture();
+                return texture->GetLifetimeId() == entry.LifetimeId &&
+                       texture->GetShapeVersion() == entry.ShapeVersion && texture->GetSamples() == entry.Samples &&
+                       texture->HasFixedSampleLocations() == entry.FixedSampleLocations;
+            }
+            const auto& renderbuffer = attachment.GetRenderbuffer();
+            return renderbuffer->GetLifetimeId() == entry.LifetimeId && renderbuffer->GetWidth() == entry.Width &&
+                   renderbuffer->GetHeight() == entry.Height && renderbuffer->GetSamples() == entry.Samples &&
+                   static_cast<Uint32>(renderbuffer->GetInternalFormat()) == entry.Format;
+        }
+
+        Bool MemoHolds(const BuildMemo& memo, const FramebufferObject& fbo, MGPipeFramebufferTarget target) const {
+            if (memo.Target != static_cast<Uint8>(target) || memo.FboLifetimeId != fbo.GetLifetimeId() ||
+                memo.ObjectVersion != fbo.GetObjectVersion() || memo.AllocatorEpoch != MGPipeSlots().ResetEpoch() ||
+                memo.TextureTableEpoch != MGPipeTextureEmitterInstance().TableEpoch()) {
+                return false;
+            }
+            const auto& all = fbo.GetAllAttachmentObjects();
+            for (Uint32 i = 0; i < memo.AttachmentCount; ++i) {
+                const MemoAttachment& entry = memo.Attachments[i];
+                if (!AttachmentMatches(entry, all[entry.Point])) return false;
+            }
+            return true;
+        }
+
+        void FillMemo(BuildMemo& memo, const FramebufferObject& fbo, MGPipeFramebufferTarget target,
+                      const MGPFramebufferState& state) {
+            memo.Target = static_cast<Uint8>(target);
+            memo.FboLifetimeId = fbo.GetLifetimeId();
+            memo.ObjectVersion = fbo.GetObjectVersion();
+            memo.AllocatorEpoch = MGPipeSlots().ResetEpoch();
+            memo.TextureTableEpoch = MGPipeTextureEmitterInstance().TableEpoch();
+            memo.AttachmentCount = 0;
+            const auto& all = fbo.GetAllAttachmentObjects();
+            for (SizeT point = 0; point < all.size(); ++point) {
+                const auto& attachment = all[point];
+                if (attachment.IsEmpty()) continue;
+                MemoAttachment& entry = memo.Attachments[memo.AttachmentCount++];
+                entry = MemoAttachment{};
+                entry.Point = static_cast<Uint32>(point);
+                entry.IsTexture = attachment.IsTexture();
+                if (entry.IsTexture) {
+                    const auto& texture = attachment.GetTexture();
+                    entry.LifetimeId = texture->GetLifetimeId();
+                    entry.ShapeVersion = texture->GetShapeVersion();
+                    entry.Samples = texture->GetSamples();
+                    entry.FixedSampleLocations = texture->HasFixedSampleLocations();
+                } else {
+                    const auto& renderbuffer = attachment.GetRenderbuffer();
+                    entry.LifetimeId = renderbuffer->GetLifetimeId();
+                    entry.Width = renderbuffer->GetWidth();
+                    entry.Height = renderbuffer->GetHeight();
+                    entry.Samples = renderbuffer->GetSamples();
+                    entry.Format = static_cast<Uint32>(renderbuffer->GetInternalFormat());
+                }
+            }
+            memo.State = state;
+            memo.Valid = true;
+        }
+
+        // Direct-mapped on (framebuffer lifetime id, target); Named never reaches it.
+        Array<BuildMemo, 16> m_buildMemo{};
+        Uint64 m_memoHits = 0;
         Array<Uint64, 2> m_lastEmitted{};
         // The per-FRAMEBUFFER suppressor for Named records, slot-indexed with the generation
         // checked, exactly as the applier's own table is. A framebuffer has no wire lifetime
@@ -657,4 +752,3 @@ namespace MobileGL::MG_Pipe {
         return *emitter;
     }
 } // namespace MobileGL::MG_Pipe
-#endif // MOBILEGL_PIPE_PUSH

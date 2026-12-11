@@ -7,7 +7,7 @@
 // End of Source File Header
 
 #pragma once
-#include <Includes.h> // String/Vector/Array/UnorderedMap/SharedPtr + GL enums. DEBT NOTE (MGPipeTypes.h:24-31 style):
+#include <Includes.h> // String/Vector/Array/UnorderedMap/SharedPtr + GL enums. DEBT NOTE (MGPipeTypes.h header style):
                       // Includes.h:80-84 still pulls glslang and :59 spirv_cross_c.h; this header is glslang-free BY
                       // SYMBOL (what P7's `nm -D | grep glslang` measures), not by preprocessed text. A textually
                       // glslang-free closure needs MG_Util/Types.h split off Includes.h (Types.h:11 includes it
@@ -15,7 +15,7 @@
 #include <set>        // std::set<String> (LinkArtifacts); NOT provided by Includes.h on its own terms
 // PURITY: no ShaderObject.h, no SpvcSession.h, nothing under MG_Util/ShaderTranspiler/, no Config.h,
 // no MG_Backend/, no BufferState/. scripts/check_include_closure.py probe "artifacts-header" (ROADMAP P0.5;
-// ARCHITECTURE.md:260) asserts that closure. The glslang scope token appears exactly twice below (B.0 D5: the two
+// ARCHITECTURE.md §13.2) asserts that closure. The glslang scope token appears exactly twice below (B.0 D5: the two
 // glslang-typed LinkArtifacts members moved verbatim) and the gate pins that count.
 
 namespace MobileGL::MG_State::GLState {
@@ -38,17 +38,17 @@ namespace MobileGL::MG_State::GLState {
         Bool isOpaque = false;
         Bool isTexture = false;
         Bool isImage = false;
-        Bool isDouble = false;   // getBasicType() == EbtDouble
-        Bool isVoid = false;     // getBasicType() == EbtVoid (hidden block members)
-        Bool isBuffer = false;   // getQualifier().storage == EvqBuffer
-        Bool isPatch = false;    // getQualifier().patch
-        Bool hasIndex = false;   // getQualifier().hasIndex()
-        Bool hasFormat = false;  // getQualifier().hasFormat()
+        Bool isDouble = false;  // getBasicType() == EbtDouble
+        Bool isVoid = false;    // getBasicType() == EbtVoid (hidden block members)
+        Bool isBuffer = false;  // getQualifier().storage == EvqBuffer
+        Bool isPatch = false;   // getQualifier().patch
+        Bool hasIndex = false;  // getQualifier().hasIndex()
+        Bool hasFormat = false; // getQualifier().hasFormat()
         Int vectorSize = 0;
         Int matrixCols = 0;
         Int matrixRows = 0;
-        Int layoutIndex = 0;     // getQualifier().layoutIndex
-        Uint layoutFormat = 0;   // getQualifier().getFormat()
+        Int layoutIndex = 0;   // getQualifier().layoutIndex
+        Uint layoutFormat = 0; // getQualifier().getFormat()
         // glslang TLayoutMatrix, widened. For a uniform this is already RESOLVED against
         // the owning block's qualifier, so the getUniformBlock() fallback the old
         // accessors carried is gone.
@@ -90,7 +90,6 @@ namespace MobileGL::MG_State::GLState {
     using PipeInputReflection = ResourceReflection;
     using PipeOutputReflection = ResourceReflection;
 
-#if MOBILEGL_BUILD_DISAGGREGATED
     // P7 wave 2 package C, OQ-8 (CONTRACT-P7 §5.3): THE SHADER STORAGE BLOCKS AS DIRECTVULKAN
     // INDEXES THEM, published once at link time instead of re-derived per draw.
     //
@@ -98,14 +97,14 @@ namespace MobileGL::MG_State::GLState {
     // glslang's list, in TProgram index order, carrying uniform blocks, storage blocks and the
     // synthesized atomic-counter blocks together, one entry per ARRAY ELEMENT. DirectVulkan's
     // resource queries speak a different index space entirely - the one its SPIRV-Reflect walk
-    // produces: storage descriptors only, normalised block name with the array subscript
+    // produces: storage descriptors only, normalized block name with the array subscript
     // stripped, deduplicated across stages. `GetShaderStorageBlockIndex(name)` hands that index
     // out and `GetShaderStorageBlockBinding(index)` reads it back, so the two have to agree
     // with each other and with the names ProgramFactory::ReflectLayout looks up (which come
     // from its OWN reflect pass over the same modules). This vector IS that space, built once.
     //
     // WHAT IT COSTS AND WHAT IT BUYS. MagmaProgramSource is a BORROWED VIEW constructed afresh
-    // for every wire draw (WireDraw.inc's WireProgramSource), so its lazy
+    // for every wire draw (WireDraw.cpp's WireProgramSource), so its lazy
     // `EnsureStorageBlocks` re-ran spvReflectCreateShaderModule over every stage module of
     // every program on every draw that touched an SSBO. Reading it out of the archive instead
     // takes the SPIR-V reflector off the wire draw path entirely.
@@ -120,7 +119,7 @@ namespace MobileGL::MG_State::GLState {
     // type too, and one more Vector member would change its size, its implicit destructor and
     // its move constructor in a build whose .text must stay byte-identical.
     struct StorageBlockReflection {
-        // The NORMALISED name: the SPIR-V block type name with a trailing array subscript
+        // The NORMALIZED name: the SPIR-V block type name with a trailing array subscript
         // stripped, which is what SpvReflectDescriptorBinding's type_name answers and what
         // ProgramFactory::ReflectLayout looks blocks up by.
         String name;
@@ -129,17 +128,16 @@ namespace MobileGL::MG_State::GLState {
         // it; the wire consumer does not read it today.
         Int32 dataSize = 0;
     };
-#endif
 
     // Transform feedback (GL 3.0 core: glTransformFeedbackVaryings applies on
     // the NEXT link; the linked snapshot below is what draws and queries see).
     struct XfbVarying {
         String name;
         GLenum type = GL_FLOAT;
-        GLint size = 1;           // array element count
-        Uint32 bufferIndex = 0;   // capture buffer slot
-        Uint32 offsetBytes = 0;   // offset within the capture buffer
-        Uint32 byteSize = 0;      // bytes captured per vertex for this varying
+        GLint size = 1;         // array element count
+        Uint32 bufferIndex = 0; // capture buffer slot
+        Uint32 offsetBytes = 0; // offset within the capture buffer
+        Uint32 byteSize = 0;    // bytes captured per vertex for this varying
         // Offset within the gap-free record a backend that cannot express the GL
         // layout captures into; see NeedsScatteredTransformFeedbackCapture.
         Uint32 packedOffsetBytes = 0;
@@ -208,12 +206,10 @@ namespace MobileGL::MG_State::GLState {
         // The owned reflection snapshot. Indexed by TProgram index; see the structs above.
         Vector<UniformReflection> uniformReflection;
         Vector<BlockReflection> blockReflection;
-#if MOBILEGL_BUILD_DISAGGREGATED
         // P7 OQ-8: DirectVulkan's storage-block index space, filled beside blockReflection in
         // SnapshotGlslangReflection. See StorageBlockReflection above for what the order is
         // and why it is not blockReflection's.
         Vector<StorageBlockReflection> storageBlocks;
-#endif
         Vector<PipeInputReflection> pipeInputReflection;
         Vector<PipeOutputReflection> pipeOutputReflection;
         // Program-level scalars glslang answers off the linked intermediates.
@@ -341,6 +337,16 @@ namespace MobileGL::MG_State::GLState {
         // gate has to be answerable without joining the SPIR-V job, or every draw of every
         // program would pay a join to discover it has nothing to write.
         Bool usesReservedNumSamples = false;
+        // A pre-rasterization stage of this program declared the reserved clip-distance enables
+        // uniform (ShaderTranspiler::CLIP_DISTANCE_ENABLES_UNIFORM_NAME), which the source
+        // pipeline does only on a backend that emulates gl_ClipDistance, so the draw path owes it
+        // the GL_CLIP_DISTANCE0..7 enables before every draw. Phase A for the reason
+        // usesReservedNumSamples is.
+        Bool usesReservedClipDistanceEnables = false;
+        // A shader of this program declared an `es` #version (ShaderTranspiler::FindEsOrigin).
+        // ESSL fixes an image uniform's unit at its binding qualifier, so glUniform* on one is
+        // INVALID_OPERATION for such a program and legal for a desktop one.
+        Bool esOrigin = false;
         Uint maxUniformLocation = 0;
         Int uniformNameMaxLength = 0;
         Int attribInNameMaxLength = 0;
@@ -377,6 +383,9 @@ namespace MobileGL::MG_State::GLState {
         GLenum gsOutputPrimitive = GL_NONE;
         Int gsMaxVertices = 0;
         Int gsInvocations = 0;
+        // GL_OVR_multiview: the vertex stage's layout(num_views = N) in;, or 0 without one. The
+        // backend that emits GLSL needs it back, because SPIR-V cannot say it.
+        Int vsNumViews = 0;
         // The tessellation evaluation stage's layout: GL_QUADS / GL_TRIANGLES / GL_ISOLINES,
         // GL_EQUAL / GL_FRACTIONAL_EVEN / GL_FRACTIONAL_ODD, GL_CW / GL_CCW, and point mode.
         GLenum tessGenMode = GL_NONE;
@@ -415,7 +424,9 @@ namespace MobileGL::MG_State::GLState {
         // uniformOffsets, because the member has no GL location at all: the link task keeps
         // it out of the GL-visible uniform index space so no application can see or write it.
         Uint reservedNumSamplesOffset = kInvalidUniformOffset;
-        // False for a program whose SPIR-V was never produced (phase B cancelled at
+        // The same, for the reserved clip-distance enables uniform.
+        Uint reservedClipDistanceEnablesOffset = kInvalidUniformOffset;
+        // False for a program whose SPIR-V was never produced (phase B canceled at
         // teardown or by a relink) or whose optimizer run failed. GL has no way to
         // retract a LINK_STATUS it already reported true, so such a program stays
         // "linked" and every reflection answer it has given stays correct - it is simply
@@ -443,9 +454,14 @@ namespace MobileGL::MG_State::GLState {
         // deliberately keeps answering "gl_PointSize": demotion happens after phase A,
         // so every query keeps the truthful GL spelling.
         Bool pointSizeDemoted = false;
+        // Whether these modules had gl_ClipDistance lowered to varyings plus a fragment discard
+        // (ShaderCompiler::EmulateClipDistanceForProgram) because the backend cannot clip
+        // natively. Recorded for the same reason pointSizeDemoted is: the final bytes no longer
+        // declare the capability that armed it.
+        Bool clipDistanceEmulated = false;
     };
 
-    // ---- the archive field tables (ARCHITECTURE.md:259): ONE table per type, serving both directions ----
+    // ---- the archive field tables (ARCHITECTURE.md §7): ONE table per type, serving both directions ----
     //
     // Visitor contract: v(const char* name, Field&) - Field is const when Self is const, so a
     // single table serves the serializer (const) and the deserializer (non-const); `Self`
@@ -526,7 +542,6 @@ namespace MobileGL::MG_State::GLState {
         v("blockMemberElement", a.blockMemberElement);
     } // 11 fields
 
-#if MOBILEGL_BUILD_DISAGGREGATED
     // P7 OQ-8. Three plain fields, so the generic codec arms carry it with no new arm of their
     // own - which is the whole reason it is a table rather than hand-written bytes.
     template <class Self, class V>
@@ -536,7 +551,6 @@ namespace MobileGL::MG_State::GLState {
         v("binding", a.binding);
         v("dataSize", a.dataSize);
     } // 3 fields
-#endif
 
     // Every member EXCEPT `program`: it is null for every archived instance by construction
     // (ProgramTranslationCache.h asserts that at insert) and must never be serialized - it is
@@ -547,11 +561,9 @@ namespace MobileGL::MG_State::GLState {
     void VisitFields(Self& a, V&& v) {
         v("uniformReflection", a.uniformReflection);
         v("blockReflection", a.blockReflection);
-#if MOBILEGL_BUILD_DISAGGREGATED
         // Beside blockReflection because that is where it is FILLED, and a visitor that walks
         // the table in declaration order then reads the two together.
         v("storageBlocks", a.storageBlocks);
-#endif
         v("pipeInputReflection", a.pipeInputReflection);
         v("pipeOutputReflection", a.pipeOutputReflection);
         v("lastStageIsFragment", a.lastStageIsFragment);
@@ -583,6 +595,8 @@ namespace MobileGL::MG_State::GLState {
         v("uniformBlocksWithoutBinding", a.uniformBlocksWithoutBinding);
         v("activeUniformCount", a.activeUniformCount);
         v("usesReservedNumSamples", a.usesReservedNumSamples);
+        v("usesReservedClipDistanceEnables", a.usesReservedClipDistanceEnables);
+        v("esOrigin", a.esOrigin);
         v("maxUniformLocation", a.maxUniformLocation);
         v("uniformNameMaxLength", a.uniformNameMaxLength);
         v("attribInNameMaxLength", a.attribInNameMaxLength);
@@ -599,6 +613,7 @@ namespace MobileGL::MG_State::GLState {
         v("gsOutputPrimitive", a.gsOutputPrimitive);
         v("gsMaxVertices", a.gsMaxVertices);
         v("gsInvocations", a.gsInvocations);
+        v("vsNumViews", a.vsNumViews);
         v("tessGenMode", a.tessGenMode);
         v("tessGenSpacing", a.tessGenSpacing);
         v("tessGenVertexOrder", a.tessGenVertexOrder);
@@ -607,7 +622,7 @@ namespace MobileGL::MG_State::GLState {
         v("xfbVaryingNameMaxLength", a.xfbVaryingNameMaxLength);
         v("xfbNeedsScatteredCapture", a.xfbNeedsScatteredCapture);
         v("xfbPackedStride", a.xfbPackedStride);
-    } // 57 fields (58 members minus `program`)
+    } // 58 fields (59 members minus `program`)
 
     template <class Self, class V>
         requires std::same_as<std::remove_const_t<Self>, SpirvArtifacts>
@@ -617,15 +632,18 @@ namespace MobileGL::MG_State::GLState {
         v("uniformOffsets", a.uniformOffsets);
         v("globalUboScratch", a.globalUboScratch);
         v("reservedNumSamplesOffset", a.reservedNumSamplesOffset);
+        v("reservedClipDistanceEnablesOffset", a.reservedClipDistanceEnablesOffset);
         v("spirvStatus", a.spirvStatus);
         v("nativeFloat64", a.nativeFloat64);
         v("pointSizeDemoted", a.pointSizeDemoted);
-    } // 8 fields
+        v("clipDistanceEmulated", a.clipDistanceEmulated);
+    } // 10 fields
 
     // ---- trip wires ----
     // TypeFacts is a POD on every ABI: 13 Bool + 3 bytes of padding + 7 x 4-byte scalars.
     static_assert(std::is_trivially_copyable_v<TypeFacts> && sizeof(TypeFacts) == 44,
-                  "TypeFacts changed: add the field to VisitFields(TypeFacts) (and ProgramArtifactsCodec.cpp's serializer), then update this number");
+                  "TypeFacts changed: add the field to VisitFields(TypeFacts) (and ProgramArtifactsCodec.cpp's "
+                  "serializer), then update this number");
     // The container-bearing structs have one size per standard library (std::string and
     // std::set differ between libstdc++ and libc++), so their numbers are pinned PER STL:
     // libstdc++ (the Linux CI toolchain) here, libc++ (the NDK) by the integrator, MSVC
@@ -634,25 +652,25 @@ namespace MobileGL::MG_State::GLState {
 #if defined(__GLIBCXX__) && !defined(_GLIBCXX_DEBUG) && (SIZE_MAX == UINT64_MAX)
 #define MGL_RESOURCEREFLECTION_SIZE 128
 #define MGL_XFBVARYING_SIZE 128
-#if MOBILEGL_BUILD_DISAGGREGATED
 // P7 OQ-8 added storageBlocks, one more Vector, in the disaggregated build ONLY. The pull
 // number below is the one G1 measures and it has not moved.
-#define MGL_LINKARTIFACTS_SIZE 1080
-#else
-#define MGL_LINKARTIFACTS_SIZE 1056
-#endif
-#define MGL_SPIRVARTIFACTS_SIZE 88
+#define MGL_LINKARTIFACTS_SIZE 1088
+#define MGL_SPIRVARTIFACTS_SIZE 96
 #elif defined(_LIBCPP_VERSION) && (SIZE_MAX == UINT64_MAX) && defined(MGL_ARTIFACT_SIZES_LIBCXX_PINNED)
     // The integrator pins these from the NDK build (brief C.4); until then this branch is inert.
 #endif
 #ifdef MGL_LINKARTIFACTS_SIZE
     static_assert(sizeof(ResourceReflection) == MGL_RESOURCEREFLECTION_SIZE,
-                  "ResourceReflection changed size: add the field to VisitFields(ResourceReflection) (and ProgramArtifactsCodec.cpp's serializer), then update this number");
+                  "ResourceReflection changed size: add the field to VisitFields(ResourceReflection) (and "
+                  "ProgramArtifactsCodec.cpp's serializer), then update this number");
     static_assert(sizeof(XfbVarying) == MGL_XFBVARYING_SIZE,
-                  "XfbVarying changed size: add the field to VisitFields(XfbVarying) (and ProgramArtifactsCodec.cpp's serializer), then update this number");
+                  "XfbVarying changed size: add the field to VisitFields(XfbVarying) (and ProgramArtifactsCodec.cpp's "
+                  "serializer), then update this number");
     static_assert(sizeof(LinkArtifacts) == MGL_LINKARTIFACTS_SIZE,
-                  "LinkArtifacts changed size: add the field to VisitFields(LinkArtifacts) (and ProgramArtifactsCodec.cpp's serializer), then update this number");
+                  "LinkArtifacts changed size: add the field to VisitFields(LinkArtifacts) (and "
+                  "ProgramArtifactsCodec.cpp's serializer), then update this number");
     static_assert(sizeof(SpirvArtifacts) == MGL_SPIRVARTIFACTS_SIZE,
-                  "SpirvArtifacts changed size: add the field to VisitFields(SpirvArtifacts) (and ProgramArtifactsCodec.cpp's serializer), then update this number");
+                  "SpirvArtifacts changed size: add the field to VisitFields(SpirvArtifacts) (and "
+                  "ProgramArtifactsCodec.cpp's serializer), then update this number");
 #endif
 } // namespace MobileGL::MG_State::GLState

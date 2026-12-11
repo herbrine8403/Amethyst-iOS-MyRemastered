@@ -34,17 +34,17 @@ namespace {
         explicit TestJob(std::function<void(TestJob&)> body = {}) : m_body(Move(body)) {}
 
         std::atomic<Uint> ran{0};
-        std::atomic<Bool> observedCancelledInBody{false};
-        std::atomic<Bool> observedCancelledStateInBody{false};
+        std::atomic<Bool> observedCanceledInBody{false};
+        std::atomic<Bool> observedCanceledStateInBody{false};
 
     protected:
         void RunBody() override {
             ran.fetch_add(1, std::memory_order_acq_rel);
             if (m_body) m_body(*this);
-            observedCancelledInBody.store(IsCancellationRequested(), std::memory_order_release);
+            observedCanceledInBody.store(IsCancellationRequested(), std::memory_order_release);
             // A running body sees the request, not the outcome: the node is still Running
             // until it returns, which is exactly the cooperative contract.
-            observedCancelledStateInBody.store(IsCancelled(), std::memory_order_release);
+            observedCanceledStateInBody.store(IsCanceled(), std::memory_order_release);
         }
 
     private:
@@ -174,7 +174,7 @@ TEST(JobNodeSubmit, PostedJobRunsOnAPoolThreadAndWaitJoinsIt) {
 
     EXPECT_TRUE(job->IsTerminal());
     EXPECT_TRUE(job->IsComplete());
-    EXPECT_FALSE(job->IsCancelled());
+    EXPECT_FALSE(job->IsCanceled());
     EXPECT_EQ(job->ran.load(), 1u);
     EXPECT_TRUE(sawPoolThread.load());
     // The joining thread is not a pool thread - the assert inside Wait() depends on it.
@@ -209,7 +209,8 @@ TEST(JobNodeSubmit, ManyJobsAllComplete) {
         pool.Post(jobs.back());
     }
 
-    for (const auto& job : jobs) job->Wait();
+    for (const auto& job : jobs)
+        job->Wait();
     EXPECT_EQ(completed.load(), kJobs);
     for (const auto& job : jobs) {
         EXPECT_TRUE(job->IsComplete());
@@ -232,15 +233,15 @@ TEST(JobNodeSubmit, ConcurrencyBudgetIsNeverExceeded) {
         jobs.push_back(MakeShared<TestJob>([&](TestJob&) {
             const Uint current = inFlight.fetch_add(1, std::memory_order_acq_rel) + 1;
             Uint observed = peak.load(std::memory_order_acquire);
-            while (current > observed && !peak.compare_exchange_weak(observed, current)) {
-            }
+            while (current > observed && !peak.compare_exchange_weak(observed, current)) {}
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             inFlight.fetch_sub(1, std::memory_order_acq_rel);
         }));
         pool.Post(jobs.back());
     }
 
-    for (const auto& job : jobs) job->Wait();
+    for (const auto& job : jobs)
+        job->Wait();
     // This is also the memory bound: it is what stops a 300-program pack load from putting
     // 300 glslang arenas in flight at once.
     EXPECT_LE(peak.load(), kBudget);
@@ -302,7 +303,8 @@ TEST(JobNodeContinuation, DependencyCounterReachesZeroExactlyOnceAndOnlyAfterEve
 
     Vector<SharedPtr<TestJob>> deps;
     deps.reserve(kDeps);
-    for (Uint i = 0; i < kDeps; ++i) deps.push_back(MakeShared<TestJob>());
+    for (Uint i = 0; i < kDeps; ++i)
+        deps.push_back(MakeShared<TestJob>());
 
     std::atomic<Int> remaining{static_cast<Int>(kDeps) + 1}; // +1 guard: nothing fires mid-registration
     std::atomic<Uint> released{0};
@@ -311,7 +313,8 @@ TEST(JobNodeContinuation, DependencyCounterReachesZeroExactlyOnceAndOnlyAfterEve
     const auto settle = [&] {
         if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             Bool allTerminal = true;
-            for (const auto& dep : deps) allTerminal = allTerminal && dep->IsTerminal();
+            for (const auto& dep : deps)
+                allTerminal = allTerminal && dep->IsTerminal();
             allDepsTerminalAtRelease.store(allTerminal, std::memory_order_release);
             released.fetch_add(1, std::memory_order_acq_rel);
         }
@@ -326,7 +329,8 @@ TEST(JobNodeContinuation, DependencyCounterReachesZeroExactlyOnceAndOnlyAfterEve
     EXPECT_TRUE(WaitUntil([&] { return released.load() == 1u; }));
     EXPECT_EQ(released.load(), 1u);
     EXPECT_TRUE(allDepsTerminalAtRelease.load());
-    for (const auto& dep : deps) EXPECT_TRUE(dep->IsComplete());
+    for (const auto& dep : deps)
+        EXPECT_TRUE(dep->IsComplete());
 }
 
 TEST(JobNodeContinuation, AlreadyTerminalDependenciesStillSettleTheCounterExactlyOnce) {
@@ -344,7 +348,8 @@ TEST(JobNodeContinuation, AlreadyTerminalDependenciesStillSettleTheCounterExactl
     const auto settle = [&] {
         if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) ++released;
     };
-    for (const auto& dep : deps) dep->OnTerminal(settle);
+    for (const auto& dep : deps)
+        dep->OnTerminal(settle);
     settle();
 
     EXPECT_EQ(released, 1u);
@@ -359,18 +364,18 @@ TEST(JobNodeCancel, CancelBeforeAnyDispatchSettlesTheNodeAndSkipsTheBody) {
     auto job = MakeShared<TestJob>();
 
     job->Cancel();
-    EXPECT_TRUE(job->IsCancelled());
+    EXPECT_TRUE(job->IsCanceled());
     EXPECT_TRUE(job->IsTerminal());
     EXPECT_FALSE(job->IsComplete());
 
-    // Posting an already-cancelled node is a no-op, not a second run.
+    // Posting an already-canceled node is a no-op, not a second run.
     pool.Post(job);
     job->Wait();
     EXPECT_EQ(job->ran.load(), 0u);
-    EXPECT_TRUE(job->IsCancelled());
+    EXPECT_TRUE(job->IsCanceled());
 }
 
-TEST(JobNodeCancel, CancelWhileTheBodyIsRunningLetsItFinishAndReportsCancelled) {
+TEST(JobNodeCancel, CancelWhileTheBodyIsRunningLetsItFinishAndReportsCanceled) {
     ShaderCompilePool pool(kTestThreads);
 
     Gate gate;
@@ -391,10 +396,10 @@ TEST(JobNodeCancel, CancelWhileTheBodyIsRunningLetsItFinishAndReportsCancelled) 
     job->Wait();
 
     EXPECT_EQ(job->ran.load(), 1u);
-    EXPECT_TRUE(job->IsCancelled());
+    EXPECT_TRUE(job->IsCanceled());
     EXPECT_FALSE(job->IsComplete());
-    EXPECT_TRUE(job->observedCancelledInBody.load());
-    EXPECT_FALSE(job->observedCancelledStateInBody.load());
+    EXPECT_TRUE(job->observedCanceledInBody.load());
+    EXPECT_FALSE(job->observedCanceledStateInBody.load());
 }
 
 TEST(JobNodeCancel, CancelAfterCompletionDoesNotUndoTheResult) {
@@ -408,7 +413,7 @@ TEST(JobNodeCancel, CancelAfterCompletionDoesNotUndoTheResult) {
     // The request is recorded, but a settled result is never retroactively undone.
     EXPECT_TRUE(job->IsCancellationRequested());
     EXPECT_TRUE(job->IsComplete());
-    EXPECT_FALSE(job->IsCancelled());
+    EXPECT_FALSE(job->IsCanceled());
     EXPECT_EQ(job->ran.load(), 1u);
 }
 
@@ -420,8 +425,8 @@ TEST(JobNodeCancel, CancelReleasesContinuationsSoDependentsAreNotStranded) {
     job->Cancel();
 
     EXPECT_EQ(fired.load(), 1u);
-    job->Wait(); // must not hang: a cancelled pending node is terminal
-    EXPECT_TRUE(job->IsCancelled());
+    job->Wait(); // must not hang: a canceled pending node is terminal
+    EXPECT_TRUE(job->IsCanceled());
 }
 
 // ---------------------------------------------------------------------------------------
@@ -438,7 +443,7 @@ TEST(JobNodeException, AnExceptionEscapingABodyCancelsTheJobInsteadOfTerminating
     job->Wait();
 
     EXPECT_TRUE(job->IsTerminal());
-    EXPECT_TRUE(job->IsCancelled());
+    EXPECT_TRUE(job->IsCanceled());
     EXPECT_FALSE(job->IsComplete());
     ASSERT_EQ(job->diagnostics.logLines.size(), 1u);
     EXPECT_NE(job->diagnostics.logLines[0].text.find("boom"), String::npos);
@@ -451,7 +456,7 @@ TEST(JobNodeException, ANonStandardExceptionIsContainedToo) {
     pool.Post(job);
     job->Wait();
 
-    EXPECT_TRUE(job->IsCancelled());
+    EXPECT_TRUE(job->IsCanceled());
     ASSERT_EQ(job->diagnostics.logLines.size(), 1u);
 }
 
@@ -474,32 +479,50 @@ TEST(JobNodeException, AThrowingJobDoesNotPoisonTheWorkerForLaterJobs) {
 TEST(ShaderCompilePoolDrain, StopAndDrainWithAThousandQueuedJobsLeavesNoneRunningOrPending) {
     constexpr Uint kJobs = 1000;
     ShaderCompilePool pool(kTestThreads);
-    pool.SetMaxConcurrency(1); // keep the vast majority queued behind the budget
+    pool.SetMaxConcurrency(1);
 
+    // The first job holds the only slot until the drain has taken the queue, so the other
+    // kJobs - 1 are still queued when it does; with empty bodies alone, a test thread that is
+    // descheduled after posting lets a worker run every job before StopAndDrain is reached.
+    // While the first job holds the slot, only the drain can settle the last one, so the
+    // opener waits for that; its timeout turns a drain that never settles it into failures
+    // rather than a hang.
+    Gate gate;
     Vector<SharedPtr<TestJob>> jobs;
     jobs.reserve(kJobs);
-    for (Uint i = 0; i < kJobs; ++i) {
+    jobs.push_back(MakeShared<TestJob>([&](TestJob&) { gate.Wait(); }));
+    pool.Post(jobs.back());
+    for (Uint i = 1; i < kJobs; ++i) {
         jobs.push_back(MakeShared<TestJob>());
         pool.Post(jobs.back());
     }
 
+    std::thread opener([&] {
+        WaitUntil([&] { return jobs.back()->IsTerminal(); });
+        gate.Open();
+    });
     pool.StopAndDrain();
+    opener.join();
 
     // Every node is terminal, so nothing can be waiting on a worker that will never come.
     Uint complete = 0;
-    Uint cancelled = 0;
+    Uint canceled = 0;
     for (const auto& job : jobs) {
         ASSERT_TRUE(job->IsTerminal());
         if (job->IsComplete()) ++complete;
-        if (job->IsCancelled()) ++cancelled;
+        if (job->IsCanceled()) ++canceled;
         EXPECT_LE(job->ran.load(), 1u);
     }
-    EXPECT_EQ(complete + cancelled, kJobs);
-    EXPECT_GT(cancelled, 0u); // the drain really did abandon queued work rather than run it
+    EXPECT_EQ(complete + canceled, kJobs);
+    EXPECT_GT(canceled, 0u); // the drain really did abandon queued work rather than run it
+    // Only the first job can have run its body: it completes if it was running when the
+    // drain began and is canceled if it was still waiting for a worker.
+    EXPECT_GE(canceled, kJobs - 1);
 }
 
 TEST(ShaderCompilePoolDrain, StopAndDrainWaitsForARunningBodyToReturn) {
     ShaderCompilePool pool(kTestThreads);
+    pool.SetMaxConcurrency(1);
 
     Gate gate;
     std::atomic<Bool> entered{false};
@@ -509,21 +532,29 @@ TEST(ShaderCompilePoolDrain, StopAndDrainWaitsForARunningBodyToReturn) {
         gate.Wait();
         left.store(true, std::memory_order_release);
     });
+    // Queued behind the running job, so only the drain can settle it: the opener waits for
+    // that, which keeps the body running until StopAndDrain has started, however the
+    // threads are scheduled.
+    auto queued = MakeShared<TestJob>();
 
     pool.Post(job);
+    pool.Post(queued);
     ASSERT_TRUE(WaitUntil([&] { return entered.load(); }));
 
     std::thread opener([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        WaitUntil([&] { return queued->IsTerminal(); });
         gate.Open();
     });
     pool.StopAndDrain();
+    // This is the guarantee library teardown relies on: once StopAndDrain returns, no worker
+    // is still inside a body that could touch glslang's process globals. Read it before
+    // joining the opener, since by then the body would have finished even without the drain.
+    const Bool leftWhenDrainReturned = left.load(std::memory_order_acquire);
     opener.join();
 
-    // This is the guarantee library teardown relies on: once StopAndDrain returns, no worker
-    // is still inside a body that could touch glslang's process globals.
-    EXPECT_TRUE(left.load());
+    EXPECT_TRUE(leftWhenDrainReturned);
     EXPECT_TRUE(job->IsTerminal());
+    EXPECT_TRUE(queued->IsCanceled());
 }
 
 TEST(ShaderCompilePoolDrain, JobsPostedAfterADrainStillRun) {

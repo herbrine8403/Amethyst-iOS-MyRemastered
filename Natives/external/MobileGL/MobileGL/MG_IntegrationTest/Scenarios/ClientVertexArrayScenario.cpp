@@ -88,7 +88,7 @@ void main() { o_color = vec4(0.0, 1.0, 0.0, 1.0); }
         // comparison - the claim is about the vertex SOURCE, not about rasterisation.
         const float kQuad[] = {-1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f};
 
-        Rgba8 CentreAfter(int width, int height) {
+        Rgba8 CenterAfter(int width, int height) {
             const Image image = ReadPixelsRect(0, 0, width, height);
             return image.At(width / 2, height / 2);
         }
@@ -145,12 +145,12 @@ void main() { o_color = vec4(0.0, 1.0, 0.0, 1.0); }
         glUseProgram(program);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
-        const Rgba8 centre = CentreAfter(width, height);
-        EXPECT_GT(static_cast<int>(centre.g), 200)
-            << "the client-memory vertex array never reached the draw: the centre is " << centre
-            << ", i.e. still the clear colour. The draw did not consume its owned client-vertex snapshot";
-        EXPECT_LT(static_cast<int>(centre.b), 60)
-            << "the quad drew, but the clear colour is still showing through: " << centre;
+        const Rgba8 center = CenterAfter(width, height);
+        EXPECT_GT(static_cast<int>(center.g), 200)
+            << "the client-memory vertex array never reached the draw: the center is " << center
+            << ", i.e. still the clear color. The draw did not consume its owned client-vertex snapshot";
+        EXPECT_LT(static_cast<int>(center.b), 60)
+            << "the quad drew, but the clear color is still showing through: " << center;
 
         quad.Release();
         glUseProgram(0);
@@ -177,8 +177,7 @@ void main() { o_color = vec4(0.0, 1.0, 0.0, 1.0); }
         // Two strips out of one client array: the left half and the right half, so a
         // MultiDrawArrays that uploaded only the FIRST sub-draw's range leaves one side blue.
         static const float kTwoHalves[] = {
-            -1.0f, -1.0f, 0.0f, -1.0f, -1.0f, 1.0f, 0.0f, 1.0f,
-            0.0f,  -1.0f, 1.0f, -1.0f, 0.0f,  1.0f, 1.0f, 1.0f,
+            -1.0f, -1.0f, 0.0f, -1.0f, -1.0f, 1.0f, 0.0f, 1.0f, 0.0f, -1.0f, 1.0f, -1.0f, 0.0f, 1.0f, 1.0f, 1.0f,
         };
         ClientArrayQuad quad;
         quad.Bind(kTwoHalves);
@@ -220,7 +219,8 @@ void main() { o_color = vec4(0.0, 1.0, 0.0, 1.0); }
         quad.Bind(positions.data());
         glUseProgram(program);
         glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, indices.data());
-        for (size_t i = 0; i < positions.size(); i += 2) positions[i] += 1;
+        for (size_t i = 0; i < positions.size(); i += 2)
+            positions[i] += 1;
         glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, indices.data());
         // No readback or Finish between the draws and the host writes.
         std::fill(positions.begin(), positions.end(), -100.0f);
@@ -287,8 +287,7 @@ void main() {
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_SCISSOR_TEST);
         ClearTo(0, 0, 1, 1);
-        const float positions[]{100, 100, 100, 100, 100, 100, 100, 100,
-                                -1, -1, 1, -1, -1, 1, 1, 1};
+        const float positions[]{100, 100, 100, 100, 100, 100, 100, 100, -1, -1, 1, -1, -1, 1, 1, 1};
         ClientArrayQuad quad;
         quad.Bind(positions);
         GLuint ebo = 0;
@@ -303,7 +302,7 @@ void main() {
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
         glUseProgram(program);
         glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, nullptr);
-        EXPECT_GT(CentreAfter(Gl().Width(), Gl().Height()).g, 200);
+        EXPECT_GT(CenterAfter(Gl().Width(), Gl().Height()).g, 200);
         quad.Release();
         glUseProgram(0);
         glDeleteBuffers(1, &ebo);
@@ -333,8 +332,7 @@ void main() { gl_Position = vec4(aPos + aOffset, 0.0, 1.0); }
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_SCISSOR_TEST);
         ClearTo(0, 0, 1, 1);
-        const float positions[]{100, 100, 100, 100, 100, 100, 100, 100,
-                                -1, -1, 1, -1, -1, 1, 1, 1};
+        const float positions[]{100, 100, 100, 100, 100, 100, 100, 100, -1, -1, 1, -1, -1, 1, 1, 1};
         const float offsets[]{100, 100, 0, 0};
         ClientArrayQuad quad;
         quad.Bind(positions);
@@ -353,7 +351,7 @@ void main() { gl_Position = vec4(aPos + aOffset, 0.0, 1.0); }
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, 0);
         glUseProgram(program);
         glDrawArraysIndirect(GL_TRIANGLE_STRIP, nullptr);
-        EXPECT_GT(CentreAfter(Gl().Width(), Gl().Height()).g, 200);
+        EXPECT_GT(CenterAfter(Gl().Width(), Gl().Height()).g, 200);
         quad.Release();
         glUseProgram(0);
         glBindBuffer(GL_DRAW_INDIRECT_BUFFER, 0);

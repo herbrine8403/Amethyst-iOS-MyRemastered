@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
+# MobileGL - tools/device_bench/p6/ab_session.py
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Licensed under the GNU Lesser General Public License v3.0:
+#   https://www.gnu.org/licenses/gpl-3.0.txt
+#   https://www.gnu.org/licenses/lgpl-3.0.txt
+# SPDX-License-Identifier: LGPL-3.0-only
+# End of Source File Header
+
 """Paired A/B on a disaggregated-campaign device: one reboot-clean thermal window, interleaved arms.
 
 Its first use was `CONTRACT-P6.md` section 9 item 7 (the paired device gate) and item 8-1 (the
 doorbell ledger), and it is not specific to those: the thing it computes is "N transports, one
 thermal window, identical protocol" for any transport/backend/case triple the runner accepts.
 Everything it does is a step of the protocol in docs/Disaggregated/MEASUREMENTS.md sections 4.4 / 9
-/ 11 plus notes/p5f/device-report.md.
+/ 11 plus the phase notes.
 
 Why it is a script and not a shell transcript: a run that wants to be quotable needs the CPU
 samples, the pin evidence and the library's own wait ledger to come from the SAME window, and the
@@ -18,7 +26,7 @@ WHAT IT DELIBERATELY DOES NOT DO.
 - It does not decide anything about correctness. Benchmark mode takes no snapshot and compares no
   golden (--benchmark replays the whole trace for timing), so an SSIM column here would be a
   fabrication. Correctness on this device is section 3 of the P6 closing snapshot
-  (docs/Disaggregated/notes/p6/README.md) and the retrace lanes.
+  and the retrace lanes.
 - It does not read `MOBILEGL_TRANSPORT` out of `--transport` on the runner. That flag is applied by
   run_android_retrace_local.py's run_case() path only; run_benchmark_case() passes `args.env`
   alone, so `--transport spawn` alongside `--benchmark` is silently ignored and the arm runs
@@ -491,7 +499,7 @@ class Arm:
 
         That is fatal on the spawn arm and only there: an ANativeWindow* is a pointer into the
         CLIENT's process and the wire refuses it by name (Rule H). Measured on this tree - the spawn
-        arm died with `Fatal{UnmigratedSurface, "AndroidNativeWindow@P12"}` published as a
+        arm died with `Fatal{UnmigratedSurface, "AndroidNativeWindow:use-MOBILEGL_IPC_SURFACE=server"}` published as a
         SessionFault, and the same run passes as soon as the variable is in the script's environment.
         """
         return {"MOBILEGL_RETRACE_USE_PBUFFER": "1"}
@@ -562,7 +570,7 @@ class Arm:
         self.summary["boot_id"] = self.adb.boot_id()
         self.summary["started_utc"] = datetime.now(timezone.utc).isoformat()
 
-        # PURGE THE PREVIOUS ARM'S ARTEFACTS BEFORE THIS ONE STARTS, and not after it ends.
+        # PURGE THE PREVIOUS ARM'S ARTIFACTS BEFORE THIS ONE STARTS, and not after it ends.
         # The runner's result directory is keyed by case and backend, not by arm, so arm N+1
         # overwrites arm N's benchmark.json in place - and if arm N+1 fails early it leaves arm N's
         # file sitting there under arm N+1's name. `read_benchmark` cannot tell: it reads whatever is
@@ -707,7 +715,7 @@ class Arm:
             json.dumps(self.summary, indent=2), encoding="utf-8")
 
     def assert_arm(self):
-        """Does the library's own log prove the arm it is labelled as?
+        """Does the library's own log prove the arm it is labeled as?
 
         Two questions, and the second is the one that matters for `spawn`:
           1. did the transport resolve to what this arm claims (the ConfigLoader marker), and
@@ -813,7 +821,7 @@ def main():
 
     # The fan is a CONSTANT of the protocol, not a treatment: both arms run under the same airflow,
     # and on this device it is the difference between a 60 s cool-down between arms and a 20-minute
-    # one (notes/p4a/INTEGRATOR-DECISIONS.md). `real_speed` is read back because target_level alone
+    # one. `real_speed` is read back because target_level alone
     # is a request, not a fact.
     fan = "/sys/class/xm_power/hw_monitor/pwm_fan"
     adb.su(f"echo {args.fan_level} > {fan}/target_level")

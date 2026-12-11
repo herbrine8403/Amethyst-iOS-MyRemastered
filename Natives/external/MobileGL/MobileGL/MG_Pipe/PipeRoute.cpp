@@ -6,33 +6,22 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
-// The MONOLITH arm of R-17's routing: thirty-eight adapters that unpack a generated table
-// row's parameters and call the MGPipeApply* entry point the call site used to call directly.
-// Owner: package c1. See PipeRoute.h for why the arm exists and what R-17 actually cost.
-//
-// G2 IS THE WHOLE SPECIFICATION OF THIS FILE. Under monolith transport the thunks must reach
-// EXACTLY the code they reach today - so every adapter below is a parameter shuffle and
-// nothing else. There is no branch, no cache, no early return and no logging on any of them,
-// because each of those is a way for `MOBILEGL_TRANSPORT=monolith` to stop being the control
-// arm that the split arm is measured against. The one thing an adapter may do beyond calling
-// through is POST A REPLY, and only the five rows whose call site consumes a value do that.
-//
-// WHO CALLS THE INSTALL, AND WHY IT IS NOT IN THIS FILE. `gMGPipeScreen` and `gMGPipeContext`
-// are inline variables with CONSTANT initialisation, so they are zero - every entry null,
-// which is the pre-migration state - before any dynamic initialiser runs. The installer is
-// driven from an inline variable in PipeRoute.h rather than from a static initialiser here,
-// and the comment beside `detail::gMonolithTablesInstalled` says why: a static initialiser in
-// THIS file is only in the program if THIS object file is in the link, and over a static
-// archive it was not. That makes "the tables are installed" an invariant rather than a step
-// someone can forget, and it is why no MGP_* thunk needs a null check - which matters, because
-// a null check on a table slot is precisely the shape CONTRACT-P5 §7 spends the 41 call sites
-// killing.
+// The in-process arm of the call routing: adapters that unpack a generated table row's
+// parameters and call the matching MGPipeApply* entry point. An adapter is a parameter shuffle,
+// with no cache, logging or logic of its own, so the in-process arm stays the reference the split
+// arm is measured against. Three kinds of row do one thing more: rows whose call site waits for
+// an answer post a reply, the create_shader_state escape builds the record's archive, and the
+// retired set_residual_value_state row aborts. The tables are installed before main by
+// detail::gMonolithTablesInstalled in PipeRoute.h, not by a static initializer here (a
+// static-archive link can drop this object), so no MGP_* thunk needs a null check.
 
 #include "PipeRoute.h"
-
-#if MOBILEGL_PIPE_PUSH
+#include "PipeMutation.h"
+#include "PipeSessionFail.h"
 
 #include <MG_Util/Debug/Log.h>
+#include <Config.h>
+#include <MG_State/GLState/ProgramState/ProgramArtifactsCodec.h>
 
 #include <cstdint>
 #include <cstdlib>
@@ -47,9 +36,9 @@ namespace MobileGL::MG_Pipe {
         // ---------------------------------------------------------------------------------
 
         struct ReplyMailbox {
-            Uint64 Slot = 0;      // the MGPReplySlot::Id this answer belongs to; 0 = empty
-            Int32 Status = 0;     // 0 OK, 1 DECLINED, 2 ERROR (Transport::ReplyStatus)
-            Uint64 Value = 0;     // the Bool, or the pointer, the row answered with
+            Uint64 Slot = 0;  // the MGPReplySlot::Id this answer belongs to; 0 = empty
+            Int32 Status = 0; // 0 OK, 1 DECLINED, 2 ERROR (Transport::ReplyStatus)
+            Uint64 Value = 0; // the Bool, or the pointer, the row answered with
             Uint64 NextTicket = 0;
             Uint64 Taken = 0;
             Uint64 Declined = 0;
@@ -70,9 +59,28 @@ namespace MobileGL::MG_Pipe {
 
     } // namespace
 
-    const MGPipeScreen& MGPipeMonolithScreen() { return g_monolithScreen; }
-    const MGPipeContext& MGPipeMonolithContext() { return g_monolithContext; }
-    const MGPipeRouteEscapes& MGPipeMonolithEscapes() { return g_monolithEscapes; }
+    const MGPipeScreen& MGPipeMonolithScreen() {
+        return g_monolithScreen;
+    }
+    const MGPipeContext& MGPipeMonolithContext() {
+        return g_monolithContext;
+    }
+    const MGPipeRouteEscapes& MGPipeMonolithEscapes() {
+        return g_monolithEscapes;
+    }
+
+    void MGPipeFailResourceReadback(Uint buffer, SizeT offset, SizeT size, Bool accepted) {
+        if (!accepted) {
+            MGPipeRecordFail(MGFatalFamily::ReadbackDeclined,
+                             "MGPipe: Fatal{ReadbackDeclined, \"buffer-writeback\"} - buffer %u "
+                             "could not read back %zu bytes at offset %zu",
+                             buffer, size, offset);
+        }
+        MGPipeRecordFail(MGFatalFamily::UnimplementedWritebackWait,
+                         "MGPipe: Fatal{UnimplementedWritebackWait} - readback for buffer %u "
+                         "succeeded without making its GPU writes visible to the host",
+                         buffer);
+    }
 
     MGPReplySlot MGPipeMintReplySlot() {
         // 1-based, for ReplySlot.h's reason: "Seq is 1-based; 0 means 'no record'". A zero id
@@ -91,8 +99,7 @@ namespace MobileGL::MG_Pipe {
                     "unread. The mailbox is one deep because R-1's verb barrier makes the "
                     "in-flight depth one; two outstanding answers means the barrier is not "
                     "holding",
-                    static_cast<unsigned long long>(slot.Id),
-                    static_cast<unsigned long long>(g_reply.Slot));
+                    static_cast<unsigned long long>(slot.Id), static_cast<unsigned long long>(g_reply.Slot));
             std::abort();
         }
         g_reply.Slot = slot.Id;
@@ -113,8 +120,7 @@ namespace MobileGL::MG_Pipe {
             if (g_reply.Slot != slot.Id) {
                 MGLOG_F("MGPipe: Fatal{ReplyMismatched, \"%s\"} - waiting on slot %llu, the "
                         "mailbox holds slot %llu",
-                        row, static_cast<unsigned long long>(slot.Id),
-                        static_cast<unsigned long long>(g_reply.Slot));
+                        row, static_cast<unsigned long long>(slot.Id), static_cast<unsigned long long>(g_reply.Slot));
                 std::abort();
             }
             const Uint64 value = g_reply.Value;
@@ -156,12 +162,22 @@ namespace MobileGL::MG_Pipe {
         return reinterpret_cast<void*>(static_cast<std::uintptr_t>(value));
     }
 
-    Uint64 MGPipeRepliesTaken() { return g_reply.Taken; }
-    Uint64 MGPipeRepliesDeclined() { return g_reply.Declined; }
+    Uint64 MGPipeRepliesTaken() {
+        return g_reply.Taken;
+    }
+    Uint64 MGPipeRepliesDeclined() {
+        return g_reply.Declined;
+    }
 
-    MGPipeRouteArm MGPipeInstalledArm() { return g_arm; }
-    void MGPipeNoteInstalledArm(MGPipeRouteArm arm) { g_arm = arm; }
-    Bool MGPipeTablesAreInstalled() { return g_arm != MGPipeRouteArm::kNone; }
+    MGPipeRouteArm MGPipeInstalledArm() {
+        return g_arm;
+    }
+    void MGPipeNoteInstalledArm(MGPipeRouteArm arm) {
+        g_arm = arm;
+    }
+    Bool MGPipeTablesAreInstalled() {
+        return g_arm != MGPipeRouteArm::kNone;
+    }
 
     // ---------------------------------------------------------------------------------
     // The thirty-eight monolith adapters
@@ -174,17 +190,19 @@ namespace MobileGL::MG_Pipe {
 
     namespace {
 
-#define MGP_MONO_PLAIN(Name, Payload)                                                              \
-    void Mono_##Name(const Payload* payload) { MGPipeApply##Name(*payload); }
-
-#define MGP_MONO_BLOB(Name, Payload)                                                               \
-    void Mono_##Name(const Payload* payload, const void* blobBytes, Uint64) {                      \
-        MGPipeApply##Name(*payload, blobBytes);                                                    \
+#define MGP_MONO_PLAIN(Name, Payload)                                                                                  \
+    void Mono_##Name(const Payload* payload) {                                                                         \
+        MGPipeApply##Name(*payload);                                                                                   \
     }
 
-#define MGP_MONO_TAIL(Name, Payload, TailType)                                                     \
-    void Mono_##Name(const Payload* payload, const void* varTail, Uint32) {                        \
-        MGPipeApply##Name(*payload, static_cast<const TailType*>(varTail));                        \
+#define MGP_MONO_BLOB(Name, Payload)                                                                                   \
+    void Mono_##Name(const Payload* payload, const void* blobBytes, Uint64) {                                          \
+        MGPipeApply##Name(*payload, blobBytes);                                                                        \
+    }
+
+#define MGP_MONO_TAIL(Name, Payload, TailType)                                                                         \
+    void Mono_##Name(const Payload* payload, const void* varTail, Uint32) {                                            \
+        MGPipeApply##Name(*payload, static_cast<const TailType*>(varTail));                                            \
     }
 
         // -- screen -------------------------------------------------------------------
@@ -225,7 +243,7 @@ namespace MobileGL::MG_Pipe {
         MGP_MONO_TAIL(SetSamplerViews, MGPSamplerViews, MGPBoundView)
         MGP_MONO_TAIL(BindSamplerStates, MGPSamplerStates, MGPipeHandle)
         MGP_MONO_TAIL(SetShaderImages, MGPShaderImages, MGPImageView)
-        // P5e (sb, CONTRACT-P5E.md §5.6). Catalogued since P4a with no producer and no
+        // P5e (sb, CONTRACT-P5E.md §5.6). Cataloged since P4a with no producer and no
         // consumer; the adapter lands with the applier's body. The generic tail shape fits
         // because the SECOND tail is absent on every Espryt configuration (HostSpanCount is 0
         // while kCapNeedsHostUboBytes is 0, which is the whole of P5).
@@ -244,38 +262,22 @@ namespace MobileGL::MG_Pipe {
         // row 17, including its padding trap - the bytes staged must be the bytes a later
         // memcmp compares).
         void Mono_CreateSamplerState(const MGPSamplerDesc* payload, const void* blobBytes, Uint64) {
-            MGPipeApplyCreateSamplerState(*payload,
-                                          static_cast<const SamplerParameters*>(blobBytes));
+            MGPipeApplyCreateSamplerState(*payload, static_cast<const SamplerParameters*>(blobBytes));
         }
 
-        // set_residual_value_state: CONTRACT-P5 table 1 row 6, "the hardest row in the table".
-        // The applier takes `const ResidualValueBlock&` - a frontend type - and
-        // MGPResidualValueState is never instantiated on the live path. So the BLOCK IS THE
-        // BLOB, in both arms, and the adapter copies it back out. Requiring exact equality
-        // rather than ">=" is the decoder's rule too (PipeWireCodec.cpp): a size that only
-        // ever ratchets down makes a short read silently lose CapabilityBits.
-        void Mono_SetResidualValueState(const MGPResidualValueState*, const void* blobBytes,
-                                        Uint64 blobByteCount) {
-            if (blobByteCount != sizeof(ResidualValueBlock) || blobBytes == nullptr) {
-                MGLOG_F("MGPipe: Fatal{ResidualBlockSize} - set_residual_value_state carries %llu "
-                        "bytes, the block is %llu",
-                        static_cast<unsigned long long>(blobByteCount),
-                        static_cast<unsigned long long>(sizeof(ResidualValueBlock)));
-                std::abort();
-            }
-            ResidualValueBlock block{};
-            std::memcpy(&block, blobBytes, sizeof(block));
-            MGPipeApplySetResidualValueState(block);
+        // set_residual_value_state: RETIRED (P13 W3c). Nothing emits it any more; the row stays
+        // installed so the table is total, and reaching it is a named death.
+        void Mono_SetResidualValueState(const MGPResidualValueState*, const void*, Uint64) {
+            MGLOG_F("MGPipe: Fatal{ResidualBlockSize} - set_residual_value_state reached the monolith "
+                    "route, but %s",
+                    "the residual value block was deleted in P13 W3c (op 46 is a retired row; the verify comparator "
+                    "owns the capability cross-check)");
+            std::abort();
         }
 
-        // resource_readback carries kReplySlot but its answer is COMPLETION, not a value: the
-        // bytes go server -> client through SEG_EVENT's OnBufferWriteback (CONTRACT-P5 table 1
-        // row 22), and the split decoder posts exactly kStatusOk with a zero-length payload.
-        // The monolith arm says the same thing, so the two arms hand their caller the same
-        // answer rather than one of them handing it nothing.
         void Mono_ResourceReadback(const MGPReadback* payload, MGPReplySlot* reply) {
-            MGPipeApplyResourceReadback(*payload);
-            MGPipePostReply(*reply, 0, 0);
+            const Bool accepted = MGPipeApplyResourceReadback(*payload);
+            MGPipePostReply(*reply, accepted ? 0 : 1, accepted ? 1u : 0u);
         }
 
         // The three acceptance rows that DO fit a generated signature. Each posts the
@@ -290,10 +292,10 @@ namespace MobileGL::MG_Pipe {
             MGPipePostReply(*reply, accepted ? 0 : 1, accepted ? 1u : 0u);
         }
 
-        void Mono_ResourceSubData(const MGPSubData* payload, const void* blobBytes, Uint64,
-                                  const void* varTail, Uint32, MGPReplySlot* reply) {
-            const Bool accepted = MGPipeApplyResourceSubData(
-                *payload, blobBytes, static_cast<const MGPSubRegion*>(varTail));
+        void Mono_ResourceSubData(const MGPSubData* payload, const void* blobBytes, Uint64, const void* varTail, Uint32,
+                                  MGPReplySlot* reply) {
+            const Bool accepted =
+                MGPipeApplyResourceSubData(*payload, blobBytes, static_cast<const MGPSubRegion*>(varTail));
             MGPipePostReply(*reply, accepted ? 0 : 1, accepted ? 1u : 0u);
         }
 
@@ -308,25 +310,37 @@ namespace MobileGL::MG_Pipe {
             MGPipeApplyResourceFlushRange(*record, bytes);
         }
 
-        void* Mono_Escape_MapPersistent(const MGPHandleOnly* handle, Uint64 size,
-                                        const void* seedBytes) {
+        void* Mono_Escape_MapPersistent(const MGPHandleOnly* handle, Uint64 size, const void* seedBytes) {
             return MGPipeApplyMapPersistent(*handle, size, seedBytes);
         }
 
-        void Mono_Escape_CreateShaderState(const MGPProgramDesc* desc,
-                                           const MG_State::GLState::LinkArtifacts* link,
-                                           const MG_State::GLState::SpirvArtifacts* spirv,
-                                           const Uint32* linkedStages, Uint32 linkedStageCount) {
+        void Mono_Escape_CreateShaderState(const MGPProgramDesc* desc, const MG_State::GLState::LinkArtifacts* link,
+                                           const MG_State::GLState::SpirvArtifacts* spirv, const Uint32* linkedStages,
+                                           Uint32 linkedStageCount) {
             // The stage list is the CLIENT ARM's framing input and this arm has no use for it:
             // the monolith twin reads GetLinkedShaderStages() off the frontend object it is
             // handed. Named and discarded rather than left out of the signature, so the two
             // arms stay one row.
+            // P13 W4c: MONOLITH'S RECORD ARM READS THE RECORD'S ARCHIVE (ProgramHandleArm), so it
+            // gets one: the link's snapshot, taken here, once per link - the same thing the wire
+            // decodes into the record, without the codec. A copy rather than a borrow, because the
+            // record is a snapshot of THIS link and the frontend object's artifacts are replaced
+            // by the next one while the record may still be in use.
+            if (MG_Config::RecordArmAliasesFrontend() && link != nullptr && spirv != nullptr) {
+                auto archive = MakeShared<MG_State::GLState::ProgramArchive>();
+                archive->Link = *link;
+                archive->Spirv = *spirv;
+                if (linkedStages != nullptr)
+                    archive->LinkedStages.assign(linkedStages, linkedStages + linkedStageCount);
+                MGPipeApplyCreateShaderState(*desc, link, spirv, std::move(archive));
+                return;
+            }
             (void)linkedStages;
             (void)linkedStageCount;
             // P5e (pg): NO ARCHIVE ON THIS ARM, and the null is the arm selection rather than a
             // hole. Under monolith the two companion pointers ARE the frontend's own archive,
             // the backend twin reads it through its frontend overload (ruling 1 keeps that arm
-            // token for token), and serialising here to deserialise into the record would put
+            // token for token), and serializing here to deserialize into the record would put
             // EncodeProgramArtifacts on the monolith path - which PipeRoute.h's escape note
             // and PipeApply.h both promise it is not.
             MGPipeApplyCreateShaderState(*desc, link, spirv, nullptr);
@@ -340,8 +354,7 @@ namespace MobileGL::MG_Pipe {
                                             const MGPProgramSamplerUnit* samplerUnits,
                                             const MGPProgramStorageOverride* storageOverrides,
                                             const char* const* storageOverrideNames) {
-            MGPipeApplySetProgramBindings(*hdr, blockBindings, samplerUnits, storageOverrides,
-                                          storageOverrideNames);
+            MGPipeApplySetProgramBindings(*hdr, blockBindings, samplerUnits, storageOverrides, storageOverrideNames);
         }
 
     } // namespace
@@ -400,5 +413,3 @@ namespace MobileGL::MG_Pipe {
     }
 
 } // namespace MobileGL::MG_Pipe
-
-#endif // MOBILEGL_PIPE_PUSH

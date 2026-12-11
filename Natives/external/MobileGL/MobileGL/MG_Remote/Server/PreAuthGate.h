@@ -6,49 +6,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
-// PH-7 (5), CONTRACT-P7 §12, notes/p7/ph-f.md §6.4. THE TCP SUPERVISOR AUTHENTICATES BEFORE IT
-// FORKS, AND AN UNAUTHENTICATED PEER'S WORK IS BOUNDED.
-//
-// Two exposures were on the tree before wave 2-F and were recorded by its review:
-//   (a) the supervisor forked a session child for every accepted TCP connection and let the child
-//       read the Hello - so any peer that could reach the port cost the server a fork, and a
-//       silent one held that child for up to 10 s;
-//   (b) the child ran ValidatePeerHandshake before AuthenticatePeerToken, so an unauthenticated
-//       peer that sent a Hello with a wrong fingerprint was answered with Refuse{WireFingerprint}
-//       carrying THIS build's wire fingerprint (and Refuse{BuildFingerprint} its build stamp).
-//
-// The supervisor now reads every new connection's FIRST FRAME itself, without blocking on any one
-// peer, under a short deadline; a Hello is authenticated there, token first, and only an
-// authenticated Hello is ever forked for. The pieces that decide are here, free of I/O policy and
-// of the supervisor's loop, so they are unit-testable (PreAuthGateTest):
-//
-//   PreAuthKnobs        the four knobs, read once from the environment;
-//   ClassifyFirstFrame  what a complete first frame IS - the fuzz arm 1 malformations each land
-//                       on a named shape here, and the identifier is asked before the verifier;
-//   FirstFrameAssembler reads EXACTLY one frame off a non-blocking socket, a few bytes at a time,
-//                       and never a byte past it: a DataBind is followed on its connection by
-//                       StreamLink's own frames, which belong to the session child;
-//   AuthBackoff         failures per peer address, and the exponentially growing window during
-//                       which that address is refused at accept, before a byte of it is read.
-//
-// What a failure IS, for the backoff: a Hello whose token did not match, a first frame that is not
-// a well-formed control frame, a connection that let the deadline pass, and a connection that HELD
-// its pending slot for kPreAuthProbeGraceMs or longer and then closed (or was displaced, below)
-// without completing a frame. What it is NOT: a connection that closed within kPreAuthProbeGraceMs
-// of its accept without sending a byte (a port probe costs the server an accept and nothing else),
-// a DataBind that names no live session (a stale data connection of a session that just ended is a
-// legitimate client's), and a refusal the backoff itself issued (counting those would let anybody
-// behind a shared address keep that address locked out for ever).
-//
-// Fix round (the f2-auth critic's reproduction). The first cut counted no silent close at all, and
-// the pending slots were one pool for everybody: one address could open MOBILEGL_IPC_PREAUTH_MAX
-// silent connections, close them just before the deadline, open them again, and every Hello from
-// anywhere was refused Busy for as long as it liked - no failure counted, no backoff ever. Two
-// rules close that: a silent connection that held its slot past the grace is a failure (so the
-// holder is backed off after MOBILEGL_IPC_AUTH_BACKOFF_AFTER of them), and a full queue is SHARED
-// (ChoosePendingToDisplace): a newcomer from an address that holds fewer slots than the busiest
-// address displaces the busiest address's oldest pending connection, so no one address can keep
-// another out.
+// Pre-authentication for the TCP supervisor. It reads each new connection's first frame itself,
+// without blocking on any one peer and under a short deadline, checks the token first, and forks
+// a session child only for an authenticated Hello. The deciding pieces are free of I/O policy so
+// PreAuthGateTest can drive them: PreAuthKnobs (the environment knobs), ClassifyFirstFrame,
+// FirstFrameAssembler (reads exactly one frame and never a byte past it: a DataBind's connection
+// goes on with StreamLink frames that belong to the session child) and AuthBackoff. What counts
+// as a failure and how the pending queue is shared: ARCHITECTURE.md §15.1.1.
 
 #pragma once
 
@@ -106,7 +70,8 @@ namespace MobileGL::MG_Remote::Server {
     inline constexpr const char* kFirstFrameBadDataBind = "first frame is a DataBind without a 16-byte nonce";
     inline constexpr const char* kPreAuthDeadline = "no authenticated first frame within the pre-auth deadline";
     inline constexpr const char* kPreAuthFull = "too many connections are awaiting authentication";
-    inline constexpr const char* kPreAuthDisplaced = "displaced from the pre-auth queue by a connection from another address";
+    inline constexpr const char* kPreAuthDisplaced =
+        "displaced from the pre-auth queue by a connection from another address";
     inline constexpr const char* kAuthBackoffRefusal = "too many failed authentications from this address; retry later";
 
     struct PreAuthKnobs {
@@ -154,7 +119,14 @@ namespace MobileGL::MG_Remote::Server {
     // verify", and a peer speaking some other schema deserves the specific answer. msg_as_Hello()
     // and msg_as_DataBind() are part of the guard, not consequences of it: flatbuffers verifies a
     // NULL union member as valid, so a 24-byte envelope whose tag says Hello carries no Hello.
-    enum class FirstFrameShape { NoIdentifier, Unverifiable, Hello, DataBind, BadDataBind, NotAHello };
+    enum class FirstFrameShape {
+        NoIdentifier,
+        Unverifiable,
+        Hello,
+        DataBind,
+        BadDataBind,
+        NotAHello
+    };
 
     inline FirstFrameShape ClassifyFirstFrame(const std::uint8_t* payload, std::size_t size) {
         if (payload == nullptr || size < 8 || !::MobileGL::Wire::CtrlEnvelopeBufferHasIdentifier(payload))
@@ -164,8 +136,7 @@ namespace MobileGL::MG_Remote::Server {
         const auto* envelope = ::MobileGL::Wire::GetCtrlEnvelope(payload);
         if (envelope->msg_type() == ::MobileGL::Wire::CtrlMsg::DataBind) {
             const auto* bind = envelope->msg_as_DataBind();
-            return bind != nullptr && bind->nonce() != nullptr &&
-                           bind->nonce()->size() == Transport::kDataNonceBytes
+            return bind != nullptr && bind->nonce() != nullptr && bind->nonce()->size() == Transport::kDataNonceBytes
                        ? FirstFrameShape::DataBind
                        : FirstFrameShape::BadDataBind;
         }
@@ -178,12 +149,17 @@ namespace MobileGL::MG_Remote::Server {
     // shapes that are not malformed.
     inline const char* FirstFrameRefusalDetail(FirstFrameShape shape) {
         switch (shape) {
-            case FirstFrameShape::NoIdentifier: return kFirstFrameNoIdentifier;
-            case FirstFrameShape::Unverifiable: return kFirstFrameUnverifiable;
-            case FirstFrameShape::BadDataBind: return kFirstFrameBadDataBind;
-            case FirstFrameShape::NotAHello: return kFirstFrameNotAHello;
-            case FirstFrameShape::Hello:
-            case FirstFrameShape::DataBind: return nullptr;
+        case FirstFrameShape::NoIdentifier:
+            return kFirstFrameNoIdentifier;
+        case FirstFrameShape::Unverifiable:
+            return kFirstFrameUnverifiable;
+        case FirstFrameShape::BadDataBind:
+            return kFirstFrameBadDataBind;
+        case FirstFrameShape::NotAHello:
+            return kFirstFrameNotAHello;
+        case FirstFrameShape::Hello:
+        case FirstFrameShape::DataBind:
+            return nullptr;
         }
         return kFirstFrameNotAHello;
     }
@@ -202,7 +178,8 @@ namespace MobileGL::MG_Remote::Server {
     inline std::size_t ChoosePendingToDisplace(const std::vector<std::string>& pending, const std::string& newcomer) {
         std::unordered_map<std::string, std::size_t> held;
         std::size_t most = 0;
-        for (const auto& address : pending) most = std::max(most, ++held[address]);
+        for (const auto& address : pending)
+            most = std::max(most, ++held[address]);
         const auto own = held.find(newcomer);
         if (own != held.end() && own->second >= most) return pending.size();
         for (std::size_t index = 0; index < pending.size(); ++index)
@@ -274,7 +251,10 @@ namespace MobileGL::MG_Remote::Server {
             auto victim = m_peers.end();
             for (auto it = m_peers.begin(); it != m_peers.end(); ++it) {
                 const bool expired = it->second.until <= now;
-                if (victim == m_peers.end()) { victim = it; continue; }
+                if (victim == m_peers.end()) {
+                    victim = it;
+                    continue;
+                }
                 const bool victimExpired = victim->second.until <= now;
                 if (expired != victimExpired) {
                     if (expired) victim = it;

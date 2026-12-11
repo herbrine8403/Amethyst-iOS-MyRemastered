@@ -13,7 +13,7 @@
 // in every lane; the DirectGLES.Split. entries run the same two cases with
 // MOBILEGL_TRANSPORT=inproc, where the same body is the smallest workload that crosses a real
 // ring. Four things about its shape are decisions rather than defaults, and all four come from
-// the measured verb census (~/w7/notes/p5/verb-census.md):
+// the measured verb census:
 //
 // 1. THE DRAW IS VBO-BACKED AND HAS NO CLIENT-ARRAY INDICES. glDrawArrays against a buffer
 //    bound to GL_ARRAY_BUFFER, never glDrawElements with a client pointer. That keeps
@@ -30,14 +30,14 @@
 //    the pixels the draw produced or the case fails.
 //
 // 3. THE FIRST CASE ENDS WITH EndFrame(), DELIBERATELY. `Present` has ZERO call sites in
-//    MG_Impl - it is reached only through EGLImpl.cpp:178 -> BackendObject.cpp:396 - so a
+//    MG_Impl - it is reached only through eglSwapBuffers -> BackendObject::SwapEGLBuffers - so a
 //    scenario that never swaps never touches it, and B would then exercise a STRICT SUBSET of
 //    what ClearThenReadPixelsScenario already covers. BRIEF-P5 4.B lists Present(67) among the
-//    catalogue rows this target needs, so the frame boundary is here on purpose: B is A's slot
+//    catalog rows this target needs, so the frame boundary is here on purpose: B is A's slot
 //    set plus DrawArrays, not minus Present.
 //
 // 4. THE SECOND CASE REDRAWS ACROSS A FRAME BOUNDARY WITHOUT REBUILDING ANYTHING. The VBO, the
-//    program and the VAO outlive the swap and only the clear colour changes. Under split that
+//    program and the VAO outlive the swap and only the clear color changes. Under split that
 //    is the difference between "the client re-declares every object every frame" (which would
 //    pass a single-frame test and be the whole cost of the design) and a steady state; under
 //    monolith it is the backend's per-frame retire/aging path, which is exactly where P3a's
@@ -91,7 +91,7 @@ void main() { oColor = vec4(vColor, 1.0); }
         // A single triangle with its base at y = -0.8 and its apex at y = +0.8, so the
         // interior box the cases assert on (the middle 10% of the width, a fifth of the way up)
         // is far from every edge and the corner box they assert the CLEAR on is far outside it.
-        // Flat green: one colour over the whole primitive means an offender pixel is a real
+        // Flat green: one color over the whole primitive means an offender pixel is a real
         // disagreement rather than an interpolation rounding difference between two drivers.
         constexpr Vertex kTriangle[3] = {
             {-0.8f, -0.8f, 0.0f, 1.0f, 0.0f},
@@ -155,8 +155,8 @@ void main() { oColor = vec4(vColor, 1.0); }
             void ExpectTriangleInterior(const Image& image, const char* color, const std::string& when) {
                 const int w = image.Width();
                 const int h = image.Height();
-                EXPECT_TRUE(RegionIsMostly(image, (w * 45) / 100, (w * 55) / 100, (h * 20) / 100,
-                                           (h * 30) / 100, color, 0.0, when));
+                EXPECT_TRUE(RegionIsMostly(image, (w * 45) / 100, (w * 55) / 100, (h * 20) / 100, (h * 30) / 100, color,
+                                           0.0, when));
             }
 
             // The bottom-left corner, which is below the triangle's base and left of its left
@@ -215,7 +215,7 @@ void main() { oColor = vec4(vColor, 1.0); }
         Gl().EndFrame();
     }
 
-    // Steady state: the same VBO, program and VAO across a swap, with only the clear colour
+    // Steady state: the same VBO, program and VAO across a swap, with only the clear color
     // changing. Nothing is re-created, so a client that re-declared its objects every frame and
     // a backend that lost them at the frame boundary both show up here and in no single-frame
     // case.
@@ -258,8 +258,7 @@ void main() { oColor = vec4(vColor, 1.0); }
         // R-10's proof obligation over target B. Published in every split lane, small ring
         // included - the cap moves with MOBILEGL_IPC_RING_MB, so the SmallRing lane is also the
         // arm where a record closest to its cap would show up first.
-        WireLedger::ExpectMaxRecordBytesUnderCap(
-            "TriangleScenario.TheSameVboAndVaoRedrawAcrossAFrameBoundary");
+        WireLedger::ExpectMaxRecordBytesUnderCap("TriangleScenario.TheSameVboAndVaoRedrawAcrossAFrameBoundary");
 
         // Exit gate E3(e). Only the small-ring lane drives the overrun: at the default 8 MiB
         // the same loop would take eight times as long to say the same thing, and the point of
@@ -282,8 +281,8 @@ void main() { oColor = vec4(vColor, 1.0); }
             glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
             glDeleteBuffers(1, &pressureBuffer);
             Gl().EndFrame();
-            WireLedger::ExpectSmallRingWrappedAtLeastOnce(
-                "TriangleScenario.TheSameVboAndVaoRedrawAcrossAFrameBoundary", driven);
+            WireLedger::ExpectSmallRingWrappedAtLeastOnce("TriangleScenario.TheSameVboAndVaoRedrawAcrossAFrameBoundary",
+                                                          driven);
         }
     }
 
@@ -365,10 +364,9 @@ void main() { oColor = vec4(vColor, 1.0); }
         ASSERT_TRUE(WaitForSplitAppliedForTesting(PeekSplitRuntime().emitSeq));
 
         const PipeStatsWindow::Window window = PipeStatsWindow::LastFromLaneLog();
-        ASSERT_TRUE(window.found)
-            << "the library emitted no `MGPipe stats:` line, so this lane's arming proof is "
-               "MISSING rather than zero - check MOBILEGL_PIPE_STATS=1, "
-               "MOBILEGL_PIPE_STATS_PERIOD=1 and this entry's private MOBILEGL_LOG_FILE_PATH";
+        ASSERT_TRUE(window.found) << "the library emitted no `MGPipe stats:` line, so this lane's arming proof is "
+                                     "MISSING rather than zero - check MOBILEGL_PIPE_STATS=1, "
+                                     "MOBILEGL_PIPE_STATS_PERIOD=1 and this entry's private MOBILEGL_LOG_FILE_PATH";
 
         const long long draws = PipeStatsWindow::CounterOrAbsent(window, "draws");
         const long long stamps = PipeStatsWindow::CounterOrAbsent(window, "vbs");
@@ -380,14 +378,12 @@ void main() { oColor = vec4(vColor, 1.0); }
         EXPECT_GT(draws, 0) << "no draw reached the instrumented entry point in the window this "
                                "case took, so there is nothing for the arming proof to be about: "
                             << window.line;
-        EXPECT_GT(stamps, 0)
-            << "the server stamped NO verb boundary on a drawing split entry. Every strict check "
-               "- the poison, rsp, the BARRIER-PULLED verdict - is downstream of that stamp, so "
-               "a green strict lane containing only entries like this one would mean the knob "
-               "was never armed rather than that the debt was paid (ID-115): "
-            << window.line;
-        EXPECT_EQ(residual, 0)
-            << "P5f exit: a drawing frame still reads client residual state: " << window.line;
+        EXPECT_GT(stamps, 0) << "the server stamped NO verb boundary on a drawing split entry. Every strict check "
+                                "- the poison, rsp, the BARRIER-PULLED verdict - is downstream of that stamp, so "
+                                "a green strict lane containing only entries like this one would mean the knob "
+                                "was never armed rather than that the debt was paid (ID-115): "
+                             << window.line;
+        EXPECT_EQ(residual, 0) << "P5f exit: a drawing frame still reads client residual state: " << window.line;
     }
 
 } // namespace MGITest

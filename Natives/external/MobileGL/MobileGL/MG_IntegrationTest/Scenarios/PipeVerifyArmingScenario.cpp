@@ -16,10 +16,11 @@
 // clean pass. That is the failure mode this scenario exists to make impossible:
 //
 //   Armed                    - the environment says the comparator is on for this process, so the
-//                              library must SAY it armed. It asserts a library observable against
-//                              the environment, the same shape UnlocatedIoBlockScenario's arming
-//                              case and AsyncCompileScenario::ExtensionStringMatchesTheConfiguration
-//                              use. A lane whose library never armed FAILS here; it never passes.
+//                              library must SAY it armed, with fatal=1. It asserts a library
+//                              observable against the environment, the same shape
+//                              UnlocatedIoBlockScenario's arming case and
+//                              AsyncCompileScenario::ExtensionStringMatchesTheConfiguration use. A
+//                              lane whose library never armed FAILS here; it never passes.
 //   CorruptedFieldIsReported - the negative control for the comparator itself (gate G4). With
 //                              MOBILEGL_PIPE_VERIFY_CORRUPT naming a field, the snapshot arm is
 //                              perturbed before the entry compare, so a comparator that works must
@@ -43,7 +44,7 @@
 // fopen(path, "w") at the first log write of a process (MG_Util/Debug/Log.cpp, InitFile), so each
 // process TRUNCATES it. That is fine for one process and false for many: in the ambient Verify.
 // lane, 400-odd sibling entries share the one MOBILEGL_LOG_FILE_PATH, and CI runs that lane with
-// `ctest -j 4`, so a neighbour's bring-up can truncate the file between this case's draw and its
+// `ctest -j 4`, so a neighbor's bring-up can truncate the file between this case's draw and its
 // read. Every existing scenario in this suite that reads the library log (UnlocatedIoBlockScenario,
 // the primgen reroute, the point-size demotion) is registered in a FILTERED lane with a log path of
 // its own for exactly that reason, and this case now follows them: it runs in the VerifyArming.
@@ -119,8 +120,7 @@ void main() { o_color = vec4(0.25, 0.5, 0.75, 1.0); }
             std::size_t pos = 0;
             while (pos < text.size()) {
                 const std::size_t eol = text.find('\n', pos);
-                const std::string line =
-                    text.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+                const std::string line = text.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
                 if (line.find(needle) != std::string::npos && line.find("where=read") != std::string::npos) {
                     ++count;
                 }
@@ -135,8 +135,8 @@ void main() { o_color = vec4(0.25, 0.5, 0.75, 1.0); }
             // The library log this process is writing, or an empty path when none was configured.
             static std::filesystem::path LibraryLogPath() {
                 // P6: the path is a BASE NAME and the library writes one log per role; PipeStatsWindow
-            // derives the suffix, so the rule lives in one place.
-            return std::filesystem::path(MGITest::PipeStatsWindow::LibraryLogPath());
+                // derives the suffix, so the rule lives in one place.
+                return std::filesystem::path(MGITest::PipeStatsWindow::LibraryLogPath());
             }
 
             // ONE MARK PER ROLE. The library writes a log per role, so "how long is the log
@@ -189,10 +189,10 @@ void main() { o_color = vec4(0.25, 0.5, 0.75, 1.0); }
                 glBindVertexArray(0);
                 glDeleteBuffers(1, &vbo);
                 glDeleteVertexArrays(1, &vao);
-                m_centre = pixel;
+                m_center = pixel;
             }
 
-            Rgba8 m_centre{};
+            Rgba8 m_center{};
         };
 
         // THE CASE THAT FAILS A LANE WHOSE LIBRARY NEVER ARMED.
@@ -210,7 +210,7 @@ void main() { o_color = vec4(0.25, 0.5, 0.75, 1.0); }
                                 "lane, which owns a log path no other entry writes to. In the ambient "
                                 "Verify. lane 400-odd entries share one path and each truncates it "
                                 "(Log.cpp opens it \"w\"), so a whole-file read here would race a "
-                                "neighbour under ctest -j 4. Set by the ctest entry, never by hand.";
+                                "neighbor under ctest -j 4. Set by the ctest entry, never by hand.";
             }
             if (AmbientQuirkFromEnvironment("MOBILEGL_PIPE_VERIFY") != AmbientQuirk::On) {
                 GTEST_SKIP() << "this case needs MOBILEGL_PIPE_VERIFY=1 for the whole process, which is "
@@ -222,11 +222,6 @@ void main() { o_color = vec4(0.25, 0.5, 0.75, 1.0); }
                                 "set, so the library has nowhere to record that it armed; the Verify. "
                                 "ctest entries set both";
             }
-            if (StringKnobIsSet("MOBILEGL_PIPE_VERIFY_CORRUPT")) {
-                GTEST_SKIP() << "MOBILEGL_PIPE_VERIFY_CORRUPT is armed in this process, so a divergence "
-                                "is the EXPECTED outcome and asserting on its absence here would be "
-                                "backwards; the VerifyCorrupted. lane owns that half";
-            }
 
             const MGITest::PipeStatsWindow::LogMark before = LibraryLogMark();
             ASSERT_NO_FATAL_FAILURE(DrawOneFrame());
@@ -236,12 +231,27 @@ void main() { o_color = vec4(0.25, 0.5, 0.75, 1.0); }
             // of the process, which may already have happened during the harness bring-up. The file
             // is truncated at this process's first log write, so it still carries nothing else.
             const std::string whole = LibraryLog();
-            EXPECT_NE(whole.find(kArmedLine), std::string::npos)
+            const std::size_t armedAt = whole.find(kArmedLine);
+            EXPECT_NE(armedAt, std::string::npos)
                 << "MOBILEGL_PIPE_VERIFY=1 is set for this process and a frame was cleared, drawn and "
                    "read back, and the library never reported arming the comparator. Either this "
                    "library was not built with -DMOBILEGL_PIPE_VERIFY=ON (in which case the whole lane "
                    "is verifying nothing), or the arming MGLOG_I is gone. Log:\n"
                 << whole;
+
+            // Fatal as well as armed: an ambient entry fails on a divergence only through the abort,
+            // so a lane armed non-fatal logs every divergence and stays green. This entry is the
+            // ambient entries' environment plus its marker and log (CMakeLists.txt builds both from
+            // one list), so its arming line answers for theirs.
+            if (armedAt != std::string::npos) {
+                const std::size_t eol = whole.find('\n', armedAt);
+                const std::string line =
+                    whole.substr(armedAt, eol == std::string::npos ? std::string::npos : eol - armedAt);
+                EXPECT_NE(line.find("fatal=1"), std::string::npos)
+                    << "the comparator armed, but not fatal, so a divergence in any entry of this lane "
+                       "is logged and the entry stays green. Arming line:\n"
+                    << line;
+            }
 
             const std::string appended = LibraryLogSince(before);
             EXPECT_EQ(appended.find(kDifferPrefix), std::string::npos)
@@ -258,9 +268,8 @@ void main() { o_color = vec4(0.25, 0.5, 0.75, 1.0); }
         //
         // It runs in its own lane (VerifyCorrupted.) because the knob is process-wide, and with
         // MOBILEGL_PIPE_VERIFY_FATAL=0 so the process survives its own divergence and this case can
-        // read the report back out of the log. The CI step that runs the SAME knob against the
-        // ambient lane - where FATAL keeps its default - asserts the other half: there, the
-        // divergence must abort and ctest must go red.
+        // read the report back out of the log. With FATAL at its default the divergence aborts
+        // instead, which PipeInputsTest.VerifyCorruptKnobNamesTheFieldAtEntry asserts.
         TEST_F(PipeVerifyArmingScenario, CorruptedFieldIsReported) {
             if (!Ready()) return;
 
@@ -287,7 +296,9 @@ void main() { o_color = vec4(0.25, 0.5, 0.75, 1.0); }
             EXPECT_NE(appended.find(expected), std::string::npos)
                 << "MOBILEGL_PIPE_VERIFY_CORRUPT=" << knob
                 << " perturbs that field in the snapshot arm before every entry compare, so a working "
-                   "comparator must have reported " << expected << "...\". It reported nothing, which "
+                   "comparator must have reported "
+                << expected
+                << "...\". It reported nothing, which "
                    "means the comparator is not comparing - and every green entry in this lane is "
                    "green for no reason. Log appended by this case:\n"
                 << appended;
@@ -325,7 +336,9 @@ void main() { o_color = vec4(0.25, 0.5, 0.75, 1.0); }
             const char* knob = std::getenv("MOBILEGL_PIPE_VERIFY_CORRUPT");
             if (knob == nullptr || std::string(knob) != kPackField) {
                 GTEST_SKIP() << "this case is the compare-at-read hook's negative control and needs "
-                                "MOBILEGL_PIPE_VERIFY_CORRUPT=" << kPackField << " for the whole "
+                                "MOBILEGL_PIPE_VERIFY_CORRUPT="
+                             << kPackField
+                             << " for the whole "
                                 "process, which is what the VerifySplitReadCorrupted. ctest entries "
                                 "set; no other field is read by the server inside a window whose "
                                 "oracle the hook rewrites";
@@ -348,13 +361,14 @@ void main() { o_color = vec4(0.25, 0.5, 0.75, 1.0); }
             ASSERT_NO_FATAL_FAILURE(DrawOneFrame());
 
             const std::string server = MGITest::PipeStatsWindow::ReadServerLogSince(before);
-            const std::string expected =
-                std::string(kDifferPrefix) + ", \"" + kPackField + "@ReadPixels\"";
+            const std::string expected = std::string(kDifferPrefix) + ", \"" + kPackField + "@ReadPixels\"";
             const std::size_t at = server.find(expected);
             ASSERT_NE(at, std::string::npos)
-                << "MOBILEGL_PIPE_VERIFY_CORRUPT=" << kPackField << " perturbs the hook's ORACLE at "
+                << "MOBILEGL_PIPE_VERIFY_CORRUPT=" << kPackField
+                << " perturbs the hook's ORACLE at "
                    "every backend read of that field, and the server's read_pixels reads it under "
-                   "the server's own stamp - so the server role's log had to carry " << expected
+                   "the server's own stamp - so the server role's log had to carry "
+                << expected
                 << ", ...}. It carried nothing: either the compare-at-read hook is not running on "
                    "the apply thread, or the neutral-pack window swallowed the perturbation, and "
                    "in both cases every per-read green in this lane is green for no reason. Server "
@@ -362,8 +376,7 @@ void main() { o_color = vec4(0.25, 0.5, 0.75, 1.0); }
                 << server;
 
             const std::size_t eol = server.find('\n', at);
-            const std::string line =
-                server.substr(at, eol == std::string::npos ? std::string::npos : eol - at);
+            const std::string line = server.substr(at, eol == std::string::npos ? std::string::npos : eol - at);
             EXPECT_NE(line.find("where=read"), std::string::npos)
                 << "the server half reported the corrupted field, but not from the compare-at-read "
                    "arm - `where=` says which comparator spoke, and only `read` is this case's "

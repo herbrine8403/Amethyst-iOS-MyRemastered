@@ -49,9 +49,8 @@
 
 #include "Includes.h"
 #include <MG_Pipe/MGPipe.h>
-#if MOBILEGL_PIPE_PUSH
 #include "Init.h"
-// MOBILEGL_PIPE_POISON is DERIVED in the header below (PipeInputs.h:20-26) and nowhere
+// MOBILEGL_PIPE_POISON is DERIVED in the header below (its #define in PipeInputs.h) and nowhere
 // else, so a TU that tests it without this include silently reads it as 0. That is
 // invisible in a push build (where it really is 0) and in a verify build (where
 // -DMOBILEGL_PIPE_VERIFY=1 is on the command line); MOBILEGL_BUILD_DISAGGREGATED is the
@@ -63,7 +62,7 @@
 #include <MG_Impl/Pipe/SlotAllocator.h>
 #include <MG_Impl/Pipe/Tracker.h>
 #include <MG_Pipe/PipeApply.h>
-// The applier takes the two artefact structs BY POINTER beside the record, so a case that
+// The applier takes the two artifact structs BY POINTER beside the record, so a case that
 // drives create_shader_state needs their definitions - the applier's own header deliberately
 // only forward-declares them.
 #include <MG_State/GLState/ProgramState/ProgramArtifacts.h>
@@ -71,7 +70,6 @@
 // crosses under split, and the record holds one; the round-trip case below drives it directly.
 #include <MG_State/GLState/ProgramState/ProgramArtifactsCodec.h>
 #include <MG_State/GLState/Core.h>
-#endif
 
 using namespace MobileGL;
 using namespace MobileGL::MG_Pipe;
@@ -87,7 +85,6 @@ namespace {
 #endif
     }
 
-#if MOBILEGL_PIPE_PUSH
     // `from` is a byte offset, and it exists because of the fork below: the library's log file
     // is already open by the time a case runs, so the child's lines are APPENDED to it rather
     // than written to a fresh file, and only what the child appended is this drive's evidence.
@@ -153,7 +150,9 @@ namespace {
         return result;
     }
 
-    Bool DiedOfAbort(const ChildResult& r) { return WIFSIGNALED(r.Status) && WTERMSIG(r.Status) == SIGABRT; }
+    Bool DiedOfAbort(const ChildResult& r) {
+        return WIFSIGNALED(r.Status) && WTERMSIG(r.Status) == SIGABRT;
+    }
     std::string DescribeStatus(const ChildResult& r) {
         if (r.Status < 0) return "fork/waitpid failed";
         if (WIFEXITED(r.Status)) return "exited " + std::to_string(WEXITSTATUS(r.Status));
@@ -188,18 +187,12 @@ namespace {
             << "the gate refused without saying what it refused; wanted \"" << tagged << "\"";
 #endif
     }
-#endif // MOBILEGL_PIPE_PUSH
 } // namespace
 
 // See FramebufferEmitTest's twin for why this is a shape pin rather than a placeholder.
 TEST(ProgramEmit, TheEmitterIsOneNeverDestroyedProcessSingleton) {
-#if MOBILEGL_PIPE_PUSH
     EXPECT_EQ(&MGPipeProgramEmitterInstance(), &MGPipeProgramEmitterInstance());
-    EXPECT_TRUE(kMGPipeWiredProgramSubsystem == 0 ||
-                kMGPipeWiredProgramSubsystem == kMGPipeSubsystemPrograms);
-#else
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no client emitter in a pull build";
-#endif
+    EXPECT_TRUE(kMGPipeWiredProgramSubsystem == 0 || kMGPipeWiredProgramSubsystem == kMGPipeSubsystemPrograms);
 }
 
 // =========================================================================================
@@ -209,7 +202,6 @@ TEST(ProgramEmit, TheEmitterIsOneNeverDestroyedProcessSingleton) {
 // the client package's and lands beside these.
 // =========================================================================================
 
-#if MOBILEGL_PIPE_PUSH
 namespace {
     using MG_State::GLState::LinkArtifacts;
     using MG_State::GLState::SpirvArtifacts;
@@ -225,7 +217,7 @@ namespace {
         desc.PointSizeDemoted = 1;
         desc.EnableSpirvValidation = 1;
         // ALL SEVEN BLOB REFS ARE DECLARED WITH Size 0 - "this record does not declare its
-        // blob" - which is exactly what a monolith emission is: the artefacts ride beside the
+        // blob" - which is exactly what a monolith emission is: the artifacts ride beside the
         // record through the two companion pointers and the codec is never called.
         return desc;
     }
@@ -246,16 +238,12 @@ namespace {
         return MGPipeApplier().ShaderCsos[slot];
     }
 } // namespace
-#endif
 
 // A create starts the record over and leaves Serial at 0; a RE-ISSUE on the same handle is how
 // a relink travels, and it takes the default uniform block with it - a block sized to a layout
 // that no longer exists is worse than no block, and the sentinel is the value that says
 // "nothing has been uploaded for this program".
 TEST(ProgramEmit, ACreateStoresTheDescriptorAndARelinkCountsUpAndDropsTheBlockKeyedToTheOldLayout) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const LinkArtifacts link;
     const SpirvArtifacts spirv;
@@ -293,25 +281,21 @@ TEST(ProgramEmit, ACreateStoresTheDescriptorAndARelinkCountsUpAndDropsTheBlockKe
     EXPECT_EQ(ProgramRecordOf(5).Gen, 3u);
     EXPECT_EQ(ProgramRecordOf(5).Serial, 0u) << "a recycled slot kept its predecessor's serial";
     EXPECT_EQ(ProgramRecordOf(5).Desc.StageMask, 0x1u);
-#endif
 }
 
-// The three refusals a create can produce: no artefacts at all behind seven undeclared blobs, a
+// The three refusals a create can produce: no artifacts at all behind seven undeclared blobs, a
 // default uniform block no program can have, and a slot outside the record table's bound.
-TEST(ProgramEmit, ACreateWithNoArtefactsAnOversizedBlockOrACorruptSlotIsRefusedNamingTheProgram) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
+TEST(ProgramEmit, ACreateWithNoArtifactsAnOversizedBlockOrACorruptSlotIsRefusedNamingTheProgram) {
     ApplierGuard guard;
     const LinkArtifacts link;
     const SpirvArtifacts spirv;
 
     const MGPProgramDesc desc = ProgramDesc(MGPipeHandle{4, 1}, 0x3u, 0);
     ExpectRefusedNaming("create_shader_state {slot=4, gen=1}: the record declares no blobs and carries no "
-                        "artefacts",
+                        "artifacts",
                         [&desc, &spirv]() { MGPipeApplyCreateShaderState(desc, nullptr, &spirv, nullptr); });
     ExpectRefusedNaming("create_shader_state {slot=4, gen=1}: the record declares no blobs and carries no "
-                        "artefacts",
+                        "artifacts",
                         [&desc, &link]() { MGPipeApplyCreateShaderState(desc, &link, nullptr, nullptr); });
     EXPECT_TRUE(MGPipeApplier().ShaderCsos.empty());
 
@@ -322,23 +306,18 @@ TEST(ProgramEmit, ACreateWithNoArtefactsAnOversizedBlockOrACorruptSlotIsRefusedN
     EXPECT_TRUE(MGPipeApplier().ShaderCsos.empty()) << "the table was grown by a refused record";
 
     const MGPProgramDesc pastTheBound = ProgramDesc(MGPipeHandle{kMGPipeMaxShaderCsoSlots, 1}, 0x3u, 0);
-    ExpectRefusedNaming("create_shader_state {slot=1048576, gen=1}: the slot is outside the record table's "
-                        "bound",
-                        [&pastTheBound, &link, &spirv]() {
-                            MGPipeApplyCreateShaderState(pastTheBound, &link, &spirv, nullptr);
-                        });
+    ExpectRefusedNaming(
+        "create_shader_state {slot=1048576, gen=1}: the slot is outside the record table's "
+        "bound",
+        [&pastTheBound, &link, &spirv]() { MGPipeApplyCreateShaderState(pastTheBound, &link, &spirv, nullptr); });
     EXPECT_TRUE(MGPipeApplier().ShaderCsos.empty());
     EXPECT_TRUE(MGPipeApplier().CompositeShaderCsos.empty());
-#endif
 }
 
 // Three bindings, one serial, and each of them follows its OWN handle: set_draw_program and
 // set_dispatch_program are two calls because the frontend has two joins. A null handle is legal
 // and means "nothing bound"; a dead one leaves the previous binding standing and is counted.
 TEST(ProgramEmit, TheThreeBindingsFollowTheirOwnHandleAndADeadOneLeavesThePreviousBindingStanding) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const LinkArtifacts link;
     const SpirvArtifacts spirv;
@@ -373,16 +352,12 @@ TEST(ProgramEmit, TheThreeBindingsFollowTheirOwnHandleAndADeadOneLeavesThePrevio
     EXPECT_TRUE(MGPipeHandleIsNull(MGPipeApplier().DrawProgram));
     EXPECT_EQ(MGPipeApplier().ProgramBindingSerial, serialBefore + 4);
     EXPECT_EQ(MGPipeApplier().RefusedObjectCalls, refusedBefore + 3) << "a null bind was counted as a refusal";
-#endif
 }
 
 // A delete drops the record whole, keeps the generation, and clears EVERY binding that named
 // it - unlike the unit sets, which are "the last set as received". A binding left pointing at a
 // dropped record would make the next verb refuse a state the applier itself created.
 TEST(ProgramEmit, ADeleteDropsTheRecordAndClearsEveryBindingThatNamedIt) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const LinkArtifacts link;
     const SpirvArtifacts spirv;
@@ -410,16 +385,12 @@ TEST(ProgramEmit, ADeleteDropsTheRecordAndClearsEveryBindingThatNamedIt) {
     MGPipeApplyDeleteShaderState(ProgramHandle(cso));
     EXPECT_EQ(MGPipeApplier().RefusedObjectCalls, 1u);
     EXPECT_EQ(MGPipeApplier().ProgramBindingSerial, serialAfter);
-#endif
 }
 
 // The default uniform block lands on the PROGRAM's record - it is (ShaderCso, Version) keyed
 // and belongs to the program, not to the context that uploaded it - and the length it is held
 // to is the program's own GlobalUboSize, which the create already bounded.
 TEST(ProgramEmit, TheDefaultUniformBlockLandsOnTheProgramsRecordAndTheSentinelIsRefused) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const LinkArtifacts link;
     const SpirvArtifacts spirv;
@@ -462,16 +433,12 @@ TEST(ProgramEmit, TheDefaultUniformBlockLandsOnTheProgramsRecordAndTheSentinelIs
     // And a block for a program this applier does not have is the ordinary counted refusal.
     MGPipeApplySetGlobalConstants(GlobalConstants(MGPipeHandle{7, 2}, 15), block);
     EXPECT_EQ(MGPipeApplier().RefusedObjectCalls, 1u);
-#endif
 }
 
 // D-J4 for this family: the program record is share-group state and survives a make-current -
 // re-emitting create_shader_state for a record the applier still holds would move its serial
 // for nothing - while the three bindings are working state and do not.
 TEST(ProgramEmit, TheProgramRecordSurvivesAMakeCurrentWhileTheThreeBindingsDoNot) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const LinkArtifacts link;
     const SpirvArtifacts spirv;
@@ -500,30 +467,7 @@ TEST(ProgramEmit, TheProgramRecordSurvivesAMakeCurrentWhileTheThreeBindingsDoNot
 
     MGPipeApplierReleaseObjectRecords();
     EXPECT_TRUE(MGPipeApplier().ShaderCsos.empty());
-#endif
 }
-
-#if !MOBILEGL_PIPE_PUSH
-// G2 requires the pull and push ctest name sets to be identical, name for name.
-#define MGL_PROGRAM_EMIT_TEST_LIST(X)                                                              \
-    X(ProgramEmit, TheStageMaskComesFromTheLinkedSnapshotAndNotTheAttachList)                       \
-    X(ProgramEmit, TheNeverUploadedSentinelIsNeverEmitted)                                          \
-    X(ProgramEmit, TheEmitterJoinsAndTheTrackerDoesNot)                                             \
-    X(ProgramEmit, AReLinkReIssuesOnTheSameHandle)                                                  \
-    X(ProgramEmit, TheDrawAndDispatchProgramsAreTwoIndependentSlots)                                \
-    X(ProgramEmit, AnUnchangedProgramEmitsNothingAtAll)                                             \
-    X(ProgramEmit, AReIssuedCreateReSendsTheDefaultUniformBlock)                                    \
-    X(ProgramEmit, ADeadProgramsRecordLatchIsRetiredAtItsDeath)                                     \
-    X(ProgramEmit, AUniformBlockBindingAfterTheLinkTravelsOnItsOwnRecord)                           \
-    X(ProgramEmit, TheThreeBindingTailsAreWholeSetsAndAReIssuedCreateDropsThem)                     \
-    X(ProgramEmit, AFailedRelinkReIssuesWithLinkStatusZeroAndNeverAnObjectDeath)                    \
-    X(ProgramEmit, TheFramedArchiveRoundTripsWithTheStageOfEveryModule)
-
-#define MGL_DECLARE_PULL_SKIP(Suite, Name)                                                         \
-    TEST(Suite, Name) { GTEST_SKIP() << "compiled only under MOBILEGL_PIPE_PUSH"; }
-MGL_PROGRAM_EMIT_TEST_LIST(MGL_DECLARE_PULL_SKIP)
-#undef MGL_DECLARE_PULL_SKIP
-#else
 
 namespace {
     namespace GL = MobileGL::MG_Impl::GLImpl;
@@ -545,8 +489,12 @@ namespace {
         }
     };
 
-    GLContext& Ctx() { return *MG_State::pGLContext; }
-    MGPipeProgramEmitter& Emitter() { return MGPipeProgramEmitterInstance(); }
+    GLContext& Ctx() {
+        return *MG_State::pGLContext;
+    }
+    MGPipeProgramEmitter& Emitter() {
+        return MGPipeProgramEmitterInstance();
+    }
 
     const char* kVs = R"(#version 430 core
 uniform vec4 u_value;
@@ -580,7 +528,9 @@ void main() { gl_Position = vec4(0.0); EmitVertex(); }
         return program;
     }
 
-    constexpr Uint32 StageBit(ShaderStage stage) { return Uint32{1} << static_cast<Uint32>(stage); }
+    constexpr Uint32 StageBit(ShaderStage stage) {
+        return Uint32{1} << static_cast<Uint32>(stage);
+    }
 
     // ProgramObject.h says it in as many words and this is the case that holds it: a stage mask
     // built from the ATTACH list would describe a program that does not exist yet, because
@@ -618,7 +568,7 @@ void main() { gl_Position = vec4(0.0); EmitVertex(); }
     // PINNED AS A PREDICATE rather than by driving the counter to ~0u, and the reason is
     // written down instead of hidden: reaching that value takes four billion
     // MarkUBOContentDirty calls, which is not a test. The predicate is the thing
-    // EmitGlobalConstants consults, so pinning it pins the behaviour, and a deletion of the
+    // EmitGlobalConstants consults, so pinning it pins the behavior, and a deletion of the
     // guard is a compile error here.
     TEST(ProgramEmit, TheNeverUploadedSentinelIsNeverEmitted) {
         EmitterScope scope;
@@ -757,8 +707,7 @@ void main() { gl_Position = vec4(0.0); EmitVertex(); }
         // Driven to the fixed point rather than assumed to settle in one call: the first
         // EmitGlobalConstants reads GetUBOContentVersion() BEFORE GetUBOSize() joins phase B,
         // and that join bumps the counter, so the first key is one behind by construction.
-        for (int i = 0; i < 8 && Emitter().EmitGlobalConstants(Ctx()) > 0u; ++i) {
-        }
+        for (int i = 0; i < 8 && Emitter().EmitGlobalConstants(Ctx()) > 0u; ++i) {}
         const Uint64 setsBefore = Emitter().GlobalConstantsSetCount();
         ASSERT_GT(setsBefore, 0u) << "this program declares a uniform, so a block must have gone out";
         const MGPipeHandle cso = Emitter().GlobalConstantsCso();
@@ -786,10 +735,118 @@ void main() { gl_Position = vec4(0.0); EmitVertex(); }
         EXPECT_EQ(Emitter().GlobalConstantsVersion(), kMGPipeGlobalConstantsNeverUploaded);
 
         // And the block really is sent again.
-        for (int i = 0; i < 8 && Emitter().EmitGlobalConstants(Ctx()) > 0u; ++i) {
-        }
+        for (int i = 0; i < 8 && Emitter().EmitGlobalConstants(Ctx()) > 0u; ++i) {}
         EXPECT_GT(Emitter().GlobalConstantsSetCount(), setsBefore);
     }
+    // A default uniform block wide enough that one vec4 is less than half of it, so a write to
+    // one uniform crosses as a span rather than as the whole block.
+    const char* kVsWide = R"(#version 430 core
+uniform vec4 u_a;
+uniform vec4 u_b;
+uniform vec4 u_c;
+uniform vec4 u_d;
+void main() { gl_Position = u_a + u_b + u_c + u_d; }
+)";
+
+    GLuint MakeWideProgram() {
+        const GLuint program = GL::CreateProgram();
+        GL::AttachShader(program, MakeShader(GL_VERTEX_SHADER, kVsWide));
+        GL::AttachShader(program, MakeShader(GL_FRAGMENT_SHADER, kFs));
+        GL::LinkProgram(program);
+        GLint linked = GL_FALSE;
+        GL::GetProgramiv(program, GL_LINK_STATUS, &linked);
+        EXPECT_EQ(linked, GL_TRUE) << "the wide program did not link";
+        return program;
+    }
+
+    // Binds `name` and drives both program emissions to their fixed point (the first
+    // EmitGlobalConstants reads the version before GetUBOSize() joins phase B, which bumps it).
+    void DrawWith(GLuint name) {
+        GL::UseProgram(name);
+        Emitter().EmitShaderState(Ctx());
+        for (int i = 0; i < 8 && Emitter().EmitGlobalConstants(Ctx()) > 0u; ++i) {}
+    }
+
+    // THE set_global_constants KEY IS PER HANDLE, because the applier keeps one block per shader
+    // CSO record: a program drawn again after another one ran in between, with no uniform of its
+    // own written, still holds on the server what it was last sent. A single last-sent key re-sent
+    // the whole block on every such switch back.
+    TEST(ProgramEmit, ASwitchBackToAnUnchangedProgramSendsNoGlobalConstants) {
+        EmitterScope scope;
+        const GLuint a = MakeWideProgram();
+        const GLuint b = MakeWideProgram();
+        DrawWith(a);
+        DrawWith(b);
+        const Uint64 setsBefore = Emitter().GlobalConstantsSetCount();
+        ASSERT_GT(setsBefore, 0u) << "both programs declare uniforms, so blocks must have gone out";
+
+        GL::UseProgram(a);
+        Emitter().EmitShaderState(Ctx());
+        EXPECT_EQ(Emitter().EmitGlobalConstants(Ctx()), 0u);
+        EXPECT_EQ(Emitter().GlobalConstantsSetCount(), setsBefore)
+            << "the server already holds program a's block at this version";
+    }
+
+    // The span is the range the frontend WROTE since the image the server holds for that program,
+    // and it survives a switch to another program and back.
+    TEST(ProgramEmit, AUniformWriteAfterASwitchCrossesAsTheSpanItWrote) {
+        EmitterScope scope;
+        const GLuint a = MakeWideProgram();
+        const GLuint b = MakeWideProgram();
+        const SharedPtr<ProgramObject>& program = Ctx().GetProgramObject(a);
+        ASSERT_TRUE(program);
+        DrawWith(a);
+        DrawWith(b);
+
+        GL::UseProgram(a);
+        const GLint location = GL::GetUniformLocation(a, "u_c");
+        ASSERT_GE(location, 0);
+        GL::Uniform4f(location, 1.0f, 2.0f, 3.0f, 4.0f);
+        const Uint offset = program->GetUniformOffset(static_cast<Uint>(location));
+        ASSERT_NE(offset, ProgramObject::kInvalidUniformOffset);
+        ASSERT_GE(program->GetUBOSize(), 32u) << "the block must be wide enough for a span";
+
+        const Uint64 spansBefore = Emitter().GlobalConstantsSpanCount();
+        Emitter().EmitShaderState(Ctx());
+        EXPECT_GT(Emitter().EmitGlobalConstants(Ctx()), 0u);
+        EXPECT_EQ(Emitter().GlobalConstantsSpanCount(), spansBefore + 1u);
+        EXPECT_EQ(Emitter().LastGlobalConstants().Range, (static_cast<Uint32>(offset) << 16) | 16u)
+            << "the record must carry exactly the vec4 that was written";
+        EXPECT_EQ(Emitter().LastGlobalConstants().Blob.Offset,
+                  reinterpret_cast<Uint64>(static_cast<const Uint8*>(program->GetUBOData()) + offset));
+        EXPECT_EQ(Emitter().LastGlobalConstants().Version, program->GetUBOContentVersion());
+    }
+
+    // A write whose extent the frontend does not know marks the whole block, and the next send is
+    // then the whole block rather than a span.
+    TEST(ProgramEmit, AnUnrangedContentMarkSendsTheWholeBlock) {
+        EmitterScope scope;
+        const GLuint a = MakeWideProgram();
+        const SharedPtr<ProgramObject>& program = Ctx().GetProgramObject(a);
+        ASSERT_TRUE(program);
+        DrawWith(a);
+
+        program->MarkUBOContentDirty();
+        EXPECT_GT(Emitter().EmitGlobalConstants(Ctx()), 0u);
+        EXPECT_EQ(Emitter().LastGlobalConstants().Range, 0u);
+        EXPECT_EQ(Emitter().LastGlobalConstants().Version, program->GetUBOContentVersion());
+    }
+
+    // Reset() is a fresh server: every program's key retires at once, so the next send of an
+    // UNCHANGED program is its whole block.
+    TEST(ProgramEmit, AResetRetiresEveryProgramsGlobalConstantsKey) {
+        EmitterScope scope;
+        const GLuint a = MakeWideProgram();
+        DrawWith(a);
+        const Uint64 setsBefore = Emitter().GlobalConstantsSetCount();
+
+        Emitter().Reset();
+        Emitter().EmitShaderState(Ctx());
+        EXPECT_GT(Emitter().EmitGlobalConstants(Ctx()), 0u);
+        EXPECT_EQ(Emitter().GlobalConstantsSetCount(), setsBefore + 1u);
+        EXPECT_EQ(Emitter().LastGlobalConstants().Range, 0u);
+    }
+
     // FINAL REVIEW C-2: the death helper forwards to this emitter before the slot is freed, so
     // a dead program's handle no longer reads as published in the record memo between the death
     // and the recycle (the memo's own Gen test covers only the recycle).
@@ -844,8 +901,7 @@ void main() { gl_Position = vec4(0.0); EmitVertex(); }
         // is what keeps a program-pipeline composite's per-draw uniform mirror free.
         const Uint64 latched = Emitter().ProgramBindingsSetCount();
         Emitter().EmitProgramBindings(*program, cso);
-        EXPECT_EQ(Emitter().ProgramBindingsSetCount(), latched)
-            << "an unchanged binding set was re-sent";
+        EXPECT_EQ(Emitter().ProgramBindingsSetCount(), latched) << "an unchanged binding set was re-sent";
 
         // A REAL glUniformBlockBinding, after the link, on a program that declares no block:
         // the frontend's setter bails out on an out-of-range index, so this drives the other
@@ -859,9 +915,39 @@ void main() { gl_Position = vec4(0.0); EmitVertex(); }
                 << "a post-link unit assignment did not move the latch, so it never travels";
             const auto& hdr = Emitter().LastProgramBindings();
             EXPECT_EQ(hdr.Cso, cso);
-            EXPECT_GE(hdr.SamplerUnitCount, 1u)
-                << "the assigned unit is not in the record's second tail";
+            EXPECT_GE(hdr.SamplerUnitCount, 1u) << "the assigned unit is not in the record's second tail";
         }
+    }
+
+    // KHR-GL46.sepshaderobjs.StateInteraction crashed the client here. A relink that fails
+    // clears the per-location tables but leaves GetMaxUniformLocation() at 0, while the
+    // previous executable - and the CSO naming it - stays in use, so the next validate point
+    // walked location 0 straight off an empty array.
+    TEST(ProgramEmit, BindingsOfAProgramWhoseRelinkFailedReadNoLocationTables) {
+        EmitterScope scope;
+        const GLuint name = MakeVsFsProgram();
+        const SharedPtr<ProgramObject>& program = Ctx().GetProgramObject(name);
+        ASSERT_TRUE(program);
+        Uint64 bytes = 0;
+        const MGPipeHandle cso = Emitter().AcquireShaderCso(*program, bytes);
+        ASSERT_FALSE(MGPipeHandleIsNull(cso));
+        EXPECT_TRUE(program->HasUniformLocationTables(0)) << "a linked program must own its tables";
+
+        Vector<GLuint> attached;
+        for (const auto& shader : program->GetAttachedShaders())
+            attached.push_back(shader->GetExternalIndex());
+        for (const GLuint shader : attached)
+            GL::DetachShader(name, shader);
+        GL::LinkProgram(name);
+        GLint linked = GL_TRUE;
+        GL::GetProgramiv(name, GL_LINK_STATUS, &linked);
+        ASSERT_EQ(linked, GL_FALSE) << "a program with no shaders must fail to link";
+        ASSERT_FALSE(program->HasUniformLocationTables(0)) << "the failed link must clear the tables";
+
+        const Uint64 before = Emitter().ProgramBindingsSetCount();
+        Emitter().EmitProgramBindings(*program, cso);
+        EXPECT_EQ(Emitter().ProgramBindingsSetCount(), before + 1);
+        EXPECT_EQ(Emitter().LastProgramBindings().SamplerUnitCount, 0u);
     }
 
     // The applier's half: whole-set replacement in all three tails, and a re-issued create
@@ -962,10 +1048,9 @@ void main() { gl_Position = vec4(0.0); EmitVertex(); }
         EXPECT_EQ(Emitter().CreateCount(), creates + 1)
             << "the failed relink did not re-issue, so the server keeps drawing an executable "
                "the frontend reports unlinked";
-        EXPECT_EQ(Emitter().LastProgramDesc().LinkStatus, 0u)
-            << "the re-issue claims the program linked";
+        EXPECT_EQ(Emitter().LastProgramDesc().LinkStatus, 0u) << "the re-issue claims the program linked";
         EXPECT_TRUE(MGPipeSlots().IsLive(MGPipeKind::ShaderCso, cso))
-            << "a failed relink must never be modelled as an object_death";
+            << "a failed relink must never be modeled as an object_death";
     }
 
     // The frame, both ways round. SpirvArtifacts carries no stage list and MGPProgramDesc::
@@ -980,8 +1065,7 @@ void main() { gl_Position = vec4(0.0); EmitVertex(); }
         spirv.generatedSpirv.resize(2);
         spirv.generatedSpirv[0].assign(3, 0x07230203u);
         spirv.generatedSpirv[1].assign(5, 0x07230204u);
-        const Vector<Uint32> stages{static_cast<Uint32>(ShaderStage::Vertex),
-                                    static_cast<Uint32>(ShaderStage::Vertex)};
+        const Vector<Uint32> stages{static_cast<Uint32>(ShaderStage::Vertex), static_cast<Uint32>(ShaderStage::Vertex)};
 
         Vector<Uint8> framed;
         MG_State::GLState::EncodeProgramArchive(link, spirv, stages, framed);
@@ -998,13 +1082,11 @@ void main() { gl_Position = vec4(0.0); EmitVertex(); }
 
         // A TRUNCATED FRAME IS REFUSED, not guessed, and both outputs come back defined.
         MG_State::GLState::ProgramArchive refused;
-        EXPECT_FALSE(
-            MG_State::GLState::DecodeProgramArchive(framed.data(), framed.size() - 1, refused));
+        EXPECT_FALSE(MG_State::GLState::DecodeProgramArchive(framed.data(), framed.size() - 1, refused));
         EXPECT_TRUE(refused.LinkedStages.empty());
         EXPECT_TRUE(refused.Spirv.generatedSpirv.empty());
     }
 } // namespace
-#endif // MOBILEGL_PIPE_PUSH
 
 int main(int argc, char** argv) {
     namespace fs = std::filesystem;
@@ -1023,11 +1105,8 @@ int main(int argc, char** argv) {
     // raised by the encoder on THIS thread - the client role. So g_logPath, which is the read
     // path from here on, becomes the client-derived name; the env keeps the base. The rule is
     // the library's own, not a copy.
-    g_logPath = MobileGL::MG_Util::Debug::RoleLogPath(g_logPath.c_str(),
-                                                      MobileGL::MG_Util::Debug::LogRole::Client);
-#if MOBILEGL_PIPE_PUSH
+    g_logPath = MobileGL::MG_Util::Debug::RoleLogPath(g_logPath.c_str(), MobileGL::MG_Util::Debug::LogRole::Client);
     MobileGL::Initialize();
-#endif
     ::testing::InitGoogleTest(&argc, argv);
     const int rc = RUN_ALL_TESTS();
     fs::remove(path, ec);

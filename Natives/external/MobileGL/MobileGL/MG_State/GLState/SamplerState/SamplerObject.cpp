@@ -26,7 +26,6 @@ namespace MobileGL {
             SamplerObject::SamplerObject(Uint externalIndex)
                 : m_externalIndex(externalIndex), m_lifetimeId(AllocateLifetimeId()) {}
 
-#if MOBILEGL_PIPE_PUSH
             SamplerObject::~SamplerObject() {
                 // P2 step e2: ANNOUNCE the death instead of leaving the backend to discover it in a
                 // garbage sweep. This is the last SharedPtr to this object dropping - not the
@@ -53,7 +52,6 @@ namespace MobileGL {
                 // and exactly as before, is the notice.
                 MG_Pipe::MGPipeEmitSamplerCsoDestroyAndFree(m_lifetimeId);
             }
-#endif
 
             void SamplerObject::BumpVersion() {
                 ++m_version;
@@ -185,14 +183,14 @@ namespace MobileGL {
                 return m_samplerParameters.maxAnisotropy;
             }
 
-            // The three border-colour representations are kept in step so a getter of any form has
+            // The three border-color representations are kept in step so a getter of any form has
             // an answer whichever form was written. Integer <-> float uses the plain value, matching
             // what glTexParameterIiv/Iuiv mean: those forms are for integer texture formats, whose
             // border components are the raw integers rather than a normalized fraction.
             //
             // Which of the three the application actually WROTE is recorded separately in
             // borderColorForm, because the derived values erase it: a backend has to know whether to
-            // forward the colour through glSamplerParameterfv or glSamplerParameterIiv (and which
+            // forward the color through glSamplerParameterfv or glSamplerParameterIiv (and which
             // VkBorderColor family to ask Vulkan for), and the numbers alone cannot say. That is also
             // why every setter's early-out tests the form as well as the value - a float (0,0,0,1)
             // followed by an integer (0,0,0,1) is a real state change even though nothing numeric
@@ -206,8 +204,8 @@ namespace MobileGL {
                 m_samplerParameters.borderColorForm = BorderColorForm::Float;
                 m_samplerParameters.borderColor = color;
                 m_samplerParameters.borderColorI =
-                    IntVec4(static_cast<Int32>(color.x()), static_cast<Int32>(color.y()),
-                            static_cast<Int32>(color.z()), static_cast<Int32>(color.w()));
+                    IntVec4(static_cast<Int32>(color.x()), static_cast<Int32>(color.y()), static_cast<Int32>(color.z()),
+                            static_cast<Int32>(color.w()));
                 m_samplerParameters.borderColorUI =
                     UintVec4(static_cast<Uint32>(color.x()), static_cast<Uint32>(color.y()),
                              static_cast<Uint32>(color.z()), static_cast<Uint32>(color.w()));
@@ -240,8 +238,8 @@ namespace MobileGL {
                 m_samplerParameters.borderColorForm = BorderColorForm::Uint;
                 m_samplerParameters.borderColorUI = color;
                 m_samplerParameters.borderColorI =
-                    IntVec4(static_cast<Int32>(color.x()), static_cast<Int32>(color.y()),
-                            static_cast<Int32>(color.z()), static_cast<Int32>(color.w()));
+                    IntVec4(static_cast<Int32>(color.x()), static_cast<Int32>(color.y()), static_cast<Int32>(color.z()),
+                            static_cast<Int32>(color.w()));
                 m_samplerParameters.borderColor =
                     FloatVec4(static_cast<Float>(color.x()), static_cast<Float>(color.y()),
                               static_cast<Float>(color.z()), static_cast<Float>(color.w()));

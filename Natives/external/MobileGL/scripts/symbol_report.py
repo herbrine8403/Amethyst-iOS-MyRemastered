@@ -9,10 +9,10 @@
 """Per-symbol nm/.text attribution between two libMobileGL.so builds.
 
 P0.5's acceptance gate says every `nm --defined-only -S` delta has to be explainable per
-symbol (ROADMAP.md:16). The awkward part is that de-nesting a type renames every mangled
+symbol. The awkward part is that de-nesting a type renames every mangled
 name that mentions it - `ProgramObject::LinkArtifacts` -> `LinkArtifacts` shows up inside
 every `std::vector<...>` instantiation too - so a raw nm diff of a pure move looks
-catastrophic. `--strip-scope` folds those into a "renamed-only" bucket: same normalised
+catastrophic. `--strip-scope` folds those into a "renamed-only" bucket: same normalized
 demangled name, byte-identical size. What is left over is the report's real content.
 
     python3 scripts/symbol_report.py --before old.so --after new.so
@@ -30,8 +30,8 @@ GUARD RAILS - the comparison is meaningless unless both .so files were built wit
 The header of every report prints both paths and their byte sizes so a mismatched pair is
 visible in the output rather than only in the reader's assumptions.
 
-This tool is informational by default (ARCHITECTURE.md:507, job name `monolith-symbol-report`
-ARCHITECTURE.md:568): with no gate flag it prints its report and exits 0, whatever it found.
+This tool is informational by default (ARCHITECTURE.md §13.2, job name `monolith-symbol-report`
+ARCHITECTURE.md §16): with no gate flag it prints its report and exits 0, whatever it found.
 Three flags turn it into a hard gate, and P1's G1 uses the first two - the strangler's pull build
 has to stay byte-identical, and G1 spells that out as `added == removed == resized == renamed == 0`
 with a `.text` delta of zero:
@@ -134,7 +134,7 @@ def parent_scope(prefix):
     return body[:cut + 2] if cut >= 0 else ""
 
 
-def normalise(name, strip_scopes, rename_map):
+def normalize(name, strip_scopes, rename_map):
     """Textual folding of the demangled name: this is what makes a de-nesting a rename."""
     for scope in strip_scopes:
         name = name.replace(scope, parent_scope(scope))
@@ -158,7 +158,7 @@ def build_side(path, nm_tool, size_tool, cxxfilt, strip_scopes, rename_map, cann
     demangled = demangle(raw.keys(), cxxfilt)
     table = {}
     for mangled, (kind, size) in raw.items():
-        key = normalise(demangled.get(mangled, mangled), strip_scopes, rename_map)
+        key = normalize(demangled.get(mangled, mangled), strip_scopes, rename_map)
         table.setdefault(key, []).append({"mangled": mangled, "type": kind,
                                           "size": size or 0,
                                           "demangled": demangled.get(mangled, mangled)})
@@ -195,7 +195,7 @@ def bucket(before, after, only_names, threshold):
                                 "before": b["size"], "after": a["size"]})
             continue
         if a["mangled"] != b["mangled"]:
-            # same normalised name, byte-identical size: the pure-move signature
+            # same normalized name, byte-identical size: the pure-move signature
             if wanted(name):
                 renamed.append({"name": name, "delta": 0,
                                 "before": b["mangled"][0], "after": a["mangled"][0]})
@@ -302,7 +302,7 @@ def self_test():
     if [(r["name"], r["delta"]) for r in resized] != [("MobileGL::Grew()", 0x10)]:
         problems.append("resized bucket: {}".format([(r["name"], r["delta"]) for r in resized]))
     # `ProgramObject::LinkArtifacts::Reset` -> `LinkArtifacts::Reset` folds to the same
-    # normalised name at the same size: renamed-only, not added+removed.
+    # normalized name at the same size: renamed-only, not added+removed.
     if [r["name"] for r in renamed] != ["MobileGL::MG_State::GLState::LinkArtifacts::Reset()"]:
         problems.append("renamed bucket: {}".format([r["name"] for r in renamed]))
     if unchanged != 2:  # ProgramObject::Link() and NoSize()
@@ -432,8 +432,8 @@ def main():
     say("{} -> {} defined symbols: {} added, {} removed, {} resized, {} renamed".format(
         before_count, after_count, len(added), len(removed), len(resized), len(renamed)))
     # The two counts differ by the folding: several mangled symbols can share one
-    # normalised demangled name (local aliases, `.cold` parts, identical-COMDAT clones).
-    say("{} -> {} normalised names, {} unchanged (name, size and mangling all identical)".format(
+    # normalized demangled name (local aliases, `.cold` parts, identical-COMDAT clones).
+    say("{} -> {} normalized names, {} unchanged (name, size and mangling all identical)".format(
         len(before), len(after), unchanged))
     if only_names:
         say("listing restricted to names containing: " + ", ".join(only_names))
@@ -468,7 +468,7 @@ def main():
                             ["symbol", "before", "after", "delta"])
     lines += markdown_table("Renamed only (same size)",
                             [(r["name"], r["before"], r["after"]) for r in renamed],
-                            ["normalised symbol", "before mangling", "after mangling"])
+                            ["normalized symbol", "before mangling", "after mangling"])
     report = "\n".join(lines) + "\n"
 
     if args.markdown:

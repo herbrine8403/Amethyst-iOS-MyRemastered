@@ -50,6 +50,9 @@ namespace MobileGL {
         OneMinusSrc1Color,
         Src1Alpha,
         OneMinusSrc1Alpha,
+        // GL_SRC_ALPHA_SATURATE: (f, f, f, 1) with f = min(As, 1 - Ad). Legal as a source and a
+        // destination factor in desktop GL. Appended so the values above keep their encoding.
+        SrcAlphaSaturate,
         BlendFactorCount,
         Unknown = -1
     };
@@ -268,11 +271,11 @@ namespace MobileGL {
         Float PolygonOffsetUnits = 0.0f;
         // GL_POLYGON_OFFSET_CLAMP (GL 4.6 core 14.6.5 / GL_EXT_polygon_offset_clamp): the maximum
         // magnitude of the offset glPolygonOffsetClamp's third argument allows. Zero - the default
-        // - means "no clamp", which is exactly the behaviour glPolygonOffset leaves behind.
+        // - means "no clamp", which is exactly the behavior glPolygonOffset leaves behind.
         Float PolygonOffsetClamp = 0.0f;
 
         // glClipControl (GL 4.5 core 13.5). Defaults per table 23.7 are the pre-4.5 fixed
-        // behaviour: origin at the lower left, depth mapped from -1..1.
+        // behavior: origin at the lower left, depth mapped from -1..1.
         GLenum ClipOrigin = GL_LOWER_LEFT;
         GLenum ClipDepthMode = GL_NEGATIVE_ONE_TO_ONE;
 
@@ -304,8 +307,10 @@ namespace MobileGL {
         Bool DepthClampEnabled = false;
         Bool TextureCubeMapSeamlessEnabled = false;
 
-        // Clear State
-        FloatVec4 ClearColor = FloatVec4(0.0f, 0.0f, 0.0f, 1.0f);
+        // Clear State. GL's initial clear color is (0, 0, 0, 0) (GL 4.6 core table 23.24): an
+        // application that never calls glClearColor - or caches it and skips the redundant call -
+        // clears to transparent, and offscreen layers depend on it.
+        FloatVec4 ClearColor = FloatVec4(0.0f, 0.0f, 0.0f, 0.0f);
         Float ClearDepth = 1.0f;
         Uint32 ClearStencil = 0;
         FloatVec4 BlendColor = FloatVec4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -318,6 +323,17 @@ namespace MobileGL {
         Array<FloatVec2, MAX_VIEWPORTS> DepthRanges{};
         Float SampleCoverageValue = 1.0f;
         Bool SampleCoverageInvert = false;
+        // GL_EXT_fragment_shading_rate: the pipeline rate glShadingRateEXT sets and the two
+        // combiner operations of glShadingRateCombinerOpsEXT. Placed in the three alignment bytes
+        // between SampleCoverageInvert and SampleMaskValue, the way FramebufferSrgbEnabled and its
+        // two neighbors were, so sizeof and every existing offset stay put. All three are
+        // PIPELINE state (their setters call BumpVersions). The rate is stored in the packed form
+        // the extension defines for gl_ShadingRateEXT and the attachment texels -
+        // (log2(width) << 2) | log2(height), so 1x1 = 0 - and each op as its index in
+        // KEEP, REPLACE, MIN, MAX, MUL, which is also VkFragmentShadingRateCombinerOpKHR's order.
+        Uint8 ShadingRate = 0;
+        Uint8 ShadingRateCombinerOp0 = 0;
+        Uint8 ShadingRateCombinerOp1 = 0;
         Uint32 SampleMaskValue = 0xffffffffu;
         // glMinSampleShading (ARB_sample_shading / GL 4.0 core 14.3.1). The fraction of samples
         // that get their own independent shading when GL_SAMPLE_SHADING is enabled; the initial
@@ -401,6 +417,74 @@ namespace MobileGL {
         Uint32 ClipDistanceEnabledMask = 0;
     };
 
+    // GL_EXT_fragment_shading_rate's two encodings, shared by the entry points, the getters and
+    // both backends. A rate packs to (log2(width) << 2) | log2(height) - the value
+    // gl_ShadingRateEXT and an attachment texel carry - and a combiner op to its index in
+    // KEEP, REPLACE, MIN, MAX, MUL. kMGInvalidShadingRateEncoding is "not a value of the enum".
+    inline constexpr Uint8 kMGInvalidShadingRateEncoding = 0xffu;
+
+    constexpr Uint8 MGPackShadingRate(GLenum rate) {
+        switch (rate) {
+        case GL_SHADING_RATE_1X1_PIXELS_EXT:
+            return 0x0u;
+        case GL_SHADING_RATE_1X2_PIXELS_EXT:
+            return 0x1u;
+        case GL_SHADING_RATE_1X4_PIXELS_EXT:
+            return 0x2u;
+        case GL_SHADING_RATE_2X1_PIXELS_EXT:
+            return 0x4u;
+        case GL_SHADING_RATE_2X2_PIXELS_EXT:
+            return 0x5u;
+        case GL_SHADING_RATE_2X4_PIXELS_EXT:
+            return 0x6u;
+        case GL_SHADING_RATE_4X1_PIXELS_EXT:
+            return 0x8u;
+        case GL_SHADING_RATE_4X2_PIXELS_EXT:
+            return 0x9u;
+        case GL_SHADING_RATE_4X4_PIXELS_EXT:
+            return 0xau;
+        default:
+            return kMGInvalidShadingRateEncoding;
+        }
+    }
+
+    // The inverse; GL_NONE for an encoding no enum names (a 3 in either half, or > 0xa).
+    constexpr GLenum MGUnpackShadingRate(Uint8 packed) {
+        switch (packed) {
+        case 0x0u:
+            return GL_SHADING_RATE_1X1_PIXELS_EXT;
+        case 0x1u:
+            return GL_SHADING_RATE_1X2_PIXELS_EXT;
+        case 0x2u:
+            return GL_SHADING_RATE_1X4_PIXELS_EXT;
+        case 0x4u:
+            return GL_SHADING_RATE_2X1_PIXELS_EXT;
+        case 0x5u:
+            return GL_SHADING_RATE_2X2_PIXELS_EXT;
+        case 0x6u:
+            return GL_SHADING_RATE_2X4_PIXELS_EXT;
+        case 0x8u:
+            return GL_SHADING_RATE_4X1_PIXELS_EXT;
+        case 0x9u:
+            return GL_SHADING_RATE_4X2_PIXELS_EXT;
+        case 0xau:
+            return GL_SHADING_RATE_4X4_PIXELS_EXT;
+        default:
+            return GL_NONE;
+        }
+    }
+
+    constexpr Uint8 MGShadingRateCombinerOpIndex(GLenum op) {
+        return (op >= GL_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_EXT &&
+                op <= GL_FRAGMENT_SHADING_RATE_COMBINER_OP_MUL_EXT)
+                   ? static_cast<Uint8>(op - GL_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_EXT)
+                   : kMGInvalidShadingRateEncoding;
+    }
+
+    constexpr GLenum MGShadingRateCombinerOpEnum(Uint8 index) {
+        return static_cast<GLenum>(GL_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_EXT + index);
+    }
+
     enum class SamplerFilterMode {
         Nearest,
         Linear,
@@ -446,9 +530,9 @@ namespace MobileGL {
         Unknown = -1
     };
 
-    // Which of the three GL_TEXTURE_BORDER_COLOR entry-point families last wrote the border colour,
+    // Which of the three GL_TEXTURE_BORDER_COLOR entry-point families last wrote the border color,
     // and therefore which of the three stored representations is AUTHORITATIVE. GL 4.6 core 8.10:
-    // TexParameterIiv/Iuiv store an integer border colour "unmodified, with an internal data type of
+    // TexParameterIiv/Iuiv store an integer border color "unmodified, with an internal data type of
     // integer", TexParameterfv stores a floating-point one, and the derived forms are only a
     // convenience for a getter of the other spelling. A backend cannot pick the right driver entry
     // point (glSamplerParameterIiv vs fv) or the right VkBorderColor family without this: numerically
@@ -478,7 +562,7 @@ namespace MobileGL {
         // not on the texture - a texture object reaches it through the sampler object it owns. The
         // three representations are the float, integer and unsigned-integer forms glSamplerParameterfv,
         // glSamplerParameterIiv and glSamplerParameterIuiv set; whichever is written last defines
-        // the colour and the other two follow it, so a getter always has an answer.
+        // the color and the other two follow it, so a getter always has an answer.
         FloatVec4 borderColor = {0.0f, 0.0f, 0.0f, 0.0f};
         IntVec4 borderColorI = {0, 0, 0, 0};
         UintVec4 borderColorUI = {0, 0, 0, 0};
@@ -566,21 +650,21 @@ namespace MobileGL {
     // LegacyStride / LegacyPointer are likewise absent - they are the glGetVertexAttrib*
     // query answers and stay client-side, because nothing but the query path reads them.
     struct MGPVertexAttribWire {
-        Uint64 Offset;       //  0
-        Int32 Stride;        //  8
-        Uint32 Type;         // 12  DataType
-        Uint8 Size;          // 16  1..4; GL_BGRA keeps 4
-        Uint8 Enabled;       // 17
-        Uint8 Normalized;    // 18
-        Uint8 IsInteger;     // 19
+        Uint64 Offset;    //  0
+        Int32 Stride;     //  8
+        Uint32 Type;      // 12  DataType
+        Uint8 Size;       // 16  1..4; GL_BGRA keeps 4
+        Uint8 Enabled;    // 17
+        Uint8 Normalized; // 18
+        Uint8 IsInteger;  // 19
         // CARRIED SEPARATELY from Type == Float64, and it has to be: VertexAttribFormat(
         // GL_DOUBLE) also reads doubles from memory but asks for them converted to float,
         // while VertexAttribLFormat keeps all 64 bits. The backend's fp64 narrowing and its
         // Adreno disabled-attribute workaround both key on telling the two apart.
-        Uint8 IsLong;        // 20
-        Uint8 IsBgra;        // 21
-        Uint8 BindingIndex;  // 22  which MGPVertexBuffer entry feeds it (< MAX_VERTEX_ATTRIBS)
-        Uint8 Pad0;          // 23
+        Uint8 IsLong;       // 20
+        Uint8 IsBgra;       // 21
+        Uint8 BindingIndex; // 22  which MGPVertexBuffer entry feeds it (< MAX_VERTEX_ATTRIBS)
+        Uint8 Pad0;         // 23
     };
 
     // The ARB_vertex_attrib_binding view. Buffer identity is again in set_vertex_buffers.
@@ -658,7 +742,7 @@ namespace MobileGL {
     static_assert(std::is_trivially_copyable_v<RenderStateParameters>);
     static_assert(std::is_standard_layout_v<RenderStateParameters>); // offsetof legality
     static_assert(sizeof(RenderStateParameters) == 1168,
-                  "RenderStateParameters changed size; MGL_RESIDUAL_BLOCK_SIZE and the Espryt spans depend on it");
+                  "RenderStateParameters changed size; the Espryt spans depend on it");
     static_assert(offsetof(RenderStateParameters, BlendStates) < offsetof(RenderStateParameters, LogicOp));
     static_assert(std::tuple_size_v<decltype(RenderStateParameters::BlendStates)> == kMGMaxDrawBuffers);
     static_assert(std::is_trivially_copyable_v<SamplerParameters> && sizeof(SamplerParameters) == 100);
@@ -669,11 +753,9 @@ namespace MobileGL {
     // blob they ride in is memcpy'd, and a field silently changing width is a protocol break
     // no test would otherwise see. (MGP_ASSERT_POD is MGPipeTypes.h's and that header
     // includes this one, so the assertions are spelled out here instead.)
-    static_assert(std::is_trivially_copyable_v<MGPVertexAttribWire> &&
-                  sizeof(MGPVertexAttribWire) == 24);
+    static_assert(std::is_trivially_copyable_v<MGPVertexAttribWire> && sizeof(MGPVertexAttribWire) == 24);
     static_assert(std::is_standard_layout_v<MGPVertexAttribWire>);
-    static_assert(std::is_trivially_copyable_v<MGPVertexBindingPointWire> &&
-                  sizeof(MGPVertexBindingPointWire) == 16);
+    static_assert(std::is_trivially_copyable_v<MGPVertexBindingPointWire> && sizeof(MGPVertexBindingPointWire) == 16);
     static_assert(std::is_standard_layout_v<MGPVertexBindingPointWire>);
 } // namespace MobileGL
 #endif // MOBILEGL_MG_PIPE_VALUE_TYPES_H

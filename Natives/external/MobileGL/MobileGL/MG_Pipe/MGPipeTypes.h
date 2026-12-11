@@ -12,25 +12,14 @@
 #include "MGPipeHandles.h"
 #include "MGPipeHostSpan.h"
 
-// Every MGPipe payload (plan B section 4.5). Each one is a flat POD with explicit padding,
-// carries a static_assert on trivial copyability and one on its exact size, and never
-// contains a pointer: MGHostSpan, the one shape that changes with the transport, only ever
-// rides in a variable tail (draw_vbo's user indices, set_shader_buffers' named-UBO bytes),
-// never inline in a fixed payload.
-//
-// Sizes are asserted rather than merely documented because the wire records generated from
-// these structs (generated/PipeWire.inc) are memcpy'd; a field silently changing width is a
-// protocol break that no test would otherwise see.
-//
-// P0.5 DEBT, half repaid. The MG_State half is gone: ResidualValueBlock's
-// RenderStateParameters and PixelStoreParameters now come from MGPipeValueTypes.h, so
-// this header no longer reaches RenderState.h (its closure still touches TextureEnum.h,
-// through BackendObject.h, for the reason in the next sentence). What remains is MGPCaps embedding
-// MG_Backend's DynamicBackendParameters - deliberate, the caps block IS that struct
-// (section 4.4.1) - and that one include is what still keeps purity gate A (section
-// 10.3) off this header; the gate asserts MGPipeValueTypes.h instead. The caps block
-// needs fixed-width members before it can move (a type change, not a move): P1/P7.
-#include <MG_Backend/BackendObject.h>
+// Every MGPipe payload (ARCHITECTURE.md §4). Each is a flat POD with explicit padding, a
+// static_assert on trivial copyability and one on its exact size, and never contains a pointer:
+// MGHostSpan, the one shape that changes with the transport, rides only in a variable tail.
+// Sizes are asserted because the generated wire records (generated/PipeWire.inc) are memcpy'd,
+// so a field changing width is a protocol break no other test would see.
+// BackendCaps.h supplies DynamicBackendParameters (embedded in MGPCaps), BackendType and,
+// through TextureEnum.h, the texture enums.
+#include <BackendCaps.h>
 #include "MGPipeValueTypes.h"
 
 namespace MobileGL::MG_Pipe {
@@ -73,7 +62,7 @@ namespace MobileGL::MG_Pipe {
     };
     MGP_ASSERT_POD(MGPBox, 24);
 
-    // Where an asynchronous answer lands. Every server query in this catalogue is
+    // Where an asynchronous answer lands. Every server query in this catalog is
     // async-with-handle; none of them blocks (section 4.4.6, "the total rule").
     struct MGPReplySlot {
         Uint64 Id;
@@ -107,19 +96,19 @@ namespace MobileGL::MG_Pipe {
     // flattening - is not expressible as a capability (D-B7).
     enum MGPCapBit : Uint64 {
         kCapNone = 0,
-        kCapViewportArray = 1ull << 0,
+        kCapViewportArray = 1ull << 0, // RESERVED (P8-F): no producer, no consumer; never renumber
         kCapFloat64VertexAttrib = 1ull << 1,
         kCapResidentSubData = 1ull << 2,
         kCapCpuXfbPrimitiveAccounting = 1ull << 3,
         kCapTimerQuery = 1ull << 4,
         kCapOcclusionQuery = 1ull << 5,
         kCapXfbPrimitivesQuery = 1ull << 6,
-        // The server rewrites restart indices / flattens multi-draws itself and therefore
-        // needs the index bytes on its side: under split this arms the index host mirror
-        // (D-B7).
+        // RESERVED (P8-F): never published, never read. The index host mirror it would arm
+        // (D-B7) was not built: client indices travel as owned element buffers and the server
+        // reads its own staged bytes. The bit position is wire format: never reuse/renumber it.
         kCapNeedsHostIndexBytes = 1ull << 7,
-        // The server packs named uniform blocks into its own ring and therefore needs the
-        // host bytes of a set_shader_buffers(Uniform) range (D-B8).
+        // RESERVED (P8-F): never published, never read - the named-UBO host span (D-B8) has
+        // no producer. The bit position is wire format: never reuse or renumber it.
         kCapNeedsHostUboBytes = 1ull << 8,
         // P5b t2 (CONTRACT-P5B.md §6.5), the one cap bit P5b adds. The SERVER's backend owns
         // the transform-feedback capture, i.e. its own table registers EndTransformFeedback.
@@ -133,23 +122,26 @@ namespace MobileGL::MG_Pipe {
         // buffer. So the answer is the SERVER's table, published as a bit and read through
         // MGL_BACKEND_SLOT_CAP. The first of the "XFB span family" bits SlotCaps.h predicted.
         kCapBackendOwnsXfbCapture = 1ull << 9,
-        // P5e (MG_Remote/CONTRACT-P5E.md §1, §6). THE SERVER APPLIES AN UNBARRIERED RECORD
-        // WITHOUT READING CLIENT MEMORY: every object it needs is resolved from a handle the
-        // record or the applier state carries, so the client may publish and move on instead
-        // of waiting for appliedSeq at every verb (rule F).
-        //
-        // It is set in the DirectGLES arm of the server's CallMask and NEVER in the
-        // DirectVulkan one - Magma keeps the lockstep for the whole of P5e (§6), its
-        // apply-thread allocator debt is real, and a bit published there would turn that debt
-        // into torn reads rather than into the accounted pulls it is today. On Espryt the arm
-        // is gated on kMGPipeP5eRunAheadReady (MG_Backend/Init.cpp), false until the P5e
-        // integration commit, so every package lands with the wait rule inert.
-        //
-        // The client latches RunAheadArmed() = m_barrierArmed && Ipc.RunAhead &&
-        // Caps().HasCap(kCapRunAheadApply) at the first caps adoption after Start; a later
-        // snapshot may only turn it OFF, because a caps re-run must not be able to make a
-        // lockstep server run-ahead in the middle of a frame.
+        // The server applies an unbarriered record without reading client memory: every object
+        // it needs is resolved from a handle in the record or the applier state, so the client
+        // may publish and move on instead of waiting for appliedSeq (ARCHITECTURE.md §11.6).
+        // Published through MGPipeRunAheadCapBitsFor, gated per backend by a readiness constant
+        // in MG_Backend/Init.cpp. ClientSession::LatchRunAheadFromCaps arms run-ahead at the first
+        // caps adoption after Start; a later snapshot may only disarm it, because records already
+        // published without a wait cannot be taken back.
         kCapRunAheadApply = 1ull << 10,
+        // P11 B2 (B2). THIS SESSION MAY RUN T0: the client asked for
+        // it in its Hello (LinkTerms.adoptTier = 0) on a shared-segment plane, the server's
+        // allow switch is on, this platform has AHardwareBuffer, and the backend's POST
+        // self-test of the sustained-lock pattern passed on its live context. Never set in the
+        // CapsSnapshot Accept sends (no context exists yet); set in the one the first native
+        // bind republishes. The client adopts through T0 only while it reads this bit.
+        kCapAdoptT0 = 1ull << 11,
+        // T0 IN ONE PROCESS. Set with kCapAdoptT0 when the client is this process (inproc) and the
+        // backend can donate a store: map_persistent's OK answer carries the address of the
+        // server's own mapped store, and the client allocates no AHardwareBuffer - the store is
+        // the one memory both sides already share, as monolith's donation is.
+        kCapAdoptInProcess = 1ull << 12,
     };
 
     // Readiness is supplied independently by each backend's integration gate.
@@ -157,7 +149,8 @@ namespace MobileGL::MG_Pipe {
     // See CONTRACT-MAGMA-RUNAHEAD.md for the Vulkan resource/submission contract.
     inline constexpr Uint64 MGPipeRunAheadCapBitsFor(BackendType type, Bool ready) {
         return (ready && (type == BackendType::DirectGLES || type == BackendType::DirectVulkan))
-            ? static_cast<Uint64>(kCapRunAheadApply) : static_cast<Uint64>(kCapNone);
+                   ? static_cast<Uint64>(kCapRunAheadApply)
+                   : static_cast<Uint64>(kCapNone);
     }
 
     struct MGPCaps {
@@ -217,8 +210,7 @@ namespace MobileGL::MG_Pipe {
     // predicate at the bottom of this header now names the buffer target explicitly (D-A2) and
     // may not reach into MG_Impl to do it. The static_assert is what keeps the two spellings
     // from drifting; nothing may open-code either.
-    inline constexpr Uint8 kMGPipeResourceTargetBuffer =
-        static_cast<Uint8>(MGPipeResourceTarget::Buffer);
+    inline constexpr Uint8 kMGPipeResourceTargetBuffer = static_cast<Uint8>(MGPipeResourceTarget::Buffer);
     static_assert(kMGPipeResourceTargetBuffer == static_cast<Uint8>(MGPipeResourceTarget::Buffer),
                   "P3a's kMGPipeResourceTargetBuffer and MGPipeResourceTarget::Buffer have drifted");
 
@@ -256,6 +248,11 @@ namespace MobileGL::MG_Pipe {
             return static_cast<Uint32>(MGPipeResourceTarget::TexCubeArray);
         case MobileGL::TextureTarget::Texture2DMultisampleArray:
             return static_cast<Uint32>(MGPipeResourceTarget::Tex2DMSArray);
+        // THE ONE FOLD (rather than an enumerator of its own, D-A3): an external texture
+        // (GL_OES_EGL_image_external) is a 2D texture to every backend - a single RGBA level 0,
+        // sampled through a sampler2D - and only the frontend tells the two binding points apart.
+        case MobileGL::TextureTarget::External:
+            return static_cast<Uint32>(MGPipeResourceTarget::Tex2D);
         // NOT TEXTURE TARGETS. Listed rather than defaulted so the completeness assert still
         // sees them, and mapped to the sentinel because no descriptor may carry either: the
         // count is the enum's bound and Unknown is what an unresolved GL enum becomes.
@@ -264,6 +261,12 @@ namespace MobileGL::MG_Pipe {
             return kMGPipeResourceTargetUnmapped;
         }
         return kMGPipeResourceTargetUnmapped;
+    }
+
+    // The TextureTarget a record that carries one raw (MGPSamplerView, MGPSurface) names: the
+    // frontend's own, but for the external target, which is a 2D texture below the frontend.
+    constexpr MobileGL::TextureTarget MGPipeWireTextureTarget(MobileGL::TextureTarget target) {
+        return target == MobileGL::TextureTarget::External ? MobileGL::TextureTarget::Texture2D : target;
     }
 
     constexpr Bool MGPipeEveryTextureTargetIsMapped() {
@@ -278,7 +281,7 @@ namespace MobileGL::MG_Pipe {
     static_assert(MGPipeEveryTextureTargetIsMapped(),
                   "a TextureTarget enumerator has no MGPResourceDesc::Target row: add it to "
                   "MGPipeResourceTargetForTextureTarget, and give it an enumerator of its own "
-                  "rather than folding it onto a neighbour (D-A3)");
+                  "rather than folding it onto a neighbor (D-A3)");
     static_assert(MGPipeResourceTargetForTextureTarget(MobileGL::TextureTarget::Texture2D) !=
                       MGPipeResourceTargetForTextureTarget(MobileGL::TextureTarget::TextureRectangle),
                   "a rectangle texture is not a 2D texture on the wire; both backends switch on "
@@ -305,11 +308,11 @@ namespace MobileGL::MG_Pipe {
         kMGPipeBindDepthStencil = 1u << 8,
         kMGPipeBindStreamOutput = 1u << 9,
         kMGPipeBindAtomic = 1u << 10,
-        // THE D-B7 SWITCH. With kCapNeedsHostIndexBytes set the server mirrors this
-        // resource's bytes so it can rewrite restart indices and flatten multi-draws
-        // (ARCHITECTURE.md 10.3). Getting it wrong is invisible in monolith and silently
-        // disables both under split, which is why it is set from a table rather than from a
-        // special case at the emission site.
+        // Set beside INDEX on every element-array buffer, from a table (ResourceTracker.h).
+        // It was THE D-B7 SWITCH: with kCapNeedsHostIndexBytes the server would mirror this
+        // resource's bytes for restart rewriting and multi-draw flattening (ARCHITECTURE.md
+        // 10.3). That cap is RESERVED (P8-F) and the mirror was never built, so no reader
+        // consumes this bit today; it stays on the wire, at this position.
         kMGPipeBindElementArray = 1u << 11,
     };
 
@@ -324,42 +327,25 @@ namespace MobileGL::MG_Pipe {
         Uint8 StorageKind; // == TextureStorageType (Mipmap | Buffer)
         // MGPipeBindBit, above: VERTEX|INDEX|CONSTANT|SHADER_BUFFER|INDIRECT|SAMPLER|
         // SHADER_IMAGE|RENDER_TARGET|DEPTH_STENCIL|STREAM_OUTPUT|ATOMIC|ELEMENT_ARRAY. The
-        // ELEMENT_ARRAY bit is the D-B7 switch: with kCapNeedsHostIndexBytes set the server
-        // mirrors this resource.
+        // ELEMENT_ARRAY bit was the D-B7 switch; kCapNeedsHostIndexBytes is RESERVED (P8-F)
+        // and no server mirrors this resource.
         Uint16 BindMask;
         Uint32 InternalFormat; // already resolved to an uncompressed fallback by the client
         Uint32 Width, Height, Depth;
         Uint16 ArrayLayers, Levels, Samples;
         Uint8 FixedSampleLocations, Immutable;
-        Uint32 Usage;        // BufferUsage
-        Uint32 StorageFlags; // glBufferStorage flags
-        Uint8 HasDefinedContent;  // false after a NULL-data respecify - STORAGE-DEFINING
-        Uint8 ImageBindableHint;  // client-side everImageBound; pre-emptive allocation
-        // THE SCOPE OF A RESPECIFY (P5 R-13.3b, CONTRACT-P5.md table 1 row 19b). Zero means
-        // "this respecify redefines the WHOLE resource"; non-zero means it redefines exactly
-        // the (RespecifiedUploadTarget, RespecifiedLevel) pair below and nothing else.
-        //
-        // It exists because the applier ALREADY takes that scope - as a trailing
-        // const MGPRespecifiedLevel* (PipeApply.h:792-795) - and MGPResourceDesc could not
-        // express it, so it was the second of resource_respecify's two companions with no wire
-        // carrier. PH-4 extends that carrier with exact W/H/D for the named level, which the
-        // server validates before staging bytes. The difference is not cosmetic: a null scope drops EVERY pending upload,
-        // because every level's coordinate system has just been replaced, while a per-level
-        // one drops only that key. Crossing without the scope would make every mutable
-        // per-level glTexImage*D on the far side look like a whole-resource redefinition and
-        // silently eat the texels of every other level - exactly the loss the server-side
-        // pending-upload set exists to prevent.
-        //
-        // READ IT THROUGH THE HELPERS BELOW, never by touching the fields: the presence byte,
-        // target/level pair and exact per-level extent form one value. For a named image level,
-        // BufOffset/BufSize temporarily carry W/H/D; the target makes this safe because a
-        // texture-buffer range cannot legally name a mip level. The applier clears that carrier
-        // before storing the descriptor.
-        //
-        // NOT STORAGE-DEFINING, and not metadata either: it does not describe the resource at
-        // all, it describes what this CALL replaces. MGPipeResourceRespecifyNeedsAck and the
-        // storage-defining field set below are unaffected by it, which is why it is not named
-        // in either.
+        Uint32 Usage;            // BufferUsage
+        Uint32 StorageFlags;     // glBufferStorage flags
+        Uint8 HasDefinedContent; // false after a NULL-data respecify - STORAGE-DEFINING
+        Uint8 ImageBindableHint; // client-side everImageBound; pre-emptive allocation
+        // The scope of this respecify. Zero: it redefines the whole resource and the applier
+        // drops every pending upload. Non-zero: it redefines only the (RespecifiedUploadTarget,
+        // RespecifiedLevel) pair below and drops only that level's uploads, so a per-level
+        // glTexImage*D keeps the other levels' texels. Use the helpers below: the presence byte,
+        // the pair and the level's exact extent are one value, and for a named level
+        // BufOffset/BufSize carry W/H/D (a texture buffer cannot name a level) until the applier
+        // clears them. It describes what the call replaces, not the resource, so it is neither
+        // storage-defining nor metadata (see MGPipeResourceRespecifyNeedsAck below).
         Uint8 HasRespecifiedLevel;
         Uint8 Pad0;
         // ImageBindableHint and BindMask above are the two METADATA fields the rule exists
@@ -373,9 +359,9 @@ namespace MobileGL::MG_Pipe {
         // of a content hash (section 4.2.1). Widened from the plan's two bytes, which
         // cannot hold one.
         Uint32 GlNameForDiag;
-        // The pair HasRespecifiedLevel above gates. Byte for byte the two members of
-        // MGPRespecifiedLevel (PipeApply.h:792-795), in that order, so the applier's existing
-        // struct and this carrier are one layout - but spelled as two Uint16s rather than as
+        // The pair HasRespecifiedLevel above gates. Byte for byte the first two members of
+        // MGPRespecifiedLevel (PipeApply.h), in that order, so the applier's existing
+        // struct and this carrier share that pair's layout - but spelled as two Uint16s rather than as
         // that type, because PipeApply.h includes THIS header and not the other way round.
         Uint16 RespecifiedUploadTarget;
         Uint16 RespecifiedLevel;
@@ -439,31 +425,21 @@ namespace MobileGL::MG_Pipe {
         return MGPipeRespecifyIsWholeResource(desc) || (desc.BufSize >> 32) == 0;
     }
 
-    inline constexpr void MGPipeSetRespecifiedLevel(MGPResourceDesc& desc, Uint16 uploadTarget,
-                                                   Uint16 level, Uint32 width = 0, Uint32 height = 0,
-                                                   Uint32 depth = 0) {
+    inline constexpr void MGPipeSetRespecifiedLevel(MGPResourceDesc& desc, Uint16 uploadTarget, Uint16 level,
+                                                    Uint32 width = 0, Uint32 height = 0, Uint32 depth = 0) {
         desc.HasRespecifiedLevel = 1;
         desc.RespecifiedUploadTarget = uploadTarget;
         desc.RespecifiedLevel = level;
-#if MOBILEGL_BUILD_DISAGGREGATED
         // Non-buffer texture targets leave this descriptor range unused. A named-level
         // respecify repurposes it as exact W/H/D; TexBuffer cannot legally name a mip level.
         desc.BufOffset = (static_cast<Uint64>(width) << 32) | static_cast<Uint64>(height);
         desc.BufSize = depth;
-#else
-        (void)width;
-        (void)height;
-        (void)depth;
-#endif
     }
     inline constexpr void MGPipeClearRespecifiedLevel(MGPResourceDesc& desc) {
-#if MOBILEGL_BUILD_DISAGGREGATED
-        if (desc.HasRespecifiedLevel != 0 &&
-            desc.Target != static_cast<Uint8>(MGPipeResourceTarget::TexBuffer)) {
+        if (desc.HasRespecifiedLevel != 0 && desc.Target != static_cast<Uint8>(MGPipeResourceTarget::TexBuffer)) {
             desc.BufOffset = 0;
             desc.BufSize = 0;
         }
-#endif
         desc.HasRespecifiedLevel = 0;
         desc.RespecifiedUploadTarget = 0;
         desc.RespecifiedLevel = 0;
@@ -527,7 +503,7 @@ namespace MobileGL::MG_Pipe {
     MGP_ASSERT_POD(MGPBindRenderState, 12);
 
     // The half of the render state that must NOT mint a CSO: viewport, scissor, depth
-    // range, blend colour, line width, polygon offset, stencil ref/write mask, clear
+    // range, blend color, line width, polygon offset, stencil ref/write mask, clear
     // values, hints, the point-size family and the primitive-restart index. This is what
     // keeps glViewport from evicting Magma's pipeline memo (D-B1).
     //
@@ -543,23 +519,14 @@ namespace MobileGL::MG_Pipe {
     };
     MGP_ASSERT_POD(MGPDynamicState, 32);
 
-    // Both views travel, and neither is derivable from the other: the resolved
-    // VertexAttribute[32] AND the binding points, because a pointer-call stride of 0 means
-    // "element size" while a binding-model stride of 0 means "every vertex reads the same
-    // element" (section 4.5.3). IsLong and Type == Float64 are carried separately.
-    //
-    // THE BLOB RULE - ONE RULE FOR EVERY RECORD IN THIS HEADER THAT CARRIES AN MGPBlobRef,
-    // and MGPSubData below is the other one. `Blob.Size` is the record's own statement of how
-    // many bytes its blob holds, and the applier holds the record to that statement WHENEVER
-    // THE RECORD MAKES IT: a non-zero Blob.Size that disagrees with the byte length the
-    // record's other fields describe is Fatal{ProtocolCorruption} and the call is refused. A
-    // ZERO Blob.Size means "this record does not declare its blob", which is what a monolith
-    // emission is - the bytes travel beside the record through the apply entry point's
-    // companion `const void*` and no MGPBlobRef is filled - and it is not a fault. Either way
-    // the bytes read are bounded by the record's OTHER fields (the two counts here, the
-    // destination range there), so the length is a cross-check and never the safety property.
-    // A transport that fills these in gets a real gate on the first record it truncates; a
-    // client that leaves them zero gets no verify-build abort for a field it never used.
+    // Both views travel and neither derives from the other: the resolved VertexAttribute[32]
+    // and the binding points, because a pointer-call stride of 0 means "element size" while a
+    // binding-model stride of 0 means "every vertex reads the same element". IsLong and
+    // Type == Float64 are carried separately.
+    // Blob rule for every record here with an MGPBlobRef: a non-zero Blob.Size must equal the
+    // length the record's other fields describe, or the applier refuses the call with
+    // Fatal{ProtocolCorruption}; zero means "not declared" (monolith passes the bytes beside the
+    // record). The other fields always bound the read; Blob.Size is only a cross-check.
     struct MGPVertexElements {
         MGPipeHandle Cso;
         Uint32 AttributeCount;
@@ -607,12 +574,12 @@ namespace MobileGL::MG_Pipe {
     // (TextureState/TextureObject.h's m_sampler, constructed by TextureObjectBase's
     // constructor). GL 4.6 core table 23.18 makes filter/wrap/compare/border SAMPLER state,
     // and Espryt pushes it with glTexParameter* onto the TEXTURE rather than with
-    // glBindSampler onto the unit - behaviour P4a preserves exactly. Naming the CSO rather
+    // glBindSampler onto the unit - behavior P4a preserves exactly. Naming the CSO rather
     // than widening this payload with a filter/wrap/border block is what keeps ONE authority
     // for one value: SyncTextureParamsToBackend reads this record, SyncBuiltinSamplerToBackend
     // reads that CSO's SamplerParameters, and the two pushes stay two pushes.
     struct MGPTextureParams {
-        MGPipeHandle Res;            //  0
+        MGPipeHandle Res; //  0
         // Kind SamplerCso. kMGPipeNullHandle is ILLEGAL - every texture object owns a sampler
         // object, so a null here is Fatal{ProtocolCorruption} rather than "no sampler".
         MGPipeHandle BuiltinSampler; //  8
@@ -621,12 +588,12 @@ namespace MobileGL::MG_Pipe {
         Uint8 DepthStencilMode;      // 24
         // Mirrors m_forceTextureParamsResync: the widened-channel carrier needs a swizzle
         // override that the frontend params version does not move for.
-        Uint8 ForceResync;           // 25
+        Uint8 ForceResync; // 25
         // Mirrors m_forceSamplerResync, which had no wire spelling at all before P4a. What it
         // guards is not mis-filtering but an INCOMPLETE texture sampling (0,0,0,1) after a
         // driver re-mint, which is why it is a second bit and not folded into ForceResync.
-        Uint8 SamplerResync;         // 26
-        Uint8 Pad0;                  // 27
+        Uint8 SamplerResync;           // 26
+        Uint8 Pad0;                    // 27
         Float MinLod, MaxLod, LodBias; // 28
     };
     MGP_ASSERT_POD(MGPTextureParams, 40);
@@ -663,14 +630,14 @@ namespace MobileGL::MG_Pipe {
         // GetLinkVersion, and a FAILED relink of a bound program moves it too. The server's
         // clean condition needs the difference spelled, because a draw on a program the
         // frontend reports unlinked DECLINES (the frontend raises INVALID_OPERATION) and a
-        // record that cannot say so leaves the twin rebuilding from empty artefacts.
+        // record that cannot say so leaves the twin rebuilding from empty artifacts.
         //
         // THE DESCRIPTOR GREW 192 -> 200 AND THE DRAFT'S "in the descriptor's existing pad"
         // WAS WRONG: the four bytes above end at offset 24 and MGPBlobRef is 8-aligned, so
         // there is no spare byte and a fifth one costs the alignment slack below. It is paid
         // once, on a record that fires at most once per link, and it is confined to the push
         // build (this payload is only ever instantiated under MOBILEGL_PIPE_PUSH), which is
-        // why G1 does not see it. PipeCatalogueTest pins the new size.
+        // why G1 does not see it. PipeCatalogTest pins the new size.
         Uint8 LinkStatus;
         Uint8 Pad0[7];
         MGPBlobRef Spirv[6]; // per stage
@@ -684,24 +651,22 @@ namespace MobileGL::MG_Pipe {
 
     // MGPSurface::Kind's three values (P4a, ID-12 / esprytobj DV-4). MGPipeKind is REUSED
     // rather than a second three-value enum minted beside it: it already spells Texture and
-    // Renderbuffer, its None is 0, and a zero-initialised MGPSurface is therefore ALREADY the
+    // Renderbuffer, its None is 0, and a zero-initialized MGPSurface is therefore ALREADY the
     // empty attachment point this record describes - {Res = kMGPipeNullHandle, Kind = None}
     // and every other field zero. The static_assert is what keeps that true if MGPipeKind is
     // ever reordered.
     inline constexpr Uint8 kMGPipeSurfaceKindNone = static_cast<Uint8>(MGPipeKind::None);
     inline constexpr Uint8 kMGPipeSurfaceKindTexture = static_cast<Uint8>(MGPipeKind::Texture);
-    inline constexpr Uint8 kMGPipeSurfaceKindRenderbuffer =
-        static_cast<Uint8>(MGPipeKind::Renderbuffer);
+    inline constexpr Uint8 kMGPipeSurfaceKindRenderbuffer = static_cast<Uint8>(MGPipeKind::Renderbuffer);
     static_assert(kMGPipeSurfaceKindNone == 0,
-                  "a zero-initialised MGPSurface must already be the empty attachment point");
+                  "a zero-initialized MGPSurface must already be the empty attachment point");
 
     // MGPSurface::TextureTarget for a point that names no texture: the renderbuffer point and
     // the empty point both carry it. It is MobileGL::TextureTarget::Unknown, which is -1 and
     // therefore 0xFFFF in the field's Uint16 - a value no real target has, so a reader that
     // forgets to gate on Kind gets a nonsense target rather than a plausible wrong one.
     inline constexpr Uint16 kMGPipeSurfaceNoTextureTarget = 0xFFFF;
-    static_assert(kMGPipeSurfaceNoTextureTarget ==
-                      static_cast<Uint16>(MobileGL::TextureTarget::Unknown),
+    static_assert(kMGPipeSurfaceNoTextureTarget == static_cast<Uint16>(MobileGL::TextureTarget::Unknown),
                   "kMGPipeSurfaceNoTextureTarget is TextureTarget::Unknown widened to the "
                   "field, and MG_State moved Unknown off -1");
 
@@ -712,69 +677,31 @@ namespace MobileGL::MG_Pipe {
         Uint32 InternalFormat;
         Uint8 Kind; // kMGPipeSurfaceKind{None,Texture,Renderbuffer}, above
         Uint8 Layered;
-        Uint16 Level;
+        // A mip level fits a byte: GL_MAX_TEXTURE_SIZE would have to pass 2^255 for it not to.
+        Uint8 Level;
+        // GL_OVR_multiview: non-zero on a multiview attachment, which renders views
+        // [Layer, Layer + NumViews) of a 2D array texture. Layered is then 0.
+        Uint8 NumViews;
         Uint32 Layer;
         Uint16 UploadTarget; // static_cast<Uint16>(MobileGL::TextureUploadTarget)
-        // P4a, ID-12 / esprytobj DV-5: WAS Pad0, and the size did not move - the two bytes
-        // were already here. static_cast<Uint16>(MobileGL::TextureTarget), and
-        // kMGPipeSurfaceNoTextureTarget on every point that is not a texture.
-        //
-        // THE FOUR CROSS-OBJECT MASKS ARE WHY IT EXISTS. IsSnormFallbackAttachment,
-        // IsUnormFallbackAttachment and IsAlphaWidenedColorAttachment all reduce to
-        // (format, TEXTURE TARGET) - ShouldUseCaveatTextureFormat(format, target) and
-        // BackendTextureFormatAddsAlpha(format, target) - and no TextureUploadTarget ->
-        // TextureTarget inverse exists anywhere in the tree, so UploadTarget cannot answer
-        // them. Without this field D-C1's promise that the inline InternalFormat makes the
-        // masks "fall out at push time with no lookup" is unkeepable and the backend keeps
-        // reading the frontend attachment objects.
-        //
-        // CONSULTED ONLY WHEN Kind == kMGPipeSurfaceKindTexture. A zero-initialised record
-        // carries 0, which is TextureTarget::Texture1D and not the sentinel; that is not a
-        // defect, because such a record is Kind == None and names no texture at all. Gating
-        // on Kind is the reader's contract.
+        // static_cast<Uint16>(MobileGL::TextureTarget), or kMGPipeSurfaceNoTextureTarget on a
+        // point that is not a texture. The snorm/unorm-fallback and alpha-widened attachment
+        // masks depend on (format, texture target), so the backend answers them from this record
+        // instead of reading the frontend attachment objects.
+        // Read it only when Kind == kMGPipeSurfaceKindTexture: a zeroed record carries 0
+        // (Texture1D), which is harmless only because its Kind is None.
         Uint16 TextureTarget;
     };
     MGP_ASSERT_POD(MGPSurface, 24);
 
-    // P4a, D-C2/D-C3 and ID-19: THE RECORD DESCRIBES A FRAMEBUFFER OBJECT, and Target says
-    // whether it ALSO moves a binding.
-    //
-    // A `Named` record describes the framebuffer object it names (Fbo) and changes NO
-    // binding. `Draw` / `Read` / `Both` records describe the same object AND set the bound
-    // handle(s) of the target(s) they name.
-    //
-    // The applier therefore keeps records PER FRAMEBUFFER OBJECT, keyed by the handle's slot
-    // (the generation is checked on lookup and a stale one refuses; a framebuffer has no wire
-    // lifetime - D-I2, the catalogue has no framebuffer delete - so a successor's record
-    // simply OVERWRITES the slot), plus the two bound handles. And every DSA entry point that
-    // hands a framebuffer to the server BY NAME - BlitNamedFramebuffer, the four
-    // ClearNamedFramebuffer*, and the DSA attachment / draw-buffer / read-buffer setters at
-    // their validate point - is PRECEDED BY A Named RECORD, so that any framebuffer the
-    // server is about to receive by name already has one.
-    //
-    // That last rule is the phase's main correction, not a nicety. With only the two
-    // bound-target records, glClearNamedFramebufferfv(fbo) on an unbound fbo made the backend
-    // mint a fresh driver framebuffer with NO ATTACHMENTS, find no record for it, decline,
-    // and then issue the clear against it anyway - GL_INVALID_FRAMEBUFFER_OPERATION and
-    // nothing cleared, where the legacy arm cleared correctly. Writing such an object into
-    // the bound-target record instead would have been worse: the applier would then claim it
-    // is bound.
-    //
-    // GL has two independent framebuffer bindings and one record carries one Fbo, so a
-    // Draw/Read pair is two records and one object bound to both targets is one record with
-    // Both. The draw-buffer array belongs to the OBJECT the record names; it reaches the
-    // driver's bound draw framebuffer only for a record whose Target is Draw or Both -
-    // Espryt's own comment records the Minecraft 26.x OIT bug where a READ-only sync landed
-    // glDrawBuffers on the wrong framebuffer - and a Named record's draw buffers are applied
-    // when that object is next configured, never to whatever happens to be bound. ReadSurface
-    // is resolved from THAT framebuffer's own read buffer in EVERY record, Named included,
-    // which is what makes the read-buffer-shared-FBO defect class unrepresentable rather than
-    // merely fixed.
-    //
-    // Target IS A ContentHash INPUT (the hash covers the whole record), and the emitter's
-    // suppressor must be keyed by the framebuffer the record names, not by one global slot:
-    // two different objects' Named records in a row must both go out, and a Named record must
-    // never be suppressed against the same object's bound record or the reverse.
+    // Every framebuffer record describes the object named by Fbo; Target says whether it also
+    // moves a binding. Draw/Read/Both set the named binding(s), Named sets none. GL has two
+    // independent bindings, so a draw/read pair is two records and one object bound to both is
+    // one Both record. The applier stores records per framebuffer object (Fbo's slot, generation
+    // checked; a successor overwrites the slot) plus the two bound handles. Every DSA entry point
+    // that hands a framebuffer over by name is preceded by a record for it (Named when the object
+    // is bound to neither binding); without one the backend would meet an object with no record
+    // and act on an empty driver framebuffer.
     enum class MGPipeFramebufferTarget : Uint8 {
         Draw = 0,
         Read = 1,
@@ -798,37 +725,13 @@ namespace MobileGL::MG_Pipe {
     static_assert(kMGPipeMaxColorAttachments == MobileGL::kMGMaxDrawBuffers,
                   "MGPFramebufferState::Color[] and DrawBuffers[] are one array width");
 
-    // ONE RECORD DESCRIBES ONE FRAMEBUFFER OBJECT - the one named by Fbo - and Target says
-    // whether it also moves a binding (P4a, D-C2 as corrected by ID-19; see
-    // MGPipeFramebufferTarget above for the failure that forced it).
-    //
-    // A Named record describes that object and changes NO binding. Draw / Read / Both records
-    // describe that object AND set the bound handle(s) of the target(s) they name. The applier
-    // keeps these records PER FRAMEBUFFER OBJECT, keyed by Fbo's slot (generation checked on
-    // lookup; a framebuffer has no wire lifetime - D-I2 - so a successor's record simply
-    // overwrites the slot), plus the two bound handles; every DSA entry point that hands a
-    // framebuffer to the server by name is preceded by a Named record.
-    //
-    // WHAT Target CHANGES, FIELD BY FIELD. NO FIELD IN THIS RECORD REFERS TO "the currently
-    // bound framebuffer" - every one of them describes the object named by Fbo - and that is
-    // the invariant a reader depends on:
-    //
-    //   Fbo, Color[], Depth, Stencil, ReadSurface, Width/Height/Layers/Samples,
-    //   FixedSampleLocations, IsDefault, Complete
-    //       properties of the object named by Fbo, identical in meaning under every Target.
-    //       In particular ReadSurface is resolved from THAT framebuffer's own read buffer -
-    //       on a Named record too - never from whichever framebuffer is bound to GL_READ.
-    //   DrawBuffers[]
-    //       a property of the named object; it reaches the driver's bound draw framebuffer
-    //       only when Target is Draw or Both. Under Named it is stored with the object and
-    //       applied when that object is next configured.
-    //   Target
-    //       the only binding-specific field: Draw/Read/Both name the binding(s) this record
-    //       also sets, Named names none. It is a ContentHash input.
-    //   ContentHash
-    //       per RECORD, not per object, and the emitter's suppressor is keyed by the
-    //       framebuffer named: a Named record must never be suppressed against the same
-    //       object's bound record, nor one object's Named record against another's.
+    // No field here refers to "the currently bound framebuffer"; all describe the object named
+    // by Fbo (see MGPipeFramebufferTarget). ReadSurface is that object's own read buffer under
+    // every Target. DrawBuffers[] reaches the driver's bound draw framebuffer only for Draw or
+    // Both; under Named it is stored and applied when the object is next configured. Target is
+    // the only binding-specific field and a ContentHash input. The emitter's suppressor is keyed
+    // per named framebuffer, so a Named record is never suppressed against the same object's
+    // bound record or against another object's Named record.
     struct MGPFramebufferState {
         MGPipeHandle Fbo; // kMGPipeDefaultFramebuffer for the default framebuffer
         MGPSurface Color[8];
@@ -978,6 +881,12 @@ namespace MobileGL::MG_Pipe {
     };
     MGP_ASSERT_POD(MGPImageView, 24);
 
+    // MGPImageView::Level of a binding GL 4.6 core 8.26 calls INVALID (an incomplete level, one
+    // outside [BASE_LEVEL, MAX_LEVEL], a level the texture does not have): Res still names the
+    // texture, so a backend can shape the stand-in it binds after it, and no texture has this
+    // level, so every "is that texel there" walk answers no.
+    inline constexpr Uint16 kMGPipeImageLevelNone = 0xFFFF;
+
     struct MGPShaderImages {
         Uint32 Start, Count;
         Uint64 ContentHash;
@@ -985,11 +894,11 @@ namespace MobileGL::MG_Pipe {
     MGP_ASSERT_POD(MGPShaderImages, 16);
 
     // One bound buffer range: 24 bytes, no inline host span. The named-UBO host bytes a
-    // backend needs under kCapNeedsHostUboBytes (D-B8) travel as an OPTIONAL second var-tail,
-    // MGHostSpan[HostSpanCount] behind the ranges, announced by MGPShaderBuffers below. An
-    // inline span would have cost every SSBO, atomic-counter and XFB range 32 dead bytes, and
-    // D-B8 says not to freeze that payload's shape before the stage-ubo-named counter has
-    // produced numbers.
+    // backend would need under kCapNeedsHostUboBytes (D-B8; that cap is RESERVED since P8-F
+    // and nothing sends the tail) travel as an OPTIONAL second var-tail, MGHostSpan[HostSpanCount]
+    // behind the ranges, announced by MGPShaderBuffers below. An inline span would have cost
+    // every SSBO, atomic-counter and XFB range 32 dead bytes, and D-B8 says not to freeze that
+    // payload's shape before the stage-ubo-named counter has produced numbers.
     struct MGPBufferRange {
         MGPipeHandle Res;
         Uint64 Offset;
@@ -998,17 +907,17 @@ namespace MobileGL::MG_Pipe {
     MGP_ASSERT_POD(MGPBufferRange, 24);
 
     // Var-tail header: MGPBufferRange[Count], then MGHostSpan[HostSpanCount]. HostSpanCount is
-    // 0, or Count for the Uniform class under kCapNeedsHostUboBytes (a range with nothing to
-    // ship carries an empty span, so the two arrays stay index-aligned).
+    // 0, or Count for the Uniform class under kCapNeedsHostUboBytes (RESERVED, P8-F: 0 today;
+    // a range with nothing to ship carries an empty span, so the two arrays stay aligned).
     // MGPShaderBuffers::Class's three values, and the ONLY spelling of them (P5e,
-    // MG_Remote/CONTRACT-P5E.md §1). The payload's comment has named them since P4a and
+    // the contract §1). The payload's comment has named them since P4a and
     // nothing numbered them, so the emitter and the applier were one literal each away from
     // disagreeing. Uniform is 0 so a zeroed record describes the uniform binding points, which
     // is the class every workload has.
     //
     // XFB IS NOT ONE OF THEM: set_stream_output_targets carries a Generation this payload has
     // no field for and its capture points are span-scoped state latched at Begin, so the
-    // catalogue's split between the two rows stays (§5.7).
+    // catalog's split between the two rows stays (§5.7).
     inline constexpr Uint32 kMGPipeShaderBufferClassUniform = 0;
     inline constexpr Uint32 kMGPipeShaderBufferClassShaderStorage = 1;
     inline constexpr Uint32 kMGPipeShaderBufferClassAtomicCounter = 2;
@@ -1075,25 +984,14 @@ namespace MobileGL::MG_Pipe {
     };
     MGP_ASSERT_POD(MGPStreamOutputTargets, 24);
 
-    // ---- set_program_bindings (P5e, opcode 80; CONTRACT-P5E.md §1 and §5.5) --------------
-    //
-    // THE THREE POST-LINK MUTABLE REFLECTION FIELDS. create_shader_state carries the archive
-    // as LINKED; glUniformBlockBinding, glUniform1i on a sampler and glShaderStorageBlockBinding
-    // all move a binding AFTER the link, inside the frontend's LinkArtifacts, so an archive
-    // snapshot alone is wrong and the server would answer a draw with the bindings the program
-    // was linked with rather than the ones it is bound with.
-    //
-    // Three tails, in this order, because the three live in three different index spaces:
-    //   Int32                     BlockBindings[BlockBindingCount]   dense, GL uniform-block index
-    //   MGPProgramSamplerUnit     SamplerUnits[SamplerUnitCount]     sparse, ascending Location
-    //   MGPProgramStorageOverride StorageOverrides[StorageOverrideCount]
-    // The storage-override map is NAME-keyed BY DESIGN (ProgramObject.h: three index spaces,
-    // one coordinate), so its key travels as a host span staged whole, exactly as
-    // set_storage_block_binding's single name does.
-    //
-    // Emitted BEFORE create_shader_state at the same validate point: a rebuild inside the verb
-    // must already see the bindings. A re-issued create CLEARS all three tails, for the reason
-    // GlobalConstants is cleared - a relink replaces the archive the tails index into.
+    // ---- set_program_bindings ------------------------------------------------------------
+    // glUniformBlockBinding, glUniform1i on a sampler and glShaderStorageBlockBinding change
+    // bindings after link, and create_shader_state carries only the linked archive. Three tails,
+    // in this order, one per index space: Int32 BlockBindings[] (dense block index),
+    // MGPProgramSamplerUnit SamplerUnits[] (ascending Location), MGPProgramStorageOverride
+    // StorageOverrides[] (keyed by block name, staged whole). Emitted before create_shader_state
+    // at the same validate point so a rebuild inside the verb sees them; a re-issued create
+    // clears all three, because a relink replaces the archive they index into.
     struct MGPProgramSamplerUnit {
         Uint32 Location; // the frontend uniform location
         Int32 Unit;      // the texture image unit glUniform1i put there
@@ -1130,10 +1028,16 @@ namespace MobileGL::MG_Pipe {
     MGP_ASSERT_POD(MGPProgramBindings, 32);
 
     // Covers the DEFAULT UNIFORM BLOCK only (D6).
+    //
+    // Range (P14, was Pad0 and the size did not move): 0 means the bytes are the whole block.
+    // Otherwise it is (offset << 16) | length, and the bytes are only that span of the block,
+    // written over the image the program's record already holds - which the client sends only
+    // while it knows the server holds its previous image for the same ShaderCso (the latch that
+    // suppresses an unchanged block). A Minecraft chunk draw moves one vec3 of a ~230-byte block.
     struct MGPGlobalConstants {
         MGPipeHandle ShaderCso;
         Uint32 Version;
-        Uint32 Pad0;
+        Uint32 Range;
         MGPBlobRef Blob;
     };
     MGP_ASSERT_POD(MGPGlobalConstants, 40);
@@ -1146,9 +1050,9 @@ namespace MobileGL::MG_Pipe {
     // record now carries all three views VERBATIM, as the frontend computed them, and the
     // applier writes each view from its own array; ValueClass stays as the record of which
     // view the application wrote directly (the verify comparator covers it, and the
-    // emission-side suppressor compares the three views, not it). This is the catalogue's
+    // emission-side suppressor compares the three views, not it). This is the catalog's
     // second payload-size amendment after P5b's MGPCopyRegion 64 -> 72 (CONTRACT-P5C.md §7.6):
-    // 24 -> 56 bytes, and PipeCatalogueTest pins the new size.
+    // 24 -> 56 bytes, and PipeCatalogTest pins the new size.
     struct MGPAttribValue {
         Uint32 Location;
         Uint8 ValueClass; // Float | Int | Uint | Double
@@ -1190,10 +1094,10 @@ namespace MobileGL::MG_Pipe {
     // libraries: the applier that installs it, and (in a verify build) the compare-at-read hook in
     // MG_Impl/Pipe/PipeFill.cpp, whose oracle for the pack half inside that window IS this value.
     // Two hand-typed copies would drift silently in the ONE direction that matters - the hook
-    // would stop recognising the window and start reporting a divergence that is not one - so
+    // would stop recognizing the window and start reporting a divergence that is not one - so
     // MG_Pipe, which owns MGPPixelPackState, owns the constant as well.
     //
-    // Value-initialised and then the five fields the applier sets: RowLength / SkipRows /
+    // Value-initialized and then the five fields the applier sets: RowLength / SkipRows /
     // SkipPixels / SkipImages are already 0 by PixelStoreParameters' own defaults and are spelled
     // out anyway, because "neutral" is a statement about every member rather than about the ones
     // whose default happens to be right.
@@ -1218,42 +1122,14 @@ namespace MobileGL::MG_Pipe {
     };
     MGP_ASSERT_POD(MGPPatchState, 40);
 
-    // Migration-only (section 6.3). Every stage removes fields and lowers
-    // MGL_RESIDUAL_BLOCK_SIZE; P13 asserts it is zero, which is the retirement trip wire.
-    //
-    // Layout must be asserted MEMBER BY MEMBER, not only by sizeof: a heterogeneous POD
-    // union is where padding differs across ABIs, and the monolith verify harness is blind
-    // to it because both sides are the same translation unit. G3 emits the offsetof
-    // assertions; under split the block is serialized field-wise rather than memcpy'd.
-    struct ResidualValueBlock {
-        // The 35 CapabilityInput bits, packed in enum order. P2 retired everything else:
-        // RenderStateParameters to create/bind_render_state + set_dynamic_state, Pack to
-        // set_pixel_pack_state, and the patch quintet to set_patch_state.
-        //
-        // What is left is deliberately REDUNDANT. Every one of the 35 capabilities is
-        // answerable from the assembled working block now that P2 gave FramebufferSrgb,
-        // DepthClamp and TextureCubeMapSeamless real storage - which is the point: the
-        // applier compares the two answers bit by bit, so the day a later call takes a
-        // capability over and forgets to carry it, the block says so on the next draw
-        // (Fatal{PipeResidualDiverged, "<Cap>"}, MG_Pipe/PipeApply.cpp).
-        Uint64 CapabilityBits;
-    };
-    static_assert(std::is_trivially_copyable_v<ResidualValueBlock>);
-// The retirement ratchet. This number only ever goes DOWN: every stage that lands a real
-// set_* call deletes fields here and lowers it, and P13 replaces it with
-// static_assert(sizeof(ResidualValueBlock) == 0), which stays red until the last field is
-// gone. Shrinking the block without lowering the number, or growing it at all, is a build
-// break - which is the point.
-//
-// Stable across the ABIs MobileGL ships on: the one member is a fixed-width scalar.
-//
-// P2: 1248 -> 8. RenderStateParameters (1168) retired to create/bind_render_state and
-// set_dynamic_state, PixelStoreParameters (28) to set_pixel_pack_state, and the patch
-// quintet (52 with its padding) to set_patch_state.
-#define MGL_RESIDUAL_BLOCK_SIZE 8
-    static_assert(sizeof(ResidualValueBlock) == MGL_RESIDUAL_BLOCK_SIZE,
-                  "the residual value block changed size; lower MGL_RESIDUAL_BLOCK_SIZE if a field "
-                  "retired, and do not raise it");
+    // P13 W3c: ResidualValueBlock - the migration-only carrier of the 35 capability bits - is
+    // DELETED. Its last member was redundant by design (every capability is answerable from the
+    // assembled working block) and existed only so the applier could trip on a capability no
+    // record carried; that cross-check is the verify comparator's job now (integration-verify's
+    // corrupted-capability control). `static_assert(sizeof(ResidualValueBlock) == 0)` cannot be
+    // written in C++ (a complete type is at least one byte), so the exit gate is the type's
+    // absence. The record row below stays: opcodes only ever grow, no client emits op 46 and
+    // every decoder declines it.
 
     struct MGPResidualValueState {
         Uint32 Version;
@@ -1279,50 +1155,14 @@ namespace MobileGL::MG_Pipe {
     };
     MGP_ASSERT_POD(MGPSubRegion, 40);
 
-    // Carries the union box AND the region list so the SERVER picks the upload shape - the
-    // decision belongs on the side that pays the GPU cost. Mali prices texture upload by
-    // JOB COUNT: ~100 sprite rects against one union box measured +6 ms/frame.
-    //
-    // `Target` IS TWO FACTS IN ONE Uint16 (P4a, D-D3 / ID-12), and MGPipePackSubDataTarget
-    // under the struct is the only spelling of the encoding - nothing may open-code a half:
-    //
-    //   low byte  = MGPipeResourceTarget          - WHICH KIND of storage the destination is.
-    //                                               The applier branches on it: a buffer
-    //                                               target dispatches into MGPipeResourceOps,
-    //                                               every other target accumulates a pending
-    //                                               upload for the texture sync to consume.
-    //   high byte = MobileGL::TextureUploadTarget - WHICH cube face / upload target the level
-    //                                               belongs to. It is NOT derivable from the
-    //                                               resource target - six faces share TexCube
-    //                                               - and 26 enumerators leave a byte ample.
-    //
-    // WHY THAT WAY ROUND, AND WHY THE ENCODING LIVES HERE RATHER THAN IN EACH EMITTER. The
-    // applier's SubDataNamesABuffer tests the WHOLE field == 0, and
-    // TextureUploadTarget::Texture1D is 0 - so a texture record carrying the bare upload
-    // enumerator is indistinguishable from a buffer record exactly when its owner is a 1D
-    // texture, and that texture's upload is dispatched into the buffer path. With the
-    // resource target in the LOW byte a buffer record's Target stays EXACTLY
-    // kMGPipeResourceTargetBuffer - P3a's buffer records are unchanged on the wire, their
-    // upload byte being zero too - while a texture record can never be zero, because no
-    // texture's MGPipeResourceTarget is. The static_assert under the struct holds that
-    // invariant, and the applier's whole-field test stays right either way.
-    //
-    // THE BUFFER HALF. With Target == Buffer there is no level and no box, so the destination
-    // byte range rides in the box's first coordinate and first extent: UnionBox.X is the byte
-    // offset, UnionBox.W the byte size, Y = Z = 0, H = D = 1, Level = 0, RegionCount = 0.
-    //
-    // THE BLOB RULE, THE SAME ONE MGPVertexElements ABOVE CARRIES: `Blob.Size` is the record's
-    // own statement of how many bytes its blob holds and the applier holds the record to that
-    // statement whenever the record makes it - a non-zero Blob.Size that is not exactly the
-    // record's own byte size (MGPipeSubDataBufferSize below) is Fatal{ProtocolCorruption} and
-    // the write is refused. A zero Blob.Size means "this record does not declare its blob",
-    // which is what a monolith emission is: the bytes travel beside the record through
-    // MGPipeApplyResourceSubData's companion `const void*`. The destination range is what
-    // bounds the write in both cases. That caps ONE record at a 2^31-1 offset and a
-    // 2^32-1 size; a range beyond either is split by the emitter - the same rule, and at
-    // SEG_STAGE's 32 MiB the far tighter one, that the ring's half-capacity bound already
-    // imposes on it. MGPipeSetSubDataBufferRange / MGPipeSubDataBufferOffset / Size below are
-    // the only spelling of this convention; nothing else reads the box for a buffer.
+    // Carries the union box and the region list so the server picks the upload shape
+    // (ARCHITECTURE.md §6). Target packs MGPipeResourceTarget in the low byte and the
+    // TextureUploadTarget (the cube face) in the high byte; use MGPipePackSubDataTarget and the
+    // accessors below. That order keeps a buffer record's Target exactly
+    // kMGPipeResourceTargetBuffer (SubDataNamesABuffer tests the whole field) and no texture
+    // record 0. For a buffer, UnionBox.X/W are the byte offset/size (MGPipeSetSubDataBufferRange);
+    // one record holds at most a 2^31-1 offset and a 2^32-1 size, and the emitter splits beyond.
+    // Blob.Size follows the blob rule at MGPVertexElements: zero or exactly that byte size.
     struct MGPSubData {
         MGPipeHandle Res;
         // Target is PACKED - see the block above, and read it only through
@@ -1331,25 +1171,12 @@ namespace MobileGL::MG_Pipe {
         // Replaces the backend's `uploadData == mipData` pointer comparison: are these
         // bytes an untransformed level shadow?
         Uint8 SourceIsVerbatimLevelShadow;
-        // P5 (b1): DOES THIS RESOURCE HAVE A LIVE HOST WRITER RIGHT NOW? One byte out of the
-        // original pad; the complete mip extent below is a separate payload extension.
-        //
-        // It is here rather than on MGPResourceDesc, and that is a ruling with a reason. The
-        // fact is CONTENT-shaped - "someone may be writing these bytes without telling you" -
-        // and MGPResourceDesc's only carrier is resource_respecify, which for a BUFFER is
-        // never classified as metadata-only (PipeApply.cpp's RespecifyRedefinesNoStorage
-        // refuses the buffer target outright, so that ID-18 M4's "no reallocation ack" is true
-        // by construction). Announcing a map on a descriptor would therefore have cost a
-        // spurious reallocation per map - precisely the failure the brief warned about - or a
-        // change to that rule, which is a P4a contract the buffer family should not be
-        // re-opening for a flag.
-        //
-        // WHO SETS IT: MGPipeEmitResourceSubData, from BufferObject::HasLiveHostWritesForWire.
-        // WHO READS IT: ApplyBufferWrite, into MGPipeResourceRecord::HasLiveHostWrites, which
-        // is what IsBufferDrawCleanByHandle asks instead of the frontend object's IsMapped().
-        // ZERO IS THE ANSWER, NOT THE ABSENCE OF ONE: a record that does not set it says "no
-        // live writer", which is what every monolith emission means and why the monolith path
-        // needs no edit at all.
+        // Whether the buffer has a live host writer (a persistent write map) right now. It rides
+        // the content record, not MGPResourceDesc: a buffer resource_respecify is never
+        // metadata-only, so announcing a map there would reallocate. Every buffer content emitter
+        // in PipeFill.cpp sets it from BufferObject::HasLiveHostWritesForWire, and ApplyBufferWrite
+        // assigns it to MGPipeResourceRecord::HasLiveHostWrites, so zero means "no live writer".
+        // IsBufferDrawCleanByHandle reads that record instead of the frontend's IsMapped().
         Uint8 HasLiveHostWrites;
         Uint8 Pad0[2];
         MGPBox UnionBox;
@@ -1388,8 +1215,7 @@ namespace MobileGL::MG_Pipe {
     // record's Target is exactly kMGPipeResourceTargetBuffer, whole field, upload byte and
     // all. TextureUploadTarget::Texture1D is 0, so the buffer case is the one place where the
     // packed form and a bare enumerator agree - and it has to stay that place.
-    static_assert(MGPipePackSubDataTarget(kMGPipeResourceTargetBuffer, 0u) ==
-                      kMGPipeResourceTargetBuffer,
+    static_assert(MGPipePackSubDataTarget(kMGPipeResourceTargetBuffer, 0u) == kMGPipeResourceTargetBuffer,
                   "a buffer sub-data record's Target must stay exactly "
                   "kMGPipeResourceTargetBuffer: the applier's SubDataNamesABuffer tests the "
                   "whole field == 0");
@@ -1410,77 +1236,28 @@ namespace MobileGL::MG_Pipe {
         // it lands above the encodable bound, which the applier's bounds gate refuses.
         return static_cast<Uint64>(static_cast<Uint32>(record.UnionBox.X));
     }
-    inline Uint64 MGPipeSubDataBufferSize(const MGPSubData& record) { return record.UnionBox.W; }
+    inline Uint64 MGPipeSubDataBufferSize(const MGPSubData& record) {
+        return record.UnionBox.W;
+    }
 
-    // P3a, D-A5: the per-record half of resource_respecify's kNeedsAck.
-    //
-    // Flags are a PER-CALL static property and resource_respecify serves BOTH glBufferData
-    // and glBufferStorage. A bare kNeedsAck on the call would acknowledge every glBufferData
-    // in a world upload; only glBufferStorage is a real synchronous allocation and only it is
-    // allowed a synchronous ack. So kNeedsAck on the call means "records of this call MAY
-    // require an acknowledgement" and THIS predicate decides per record. In monolith the ack
-    // is ((void)0) - the applier is one function call away - and the transport wires the
-    // doorbell to this predicate when it lands.
-    //
-    // P4a, D-A2: THE PREDICATE IS NARROWED TO NAME THE BUFFER TARGET, and that is a
-    // requirement rather than a tidy-up. glTexStorage* also sets Immutable - it is a real
-    // descriptor fact the backend reads, and the client must set it - but texture allocation
-    // is already deferred to sync time in monolith (glTexImage*/glTexStorage* only
-    // MarkStorageDirty; even glRenderbufferStorage* allocates lazily inside SyncToBackend), so
-    // splitting changes no observable behaviour and this batch must NOT ack. glBufferStorage
-    // stays the only entry point allowed a synchronous acknowledgement.
-    //
-    // PipeCatalogueTest.ResourceRespecifyAcksOnlyImmutableStorage drives glTexStorage2D and
-    // glRenderbufferStorage idioms through it, and is the negative control for a future
-    // widening.
+    // The per-record half of resource_respecify's kNeedsAck: the call flag says a record may
+    // need an acknowledgment, and this decides. Only an immutable buffer (glBufferStorage) is a
+    // synchronous allocation; glBufferData is not. glTexStorage* also sets Immutable, but texture
+    // and renderbuffer storage is allocated lazily at sync time, so neither may ack
+    // (ARCHITECTURE.md §8.3). PipeCatalog.ResourceRespecifyAcksOnlyImmutableStorage
+    // (PipeCatalogTest.cpp) is the negative control against widening it.
     inline Bool MGPipeResourceRespecifyNeedsAck(const MGPResourceDesc& desc) {
         return desc.Immutable != 0 && desc.Target == kMGPipeResourceTargetBuffer;
     }
 
-    // P4a, ID-18 M4: A RESPECIFY WHOSE STORAGE-DEFINING FIELDS ALL EQUAL THE STORED
-    // DESCRIPTOR IS A METADATA UPDATE, NOT A REALLOCATION.
-    //
-    // MGPResourceDesc::BindMask and ImageBindableHint are STICKY facts the client discovers
-    // AFTER allocation - a texture first bound as a shader image, first used as a render
-    // target - and they ride resource_create and every resource_respecify. An IMMUTABLE
-    // texture never has a later respecify, so without a rule those two would reach the server
-    // only by accident, or never; with one, a mask change after allocation emits a
-    // resource_respecify that REPEATS the storage the resource already has.
-    //
-    // The applier and both twins must classify such a record as a metadata update:
-    //   - NO reallocation acknowledgement. MGPipeResourceRespecifyNeedsAck above still
-    //     answers the per-record question, but a metadata update allocates nothing, so a
-    //     record it classifies as metadata is not acked even when that predicate says the
-    //     call may require one.
-    //   - NO PendingUploads clear when the call names NO level. This REFINES the whole-resource
-    //     clear: identical storage fields with a null MGPRespecifiedLevel clear NOTHING. (The
-    //     level-scoped rule exists because clearing the whole vector on a level-1 definition
-    //     silently dropped level 0's accepted texels; a metadata update must drop neither.) A
-    //     call that NAMES a level is that level's redefinition whatever the descriptor says -
-    //     a non-base level's extent is not a descriptor field - and drops exactly that level
-    //     (P4a final review C-1); the client's mask republish passes null on purpose.
-    //   - The stored descriptor's BindMask and ImageBindableHint ARE updated: the applier
-    //     replaces the descriptor WHOLE with the one the client sent (PipeApply.cpp), and the
-    //     mask in it is the CLIENT's sticky OR (TextureEmit.h's entry, never cleared), so the
-    //     replacement can never lose a bit the record once carried. The twin re-derives its
-    //     storage flags from the new mask on its next sync, recreating backend storage only
-    //     where the backend actually needs it. The record itself is not a request to recreate.
-    //
-    // THE STORAGE-DEFINING FIELD SET, named here so that neither side has to guess and a
-    // later field cannot join it by silence. It is every MGPResourceDesc member except the
-    // three metadata ones and the padding:
-    //
-    //     Target, StorageKind, InternalFormat, Width, Height, Depth, ArrayLayers, Levels,
-    //     Samples, FixedSampleLocations, Immutable, Usage, StorageFlags, HasDefinedContent,
-    //     ViewOf, BufferForTexBuffer, BufOffset, BufSize.
-    //
-    // `Resource` is the identity the stored descriptor is looked up BY, not a comparand. The
-    // three fields that may differ on a metadata update are exactly BindMask,
-    // ImageBindableHint and GlNameForDiag (diagnostics only, never an identity, never a memo
-    // key). HasDefinedContent is storage-defining ON PURPOSE: glBufferData(size, NULL) at an
-    // unchanged size is an orphaning reallocation and has to keep clearing, rather than being
-    // mistaken for a mask change. A field added to MGPResourceDesc must be placed in one of
-    // the two lists in the same commit - PipeCatalogue pins the struct's size for that.
+    // A non-buffer respecify whose storage-defining fields all equal the stored descriptor is a
+    // metadata update: it republishes a BindMask or ImageBindableHint learned after allocation
+    // (an immutable texture has no later respecify to carry them). It gets no reallocation ack
+    // and, naming no level, clears no PendingUploads; the descriptor is still replaced whole (the
+    // mask is the client's sticky OR) and the twin re-derives its storage flags at its next sync.
+    // Storage-defining is every MGPResourceDesc member but Resource, BindMask, ImageBindableHint,
+    // GlNameForDiag, the respecify scope and padding. RespecifyRedefinesNoStorage (PipeApply.cpp)
+    // compares them field by field, so a new member must be added there.
 
     // The forward terminator for a server-initiated texture pull (section 7.1). May carry
     // zero regions - that is how a pull that needs nothing is answered.
@@ -1506,29 +1283,14 @@ namespace MobileGL::MG_Pipe {
     };
     MGP_ASSERT_POD(MGPReadback, 24);
 
-    // resource_copy_region = glCopyImageSubData (P5b, CONTRACT-P5B.md i1). The record had no
-    // producer and no consumer before P5b, so its shape is settled here for the first time:
-    //
-    //   Src / Dst        the two endpoints' handles - kind Texture, or kind Renderbuffer when the
-    //                    matching *Target is GL_RENDERBUFFER. The handle is the identity.
-    //   SrcTarget /      the GL target enum the APPLICATION named, verbatim (GL_TEXTURE_2D,
-    //   DstTarget        GL_TEXTURE_CUBE_MAP, GL_RENDERBUFFER, ...); every one fits a Uint16.
-    //                    Espryt's own MakeGLESCopyImageEndpoint does the ES lowering
-    //                    (DirectGLES.cpp) and must keep seeing the enum the app passed.
-    //   SrcBox           {SrcX, SrcY, SrcZ, Width, Height, Depth} of the copied region.
-    //   SrcGlName /      THE P5b DEBT, stated rather than hidden. GLFunctionsTable::
-    //   DstGlName        CopyImageSubData takes two CopyImageEndpoints, each a frontend SharedPtr,
-    //                    and the server has none. Under inproc and the verb barrier the server
-    //                    rebuilds a TEXTURE endpoint from the GL name through the barrier-pulled
-    //                    sticky forward MGB_CTX->GetTextureObject(name) (counted in `rsp`,
-    //                    retired by P7 / P3b-P4b when the backend takes handles). A GL name is
-    //                    NEVER an identity (section 4.2.1); it is the lookup key of a pull the
-    //                    handle beside it will replace. No forward hands out a renderbuffer,
-    //                    so a RENDERBUFFER endpoint is refused by name in P5b
-    //                    (Fatal{UnmigratedVerb, "CopyImageSubData+RENDERBUFFER"}, ID-57's shape).
-    //
-    // 64 -> 72: the two names did not fit the four pad bytes, and the record had no wire history
-    // to preserve.
+    // resource_copy_region = glCopyImageSubData only; glCopyTex(Sub)Image2D use
+    // copy_framebuffer_to_texture.
+    //   Src / Dst              endpoint handles: kind Renderbuffer when the matching *Target
+    //                          is GL_RENDERBUFFER, else Texture. The handle is the identity.
+    //   SrcTarget / DstTarget  the GL target the application passed, verbatim: the backend's
+    //                          CopyImageSubData does the ES lowering and needs the original enum.
+    //   SrcBox                 source origin and the copy's extent, which GL states once for both.
+    //   SrcGlName / DstGlName  diagnostics only, never an identity.
     struct MGPCopyRegion {
         MGPipeHandle Src, Dst;
         MGPBox SrcBox;
@@ -1553,7 +1315,7 @@ namespace MobileGL::MG_Pipe {
     // glClearNamedFramebuffer* entry points (section 4.4.4).
     struct MGPClear {
         MGPipeHandle Fbo;
-        Uint32 Kind;   // kMGPipeClearKind*, below
+        Uint32 Kind; // kMGPipeClearKind*, below
         Int32 DrawBufferIndex;
         Uint32 BufferMask; // GL_COLOR_BUFFER_BIT etc. for the whole-framebuffer form
         Uint32 ValueClass; // kMGPipeClearValueClass*, below
@@ -1563,26 +1325,14 @@ namespace MobileGL::MG_Pipe {
     };
     MGP_ASSERT_POD(MGPClear, 48);
 
-    // MGPClear's two discriminants, and THE ONLY SPELLING OF THEM (P5b, CONTRACT-P5B.md f1).
-    // Through P5 the list lived in this struct's comment and both the client emitter
-    // (MG_Remote/Client/EmitTables.h) and the server sink (MG_Remote/Server/PipeApplier.h)
-    // minted their own copy of the numbers, each flagged "this belongs in MGPipeTypes.h". A
-    // disagreement between the two copies is a clear of the wrong attachment with the wrong
-    // value type, which renders plausibly - table 0's "a decoder that open-codes it is the
-    // class-1 defect". Both files now alias these.
-    //
-    // Kind is the comment's order, left to right. ValueClass reuses the numbering
-    // MG_State/GLState/Core.h gives the identical three-way split on MGPAttribValue::ValueClass.
-    //
-    // WHICH GL ENTRY POINT PRODUCES WHICH KIND, so the emitter and the sink cannot disagree:
-    //   glClear(mask)                            Whole, BufferMask = mask, DrawBufferIndex = -1
-    //   glClearBuffer{f,i,ui}v(GL_COLOR, i, v)   Color, DrawBufferIndex = i, ValueClass by suffix
-    //   glClearBufferfv(GL_DEPTH, 0, &d)          Depth, DepthValue = d
-    //   glClearBufferiv(GL_STENCIL, 0, &s)        Stencil, StencilValue = s
-    //   glClearBufferfi(GL_DEPTH_STENCIL, 0, d, s) DepthStencil, DepthValue = d, StencilValue = s
-    // The four glClearNamedFramebuffer* forms are the same rows with Fbo = the named
-    // framebuffer's handle (preceded by its MGPipeFramebufferTarget::Named record, ID-19);
-    // the bound forms carry Fbo = kMGPipeNullHandle, "the bound draw framebuffer".
+    // MGPClear's discriminants, shared by the emitter and the sink: a mismatch clears the wrong
+    // attachment with the wrong value type and still renders plausibly. ValueClass reuses the
+    // numbering of MGPAttribValue::ValueClass (MG_State/GLState/Core.h).
+    //   glClear(mask)                           Whole, BufferMask = mask, DrawBufferIndex = -1
+    //   glClearBuffer{f,i,ui}v(GL_COLOR, i, v)  Color, DrawBufferIndex = i, ValueClass by suffix
+    //   glClearBufferfv/iv/fi on GL_DEPTH, GL_STENCIL, GL_DEPTH_STENCIL give Depth, Stencil and
+    //   DepthStencil with DepthValue / StencilValue. Named-framebuffer forms set Fbo (after a
+    //   framebuffer record for it); bound forms use kMGPipeNullHandle, the bound draw framebuffer.
     inline constexpr Uint32 kMGPipeClearKindWhole = 0;
     inline constexpr Uint32 kMGPipeClearKindColor = 1;
     inline constexpr Uint32 kMGPipeClearKindDepth = 2;
@@ -1624,6 +1374,23 @@ namespace MobileGL::MG_Pipe {
         Uint64 DstOffset, DstSize;
     };
     MGP_ASSERT_POD(MGPReadbackInfo, 64);
+
+    // read_pixels_to_buffer / get_texture_image_to_buffer read into the bound pack buffer, named
+    // by its handle Dst, so nothing comes back and the client does not wait: the server writes the
+    // tight pixels into Dst row by row through the applier's buffer-write gate, and the client
+    // marks Dst GPU-written so a later CPU read goes through resource_readback. Src is the reply
+    // form's record (DstOffset/DstSize = 0 / tight extent, checked only). DstBase includes the
+    // application offset and GL_PACK_SKIP_*; RowStride (never below a tight row) and ImageStride
+    // (read only when Src.Box.D > 1) apply row length, alignment and image height; SwapGroup is
+    // GL_PACK_SWAP_BYTES as the byte-group width to reverse (2, 4 or 8; 0 = no swap).
+    struct MGPReadbackToBuffer {
+        MGPReadbackInfo Src;
+        MGPipeHandle Dst;
+        Uint64 DstBase, RowStride, ImageStride;
+        Uint32 SwapGroup;
+        Uint32 Pad0;
+    };
+    MGP_ASSERT_POD(MGPReadbackToBuffer, 104);
 
     // ---------------------------------------------------------------------------------
     // Commands
@@ -1689,22 +1456,14 @@ namespace MobileGL::MG_Pipe {
     };
     MGP_ASSERT_POD(MGPDrawRange, 12);
 
-    // Present when the draw is indirect: draw_vbo's second tail under kDrawIsIndirect (P5b,
-    // CONTRACT-P5B.md d1), 8-aligned behind the (empty) range tail exactly where the user-index
-    // span would sit. The client resolves the COUNT itself, so the server never reads an
-    // indirect command block to learn how many draws there are:
-    //   glMultiDraw*Indirect        DrawCount = drawcount, ParameterBuffer = null
-    //   glMultiDraw*IndirectCount   DrawCount = maxdrawcount, ParameterBuffer = the bound
-    //                               GL_PARAMETER_BUFFER, ParameterOffset = drawcount (the byte
-    //                               offset the GL call spells as GLintptr drawcount). The server's
-    //                               backend slot takes exactly that pair and reads the real count
-    //                               where it does today; nothing about the parameter buffer's
-    //                               CONTENT crosses. (ROADMAP P8's HostResolve.cpp is where a
-    //                               client-side count resolve would live if a backend ever needed
-    //                               the number rather than the buffer; no backend does.)
-    //   Buffer / Offset / Stride    the bound GL_DRAW_INDIRECT_BUFFER handle, the command byte
-    //                               offset the GL call passed as `indirect`, and the stride (0 =
-    //                               tightly packed, as GL spells it - the backend normalises).
+    // draw_vbo's second tail under kDrawIsIndirect, 8-aligned where the user-index span would
+    // sit. The client resolves the draw count, so the server never reads a command block for it:
+    //   glMultiDraw*Indirect       DrawCount = drawcount, ParameterBuffer = null
+    //   glMultiDraw*IndirectCount  DrawCount = maxdrawcount, ParameterBuffer = the bound
+    //                              GL_PARAMETER_BUFFER, ParameterOffset = drawcount (a byte
+    //                              offset); the backend reads the real count from that buffer
+    //   Buffer / Offset / Stride   the bound GL_DRAW_INDIRECT_BUFFER, the `indirect` byte offset
+    //                              and the stride (0 = tightly packed; the backend normalizes).
     struct MGPDrawIndirect {
         MGPipeHandle Buffer;
         MGPipeHandle ParameterBuffer;
@@ -1765,10 +1524,21 @@ namespace MobileGL::MG_Pipe {
     };
     MGP_ASSERT_POD(MGPFlush, 8);
 
+    // DAMAGE ON THE WIRE (eglSwapBuffersWithDamage, item 5). At most kMGPMaxDamageRects
+    // rectangles, each x, y, width, height in GL window
+    // coordinates - origin at the bottom-left, as EGL hands them over. A count of 0 means the whole
+    // surface, which is also what every record from a client that sends no damage says.
+    inline constexpr Uint32 kMGPMaxDamageRects = 16;
+
     struct MGPPresent {
         Uint64 FrameSerial;
+        // The frame's damage: what the server hands to the native present (swap-with-damage, an
+        // incremental present). A hint for what is shown; it never decides what is drawn.
+        Uint32 DamageCount;
+        Uint32 Pad0;
+        Int32 Damage[kMGPMaxDamageRects * 4];
     };
-    MGP_ASSERT_POD(MGPPresent, 8);
+    MGP_ASSERT_POD(MGPPresent, 272);
 
     struct MGPSwapInterval {
         Int32 Interval;
@@ -1777,25 +1547,12 @@ namespace MobileGL::MG_Pipe {
     MGP_ASSERT_POD(MGPSwapInterval, 8);
 
     // ---------------------------------------------------------------------------------
-    // P5b: the five appended rows (MG_Remote/CONTRACT-P5B.md). APPENDED, never inserted:
-    // the wire opcode is a call's position in PipeCalls.def, so these sit after
-    // FenceWaitServer at opcodes 72..76 and no earlier opcode moved.
-    //
-    // Every one of them is a GLFunctionsTable VERB the class-C census measured as a first
-    // blocker and for which no existing row could carry the call. Four of the five exist
-    // because the backend slot does REAL WORK AT THE CALL rather than at the next validate,
-    // so a validate-time set record (set_shader_images, set_patch_state) cannot stand in for
-    // it: Espryt's BindImageTexture syncs the unit's binding to the driver on the spot,
-    // PatchParameteri pushes glPatchParameteri, BindTransformFeedback rebinds the driver
-    // object and invalidates the capture-binding shadows, and ShaderStorageBlockBinding
-    // pushes a rebinding onto an already-built driver program. The fifth,
-    // copy_framebuffer_to_texture, is a copy WITH the read framebuffer as its source, which
-    // resource_copy_region (resource -> resource) cannot express.
-    //
-    // NONE OF THEM HAS AN MGPipeApply* ENTRY POINT AND NONE GAINS ONE. They reach
-    // MG_Remote::Wire::WireVerbSink like the five P5 class-B verbs (the census's correction:
-    // a verb reaches the sink, not an applier), and under monolith they have no producer at
-    // all - the backend's own slot is called directly, byte for byte as today (G2/G14).
+    // Verbs whose backend slot acts at the call. bind_shader_image, patch_parameter,
+    // bind_stream_output and set_storage_block_binding cannot be validate-time set_* records,
+    // because the backend rebinds or pushes to the driver at the call itself;
+    // copy_framebuffer_to_texture copies from the read framebuffer, which resource_copy_region
+    // (resource to resource) cannot express. None has an MGPipeApply* entry point: each reaches
+    // the MGPipeVerbSink.
     // ---------------------------------------------------------------------------------
 
     // bind_shader_image = glBindImageTexture (P5b i1). The arguments VERBATIM plus the handle:
@@ -1849,7 +1606,7 @@ namespace MobileGL::MG_Pipe {
     MGP_ASSERT_POD(MGPStreamOutputBind, 16);
 
     // set_storage_block_binding = glShaderStorageBlockBinding (P5b i1). The block is named,
-    // not indexed: BackendObject.h says why - the application's index is the frontend
+    // not indexed: BackendFunctions.h says why - the application's index is the frontend
     // interface-query enumeration's and no backend shares that index space, the NAME is the
     // one coordinate all three agree on. The name is bytes of unbounded length, so it rides
     // the ONE client -> server byte carrier, SEG_STAGE, as a kHasBlob blob: Name.Size is
@@ -1867,23 +1624,14 @@ namespace MobileGL::MG_Pipe {
     };
     MGP_ASSERT_POD(MGPStorageBlockBinding, 40);
 
-    // copy_framebuffer_to_texture = glCopyTexImage2D / glCopyTexSubImage2D (P5b f1). The
-    // source is the READ framebuffer the server already has bound (set_framebuffer_state), so
-    // no source handle crosses; the destination is the texture bound to the active unit at
-    // Target, which the backend slot resolves through the barrier-pulled unit state exactly as
-    // generate_mipmap does. glCopyTexImage2D (SubImage = 0) also REDEFINES the level, and the
-    // frontend's own TexImage2D_State has already emitted that level's resource_respecify
-    // (GL_Texture.cpp's CopyTexImage2D validator) before the backend slot is reached, so the
-    // record carries the copy and nothing about storage.
-    //   Dst                the destination texture's handle (P8 form; the P5b sink does not
-    //                      dispatch on it).
-    //   Target             the GL texture target enum verbatim (a 2D target or a cube face).
-    //   Level              the destination level.
-    //   InternalFormat     glCopyTexImage2D's internalformat (GL enum); 0 for the sub-image form.
-    //   X, Y, Width, Height  the read-framebuffer rectangle.
-    //   XOffset, YOffset   the sub-image form's destination origin; 0 for the image form.
-    //   SubImage           0 = glCopyTexImage2D, 1 = glCopyTexSubImage2D (unmeasured; shares
-    //                      the row because the two calls differ in exactly these two fields).
+    // copy_framebuffer_to_texture = glCopyTexImage2D / glCopyTexSubImage2D. The source is the
+    // read framebuffer the server already has bound, so no source handle crosses; for
+    // glCopyTexImage2D the frontend has already emitted the level's resource_respecify.
+    //   Dst                  the destination texture, resolved by the client at the active unit
+    //   Target, Level        the GL target verbatim (a 2D target or a cube face) and the level
+    //   InternalFormat       glCopyTexImage2D's internalformat; 0 for the sub-image form
+    //   XOffset, YOffset     the sub-image destination origin; 0 for the image form
+    //   X, Y, Width, Height  the read-framebuffer rectangle; SubImage 1 = glCopyTexSubImage2D
     struct MGPCopyFromFramebuffer {
         MGPipeHandle Dst;
         Uint32 Target;
@@ -1898,7 +1646,7 @@ namespace MobileGL::MG_Pipe {
     MGP_ASSERT_POD(MGPCopyFromFramebuffer, 48);
 
     // ---------------------------------------------------------------------------------
-    // P5c: the three appended rows (MG_Remote/CONTRACT-P5C.md §5). APPENDED, never inserted:
+    // P5c: the three appended rows (§5). APPENDED, never inserted:
     // applier_reset is opcode 77, object_death opcode 78, and set_context_values (rv, §5.3)
     // opcode 79 - and no earlier opcode moved.
     //
@@ -1927,6 +1675,98 @@ namespace MobileGL::MG_Pipe {
     // object (§5.2), so a null handle arriving is Fatal{ProtocolCorruption,
     // "ObjectDeath.Handle"} at the sink.
 
+    // bind_context = opcode 84, P14 S1 (docs/Disaggregated/design/11-state-ownership.md).
+    // The client's CURRENT context token, minted by EGLState::CreateContext and carried to the
+    // server by the matching CreateContext control frame. 0 means "no context": a release, and
+    // it is the value a session that never bound one already has - so the single-context shape
+    // P5c shipped (one context per session, every record implicitly its own) needs no record at
+    // all and no server change. The token is Uint64 because the control frame's is: one width
+    // on both planes, or the two would have to be narrowed at one end.
+    struct MGPBindContext {
+        Uint64 ClientContextToken;
+    };
+    MGP_ASSERT_POD(MGPBindContext, 8);
+
+    // shared_image: color buffers the server allocates and exports as dma-buf descriptors, so
+    // one client's frames reach another client's textures without leaving GPU memory. Every op
+    // answers through the reply slot with an MGPSharedImageReply; a descriptor (Allocate,
+    // NativeFence) reaches the client on the aux socket before the reply is posted. Damage holds
+    // GL window-coordinate rectangles, origin bottom-left, 0 rectangles = the whole surface.
+    // ImageId is server-minted and never reused within the server's life. Per-op rules:
+    // ARCHITECTURE.md §15.4.
+    enum MGPSharedImageOpKind : Uint32 {
+        kMGPSharedImageAllocate = 1,
+        kMGPSharedImageImport = 2,
+        kMGPSharedImageRelease = 3,
+        kMGPSharedImagePresent = 4,
+        kMGPSharedImageAttach = 5,
+        kMGPSharedImageQueryBufferAge = 6,
+        kMGPSharedImageSetDamageRegion = 7,
+        kMGPSharedImageFlush = 8,
+        kMGPSharedImageNativeFence = 9,
+    };
+    inline constexpr Uint32 kMGPBufferAgeDamageRegionFollows = 1u;
+    inline constexpr Uint32 kMGPNativeFenceFdFollows = 1u;
+
+    // An Import of a YUV fourcc (NV12, P010) carries its planes and color hints in Damage, with
+    // DamageCount = kMGPImportPlaneWords (the field is a Present's otherwise, and 0 on an RGBA
+    // Import): both planes live in the one descriptor the Import sends, at these byte offsets and
+    // row pitches. The hints are EGL_EXT_image_dma_buf_import's values, 0 where not given.
+    enum MGPImportPlaneWord : Uint32 {
+        kMGPImportPlaneCount = 0,
+        kMGPImportPlane0Offset = 1,
+        kMGPImportPlane1Offset = 2,
+        kMGPImportPlane0Pitch = 3,
+        kMGPImportPlane1Pitch = 4,
+        kMGPImportYuvColorSpace = 5,
+        kMGPImportYuvRange = 6,
+        kMGPImportYuvSiting = 7, // horizontal | vertical << 16
+        kMGPImportModifierLo = 8,
+        kMGPImportModifierHi = 9,
+        kMGPImportHasModifier = 10,
+        kMGPImportPlaneWords = 11,
+    };
+
+    struct MGPSharedImageOp {
+        Uint32 Op;
+        Uint32 Format; // DRM fourcc
+        Uint32 Width;
+        Uint32 Height;
+        Uint64 ImageId;
+        MGPipeHandle Texture; // Attach only
+        // Present only: the region to copy (see above).
+        Uint32 DamageCount;
+        Uint32 Pad0;
+        Int32 Damage[kMGPMaxDamageRects * 4];
+    };
+    MGP_ASSERT_POD(MGPSharedImageOp, 296);
+
+    struct MGPSharedImageReply {
+        Uint64 ImageId;
+        Uint64 Modifier;
+        Uint32 Width;
+        Uint32 Height;
+        Uint32 Format;
+        Uint32 Stride;
+        Uint32 Offset;
+        Int32 BufferAge; // QueryBufferAge only
+        // A YUV image's Cb Cr plane (Allocate, Import): same descriptor, this offset and pitch.
+        Uint32 Plane1Stride;
+        Uint32 Plane1Offset;
+    };
+    MGP_ASSERT_POD(MGPSharedImageReply, 48);
+
+    // The aux-socket sideband an Import's descriptor travels with (and an Allocate's answer).
+    inline constexpr Uint32 kMGPSharedImageFdMagic = 0x49534D47u; // 'MGSI'
+    struct MGPSharedImageFdOffer {
+        Uint32 Magic;
+        Uint32 Version;
+        Uint64 Seq;
+        Uint64 ImageId;
+        Uint64 Reserved;
+    };
+    MGP_ASSERT_POD(MGPSharedImageFdOffer, 32);
+
     // set_context_values = opcode 79, P5c rv (CONTRACT-P5C.md §5.3): the rv field table as
     // ONE fixed-width POD. It carries every value-class field that no set_* call supplies -
     // the two texture-unit counters, the per-target touched-buffer-binding high-water marks
@@ -1939,7 +1779,7 @@ namespace MobileGL::MG_Pipe {
     // deliberately carry NO field here: they are APPLIER_DERIVED, answered by the accessor
     // from the applier's own Serial (MG_Backend/MGPipe/PipeInputs.h).
     struct MGPContextValues {
-        Uint32 ActiveTextureUnit;   // feeds GetActiveTextureUnit
+        Uint32 ActiveTextureUnit;     // feeds GetActiveTextureUnit
         Uint32 MaxTouchedTextureUnit; // feeds GetMaxTouchedTextureUnit
         // 15 = BufferTarget::BufferTargetCount (BufferObject.h:15-33). MG_Pipe may not include
         // MG_State, so the pairing is asserted where both sides are visible (PipeFill.cpp).

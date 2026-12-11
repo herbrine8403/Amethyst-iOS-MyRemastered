@@ -13,7 +13,7 @@
 //   the ARITHMETIC cases run in any push build and say the table PARTITIONS the field set -
 //   70 rows, four classes, every BARRIER-PULLED row naming the phase that retires it;
 //
-//   the BEHAVIOUR cases run only in a split build and say the table is LOAD-BEARING - that a
+//   the BEHAVIOR cases run only in a split build and say the table is LOAD-BEARING - that a
 //   server verb stamp makes the record-supplied fields readable and withdraws the rest, that a
 //   retired pointer/forward reads are unconditionally named Fatal on the server, and that
 //   monolith storage remains readable without ever borrowing a server stamp.
@@ -38,16 +38,15 @@
 #include <string>
 
 #include "Includes.h"
+#include <MG_Pipe/VerbRecordOps.h>
 #include <MG_Pipe/MGPipe.h>
 
-#if MOBILEGL_PIPE_PUSH
 #include <Config.h>
 #include <MG_Backend/MGPipe/PipeInputs.h>
 #include <MG_Impl/Pipe/PipeFill.h>
 #include <MG_Pipe/PipeApply.h>
 #include <MG_State/GLState/Core.h>
 #include <MG_Util/Metrics/PipeStats.h>
-#endif
 
 #if !defined(_WIN32)
 #include <csignal>
@@ -80,7 +79,6 @@ namespace {
 #endif
     }
 
-#if MOBILEGL_PIPE_PUSH
     using GLContext = MG_State::GLState::GLContext;
 
     // A live frontend context, restored on the way out so the cases stay independent - the
@@ -89,7 +87,7 @@ namespace {
     class FieldOwnershipTest : public ::testing::Test {
     protected:
         void SetUp() override {
-            m_previous = Move(MG_State::pGLContext);
+            m_previous = MG_State::pGLContext.Take();
             MG_State::pGLContext = MakeUnique<GLContext>();
 #if MOBILEGL_BUILD_DISAGGREGATED
             MG_Config::Ipc.StrictErrors = false;
@@ -109,10 +107,12 @@ namespace {
 #endif
             MG_State::pGLContext = Move(m_previous);
         }
-        UniquePtr<GLContext> m_previous;
+        SharedPtr<GLContext> m_previous;
     };
 
-    SizeT Index(MGPipeInputField field) { return static_cast<SizeT>(field); }
+    SizeT Index(MGPipeInputField field) {
+        return static_cast<SizeT>(field);
+    }
 
 #if MGTEST_HAVE_FORK
     struct ChildResult {
@@ -141,8 +141,12 @@ namespace {
         return result;
     }
 
-    Bool DiedOfAbort(const ChildResult& r) { return WIFSIGNALED(r.Status) && WTERMSIG(r.Status) == SIGABRT; }
-    Bool ExitedWith(const ChildResult& r, int code) { return WIFEXITED(r.Status) && WEXITSTATUS(r.Status) == code; }
+    Bool DiedOfAbort(const ChildResult& r) {
+        return WIFSIGNALED(r.Status) && WTERMSIG(r.Status) == SIGABRT;
+    }
+    Bool ExitedWith(const ChildResult& r, int code) {
+        return WIFEXITED(r.Status) && WEXITSTATUS(r.Status) == code;
+    }
     std::string DescribeStatus(const ChildResult& r) {
         if (r.Status < 0) return "fork/waitpid failed";
         if (WIFEXITED(r.Status)) return "exited " + std::to_string(WEXITSTATUS(r.Status));
@@ -150,37 +154,7 @@ namespace {
         return "status " + std::to_string(r.Status);
     }
 #endif // MGTEST_HAVE_FORK
-#endif // MOBILEGL_PIPE_PUSH
 } // namespace
-
-#if !MOBILEGL_PIPE_PUSH
-
-TEST(FieldOwnershipTest, EveryFieldAndForwardIsInExactlyOneClass) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-TEST(FieldOwnershipTest, TheClassSizesPartitionTheFieldSet) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-TEST(FieldOwnershipTest, EveryBarrierPulledRowNamesTheRetiringPhase) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-TEST(FieldOwnershipTest, TheReducedPathsUnmigratedFieldsAreAllAccountedFor) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-TEST(FieldOwnershipTest, TheSevenStickyForwardsAgreeWithTheirFieldRows) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-TEST(FieldOwnershipTest, VerbBoundaryOpsCoverEveryVerbShapedCall) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-TEST(FieldOwnershipTest, TheAdmittedPullTableIsID84sDerivationAndNotAList) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-TEST(FieldOwnershipTest, TheResidualFillsSuppliedMemoReKeysOnEveryInputThatMovesAnAnswer) {
-    GTEST_SKIP() << "push not compiled in (MOBILEGL_PIPE_PUSH=OFF)";
-}
-
-#else // MOBILEGL_PIPE_PUSH
 
 // ---------------------------------------------------------------------------------------
 // The arithmetic: the table partitions the field set. Runs in push, verify and split.
@@ -203,12 +177,9 @@ TEST_F(FieldOwnershipTest, TheClassSizesPartitionTheFieldSet) {
     for (SizeT i = 0; i < kMGPipeInputFieldCount; ++i) {
         ++counted[static_cast<SizeT>(kMGPipeFieldOwnership[i])];
     }
-    EXPECT_EQ(counted[static_cast<SizeT>(MGPipeFieldOwnership::kRecordSupplied)],
-              kMGPipeRecordSuppliedFieldCount);
-    EXPECT_EQ(counted[static_cast<SizeT>(MGPipeFieldOwnership::kApplierDerived)],
-              kMGPipeApplierDerivedFieldCount);
-    EXPECT_EQ(counted[static_cast<SizeT>(MGPipeFieldOwnership::kBarrierPulled)],
-              kMGPipeBarrierPulledFieldCount);
+    EXPECT_EQ(counted[static_cast<SizeT>(MGPipeFieldOwnership::kRecordSupplied)], kMGPipeRecordSuppliedFieldCount);
+    EXPECT_EQ(counted[static_cast<SizeT>(MGPipeFieldOwnership::kApplierDerived)], kMGPipeApplierDerivedFieldCount);
+    EXPECT_EQ(counted[static_cast<SizeT>(MGPipeFieldOwnership::kBarrierPulled)], kMGPipeBarrierPulledFieldCount);
     EXPECT_EQ(counted[static_cast<SizeT>(MGPipeFieldOwnership::kFatal)], kMGPipeFatalFieldCount);
     // The census's own arithmetic (scout-unmigrated-census section 2.1), updated by P5c rv
     // (CONTRACT-P5C.md §5.3): rv moved the NINE value-class rows to RECORD-SUPPLIED through
@@ -217,8 +188,7 @@ TEST_F(FieldOwnershipTest, TheClassSizesPartitionTheFieldSet) {
     // 15 BARRIER-PULLED (the object class: nine non-sticky rows plus six of the seven sticky
     // forwards), four APPLIER-DERIVED and three FATAL - and 41 are.
     EXPECT_EQ(kMGPipeRecordSuppliedFieldCount, SizeT{41});
-    EXPECT_EQ(kMGPipeApplierDerivedFieldCount + kMGPipeBarrierPulledFieldCount + kMGPipeFatalFieldCount,
-              SizeT{22});
+    EXPECT_EQ(kMGPipeApplierDerivedFieldCount + kMGPipeBarrierPulledFieldCount + kMGPipeFatalFieldCount, SizeT{22});
 }
 
 TEST_F(FieldOwnershipTest, EveryBarrierPulledRowNamesTheRetiringPhase) {
@@ -238,12 +208,18 @@ TEST_F(FieldOwnershipTest, EveryBarrierPulledRowNamesTheRetiringPhase) {
 TEST_F(FieldOwnershipTest, TheReducedPathsUnmigratedFieldsAreAllAccountedFor) {
     // Historical name retained for G14. These are retired legacy getters, not records.
     const MGPipeInputField retired[] = {
-        MGPipeInputField::GetBoundVertexArray, MGPipeInputField::GetBufferBindingSlot,
-        MGPipeInputField::GetBufferBindingPoint, MGPipeInputField::GetFramebufferBindingSlot,
-        MGPipeInputField::GetImageTextureBinding, MGPipeInputField::GetTextureUnitObject,
-        MGPipeInputField::GetProgramForDraw, MGPipeInputField::GetProgramForDispatch,
-        MGPipeInputField::GetTransformFeedbackProgram, MGPipeInputField::GetProgramObject,
-        MGPipeInputField::GetTextureObject, MGPipeInputField::ValidateProgramName,
+        MGPipeInputField::GetBoundVertexArray,
+        MGPipeInputField::GetBufferBindingSlot,
+        MGPipeInputField::GetBufferBindingPoint,
+        MGPipeInputField::GetFramebufferBindingSlot,
+        MGPipeInputField::GetImageTextureBinding,
+        MGPipeInputField::GetTextureUnitObject,
+        MGPipeInputField::GetProgramForDraw,
+        MGPipeInputField::GetProgramForDispatch,
+        MGPipeInputField::GetTransformFeedbackProgram,
+        MGPipeInputField::GetProgramObject,
+        MGPipeInputField::GetTextureObject,
+        MGPipeInputField::ValidateProgramName,
         MGPipeInputField::RecordError,
     };
     for (const auto field : retired)
@@ -253,23 +229,17 @@ TEST_F(FieldOwnershipTest, TheReducedPathsUnmigratedFieldsAreAllAccountedFor) {
     EXPECT_EQ(kMGPipeAdmittedPullPairCount, SizeT{0});
     EXPECT_EQ(MGPipeFieldOwnershipOf(MGPipeInputField::GetPixelStoreParameters, 0),
               MGPipeFieldOwnership::kApplierDerived);
-    EXPECT_EQ(MGPipeFieldOwnershipOf(MGPipeInputField::GetPixelStoreParameters, 1),
-              MGPipeFieldOwnership::kFatal);
+    EXPECT_EQ(MGPipeFieldOwnershipOf(MGPipeInputField::GetPixelStoreParameters, 1), MGPipeFieldOwnership::kFatal);
     for (const auto field : {MGPipeInputField::GetBufferBindingPointCount,
-                            MGPipeInputField::HasOpenTransformFeedbackSpan,
-                            MGPipeInputField::GetTextureBindGeneration,
-                            MGPipeInputField::GetSamplingResolutionGeneration,
-                            MGPipeInputField::GetTextureContextId})
+                             MGPipeInputField::HasOpenTransformFeedbackSpan, MGPipeInputField::GetTextureBindGeneration,
+                             MGPipeInputField::GetSamplingResolutionGeneration, MGPipeInputField::GetTextureContextId})
         EXPECT_EQ(MGPipeFieldOwnershipOf(field), MGPipeFieldOwnership::kApplierDerived);
-    for (const auto field : {MGPipeInputField::GetActiveTextureUnit,
-                            MGPipeInputField::GetMaxTouchedTextureUnit,
-                            MGPipeInputField::GetTouchedBufferBindingPointCount,
-                            MGPipeInputField::IsTransformFeedbackActive,
-                            MGPipeInputField::IsTransformFeedbackPaused,
-                            MGPipeInputField::GetTransformFeedbackGeneration,
-                            MGPipeInputField::GetBoundTransformFeedbackLifetimeId,
-                            MGPipeInputField::GetTransformFeedbackCapturedVertices,
-                            MGPipeInputField::GetCurrentVertexAttribute})
+    for (const auto field :
+         {MGPipeInputField::GetActiveTextureUnit, MGPipeInputField::GetMaxTouchedTextureUnit,
+          MGPipeInputField::GetTouchedBufferBindingPointCount, MGPipeInputField::IsTransformFeedbackActive,
+          MGPipeInputField::IsTransformFeedbackPaused, MGPipeInputField::GetTransformFeedbackGeneration,
+          MGPipeInputField::GetBoundTransformFeedbackLifetimeId, MGPipeInputField::GetTransformFeedbackCapturedVertices,
+          MGPipeInputField::GetCurrentVertexAttribute})
         EXPECT_EQ(MGPipeFieldOwnershipOf(field), MGPipeFieldOwnership::kRecordSupplied);
 }
 
@@ -282,6 +252,34 @@ TEST_F(FieldOwnershipTest, TheSevenStickyForwardsAgreeWithTheirFieldRows) {
         EXPECT_EQ(kMGPipeFieldOwnershipForward[i], MGPipeFieldOwnershipOf(field));
         EXPECT_STRNE(kMGPipeFieldOwnershipForwardMechanism[i], "");
     }
+}
+
+// P15: the verb -> record table (MG_Pipe/VerbRecordOps.h) is the client's whole barrier
+// answer, so every row has to agree with what the server will do with the record: the server
+// stamps the op as MGPipeVerbForWireOp(op), and that verb must be of the SAME fill class as the
+// verb that published it - otherwise an unbarriered record would be applied under another class's
+// field mask. A row whose op is not a stamp point at all would apply under the previous verb's
+// serial. (Completeness - one row per verb - is a static_assert in the header.)
+TEST_F(FieldOwnershipTest, EveryVerbsRecordOpIsStampedAsAVerbOfTheSameFillClass) {
+    Uint32 noRecord = 0;
+    for (SizeT i = 0; i < static_cast<SizeT>(MGPipeVerb::kVerbCount); ++i) {
+        const auto verb = static_cast<MGPipeVerb>(i);
+        const MGPWireOp op = MGPipeRecordOpForVerb(verb);
+        if (op == kMGPipeNoRecord) {
+            ++noRecord;
+            continue;
+        }
+        const MGPipeVerb stamped = MGPipeVerbForWireOp(op);
+        ASSERT_NE(stamped, MGPipeVerb::kVerbCount) << kMGPipeVerbNames[i] << ": its record op stamps no verb";
+        EXPECT_EQ(kMGPipeVerbClass[static_cast<SizeT>(stamped)], kMGPipeVerbClass[i])
+            << kMGPipeVerbNames[i] << " publishes a record stamped as "
+            << kMGPipeVerbNames[static_cast<SizeT>(stamped)];
+    }
+    // GetIntegeri_v and IsTimerQuerySupported, answered from the caps mirror.
+    EXPECT_EQ(noRecord, 2u);
+    EXPECT_EQ(MGPipeRecordOpForVerb(MGPipeVerb::BlitNamedFramebuffer), MGPWireOp::Blit);
+    EXPECT_EQ(MGPipeRecordOpForVerb(MGPipeVerb::DrawElements), MGPWireOp::DrawVbo);
+    EXPECT_EQ(MGPipeRecordOpForVerb(MGPipeVerb::ClearBufferfv), MGPWireOp::Clear);
 }
 
 // Pin every boundary's representative verb, the complete count, and the three
@@ -302,7 +300,7 @@ TEST_F(FieldOwnershipTest, VerbBoundaryOpsCoverEveryVerbShapedCall) {
     EXPECT_EQ(MGPipeVerbForWireOp(MGPWireOp::ResumeStreamOutput), MGPipeVerb::ResumeTransformFeedback);
     EXPECT_EQ(MGPipeVerbForWireOp(MGPWireOp::GenerateMipmap), MGPipeVerb::GenerateMipmap);
     EXPECT_EQ(MGPipeVerbForWireOp(MGPWireOp::GetTextureImage), MGPipeVerb::GetTextureImage);
-    // P5b (MG_Remote/CONTRACT-P5B.md): the renamed boundary the file left to "the phase that
+    // P5b: the renamed boundary the file left to "the phase that
     // emits it" - resource_copy_region is glCopyImageSubData only - and the five appended verbs,
     // each stamped as the GLFunctionsTable verb it reproduces. copy_framebuffer_to_texture also
     // carries glCopyTexSubImage2D and stamps CopyTexImage2D for both: one kBlitOrCopy mask.
@@ -310,8 +308,7 @@ TEST_F(FieldOwnershipTest, VerbBoundaryOpsCoverEveryVerbShapedCall) {
     EXPECT_EQ(MGPipeVerbForWireOp(MGPWireOp::BindShaderImage), MGPipeVerb::BindImageTexture);
     EXPECT_EQ(MGPipeVerbForWireOp(MGPWireOp::PatchParameter), MGPipeVerb::PatchParameteri);
     EXPECT_EQ(MGPipeVerbForWireOp(MGPWireOp::BindStreamOutput), MGPipeVerb::BindTransformFeedback);
-    EXPECT_EQ(MGPipeVerbForWireOp(MGPWireOp::SetStorageBlockBinding),
-              MGPipeVerb::ShaderStorageBlockBinding);
+    EXPECT_EQ(MGPipeVerbForWireOp(MGPWireOp::SetStorageBlockBinding), MGPipeVerb::ShaderStorageBlockBinding);
     EXPECT_EQ(MGPipeVerbForWireOp(MGPWireOp::CopyFramebufferToTexture), MGPipeVerb::CopyTexImage2D);
     EXPECT_EQ(MGPipeVerbForWireOp(MGPWireOp::FenceCreate), MGPipeVerb::FenceSync);
     EXPECT_EQ(MGPipeVerbForWireOp(MGPWireOp::FenceStatus), MGPipeVerb::GetSyncStatus);
@@ -330,12 +327,15 @@ TEST_F(FieldOwnershipTest, VerbBoundaryOpsCoverEveryVerbShapedCall) {
     EXPECT_EQ(MGPipeVerbForWireOp(MGPWireOp::QueryCounter), MGPipeVerb::QueryCounterTimestamp);
     EXPECT_EQ(MGPipeVerbForWireOp(MGPWireOp::QueryTimestamp), MGPipeVerb::GetGpuTimestampNs);
     EXPECT_EQ(MGPipeVerbForWireOp(MGPWireOp::DeleteStreamOutput), MGPipeVerb::DeleteTransformFeedback);
-    EXPECT_EQ(kMGPipeVerbBoundaryOpCount, SizeT{32});
+    // P9: the pack-buffer halves stamp as the verbs they reproduce.
+    EXPECT_EQ(MGPipeVerbForWireOp(MGPWireOp::ReadPixelsToBuffer), MGPipeVerb::ReadPixels);
+    EXPECT_EQ(MGPipeVerbForWireOp(MGPWireOp::GetTextureImageToBuffer), MGPipeVerb::GetTextureImage);
+    EXPECT_EQ(kMGPipeVerbBoundaryOpCount, SizeT{34});
     EXPECT_EQ(kMGPipeVerbBoundaryExemptCount, SizeT{3});
 
     // Present is class B (it is emitted in P5) and is STILL not a verb boundary:
-    // FillPoints.def:21 - "Present and SetSwapInterval go through BackendObject virtuals and
-    // read no frontend state, so they are not verbs here". Stamping there would retire the
+    // Present and SetSwapInterval go through BackendObject virtuals and read no frontend state,
+    // so FillPoints.def's MGP_FILL_VERB_LIST has no row for them. Stamping there would retire the
     // previous verb's answers with nothing to put in their place.
     EXPECT_EQ(MGPipeVerbForWireOp(MGPWireOp::Present), MGPipeVerb::kVerbCount);
     EXPECT_EQ(MGPipeVerbForWireOp(MGPWireOp::SetSwapInterval), MGPipeVerb::kVerbCount);
@@ -353,15 +353,13 @@ TEST_F(FieldOwnershipTest, TheAdmittedPullTableIsID84sDerivationAndNotAList) {
     EXPECT_EQ(kMGPipeAdmittedPullPairCount, SizeT{0});
     for (SizeT v = 0; v < kMGPipeVerbCount; ++v)
         for (SizeT f = 0; f < kMGPipeInputFieldCount; ++f)
-            EXPECT_FALSE(MGPipeBarrierPullAdmitted(static_cast<MGPipeInputField>(f),
-                                                   static_cast<MGPipeVerb>(v)))
+            EXPECT_FALSE(MGPipeBarrierPullAdmitted(static_cast<MGPipeInputField>(f), static_cast<MGPipeVerb>(v)))
                 << kMGPipeInputFieldNames[f] << "@" << kMGPipeVerbNames[v];
-    EXPECT_FALSE(MGPipeBarrierPullAdmitted(MGPipeInputField::GetFramebufferBindingSlot,
-                                          MGPipeVerb::kVerbCount));
+    EXPECT_FALSE(MGPipeBarrierPullAdmitted(MGPipeInputField::GetFramebufferBindingSlot, MGPipeVerb::kVerbCount));
 }
 
 // ---------------------------------------------------------------------------------------
-// The behaviour: the table is load-bearing. Split builds only - it is the server verb stamp
+// The behavior: the table is load-bearing. Split builds only - it is the server verb stamp
 // that arms all of it, and nothing in a monolith lane stamps.
 // ---------------------------------------------------------------------------------------
 
@@ -373,7 +371,7 @@ TEST_F(FieldOwnershipTest, TheAdmittedPullTableIsID84sDerivationAndNotAList) {
 // not an abort: the walk stamps FilledGen from the verb serial whether or not it copied, so the
 // field reads FRESH with the previous verb's value and the draw goes out with a stale binding
 // slot. Poison catches an UNSTAMPED read; it cannot catch a stamped-but-uncopied one. That is
-// exactly why this case exists - there is no second line of defence behind it.
+// exactly why this case exists - there is no second line of defense behind it.
 //
 // So each input is moved on its own with the answer read back in between, and in an order where
 // a memo that ignored that input would have to return the stale answer rather than the right one
@@ -396,31 +394,27 @@ TEST_F(FieldOwnershipTest, TheResidualFillsSuppliedMemoReKeysOnEveryInputThatMov
     //    applier writes it without deriving, so at a mask that carries the render-state bit the
     //    fill skips it - and at 0, which is what a unit lane runs at (Features.PipePush defaults
     //    to 0), nothing is emitted and every field is pulled.
-    EXPECT_FALSE(MGPipeResidualFillSuppliesField(MGPipeInputField::GetRenderStateParameters,
-                                                 kNoSubsystems, true, false));
-    EXPECT_TRUE(MGPipeResidualFillSuppliesField(MGPipeInputField::GetRenderStateParameters,
-                                                kEverySubsystem, true, false));
-    EXPECT_FALSE(MGPipeResidualFillSuppliesField(MGPipeInputField::GetRenderStateParameters,
-                                                 kNoSubsystems, true, false))
+    EXPECT_FALSE(
+        MGPipeResidualFillSuppliesField(MGPipeInputField::GetRenderStateParameters, kNoSubsystems, true, false));
+    EXPECT_TRUE(
+        MGPipeResidualFillSuppliesField(MGPipeInputField::GetRenderStateParameters, kEverySubsystem, true, false));
+    EXPECT_FALSE(
+        MGPipeResidualFillSuppliesField(MGPipeInputField::GetRenderStateParameters, kNoSubsystems, true, false))
         << "the memo answered the previous mask: MOBILEGL_PIPE_PUSH is not in its key, and a "
            "per-subsystem A/B would then fill from the wrong subsystem set";
 
     // 2. THE DERIVATION LATCH. GetViewport reaches PipeInputs only through
     //    MGPipeDeriveRenderStateFields, so a build whose derivation is a stub must keep PULLING
     //    it - skipping it there leaves the mirror unwritten and the backend reading a default.
-    EXPECT_TRUE(MGPipeResidualFillSuppliesField(MGPipeInputField::GetViewport, kEverySubsystem,
-                                                true, false));
-    EXPECT_FALSE(MGPipeResidualFillSuppliesField(MGPipeInputField::GetViewport, kEverySubsystem,
-                                                 false, false))
+    EXPECT_TRUE(MGPipeResidualFillSuppliesField(MGPipeInputField::GetViewport, kEverySubsystem, true, false));
+    EXPECT_FALSE(MGPipeResidualFillSuppliesField(MGPipeInputField::GetViewport, kEverySubsystem, false, false))
         << "the memo answered the previous latch: ApplierDerivesRenderStateFields is not in its key";
 
     // 3. P5c rv's WIRE GATE (CONTRACT-P5C.md §5.3). set_context_values has no producer without a
     //    live wire, so its eight value-class fields keep being pulled under monolith - G1's
     //    byte-for-byte rule - and are skipped only when the record really crosses.
-    EXPECT_FALSE(MGPipeResidualFillSuppliesField(MGPipeInputField::GetActiveTextureUnit,
-                                                 kEverySubsystem, true, false));
-    EXPECT_TRUE(MGPipeResidualFillSuppliesField(MGPipeInputField::GetActiveTextureUnit,
-                                                kEverySubsystem, true, true))
+    EXPECT_FALSE(MGPipeResidualFillSuppliesField(MGPipeInputField::GetActiveTextureUnit, kEverySubsystem, true, false));
+    EXPECT_TRUE(MGPipeResidualFillSuppliesField(MGPipeInputField::GetActiveTextureUnit, kEverySubsystem, true, true))
         << "the memo answered the previous wire state: contextValuesWireLive is not in its key, "
            "and the emission's half of the gate and the fill's half would then disagree";
 
@@ -442,8 +436,7 @@ TEST_F(FieldOwnershipTest, TheResidualFillsSuppliedMemoReKeysOnEveryInputThatMov
         ASSERT_NE(MGPipeGetResourceOps(), nullptr)
             << "the fixture did not move the signal it names, so this step observes nothing";
         for (SizeT i = 0; i < kMGPipeInputFieldCount; ++i) {
-            if (MGPipeResidualFillSuppliesField(static_cast<MGPipeInputField>(i), kEverySubsystem,
-                                                true, true)) {
+            if (MGPipeResidualFillSuppliesField(static_cast<MGPipeInputField>(i), kEverySubsystem, true, true)) {
                 withConsumer.Words[i / 64] |= (Uint64{1} << (i % 64));
             }
         }
@@ -451,8 +444,7 @@ TEST_F(FieldOwnershipTest, TheResidualFillsSuppliedMemoReKeysOnEveryInputThatMov
         MGPipeSetResourceOps(nullptr);
         ASSERT_EQ(MGPipeGetResourceOps(), nullptr);
         for (SizeT i = 0; i < kMGPipeInputFieldCount; ++i) {
-            if (MGPipeResidualFillSuppliesField(static_cast<MGPipeInputField>(i), kEverySubsystem,
-                                                true, true)) {
+            if (MGPipeResidualFillSuppliesField(static_cast<MGPipeInputField>(i), kEverySubsystem, true, true)) {
                 withoutConsumer.Words[i / 64] |= (Uint64{1} << (i % 64));
             }
         }
@@ -462,16 +454,14 @@ TEST_F(FieldOwnershipTest, TheResidualFillsSuppliedMemoReKeysOnEveryInputThatMov
         // and so rides the framebuffer family's consumer gate - and is pulled regardless, because
         // its storage is a BindingSlot<FramebufferObject> no payload can carry.
         EXPECT_FALSE(MGPipeFieldMaskHas(withConsumer, MGPipeInputField::GetFramebufferBindingSlot));
-        EXPECT_FALSE(
-            MGPipeFieldMaskHas(withoutConsumer, MGPipeInputField::GetFramebufferBindingSlot));
+        EXPECT_FALSE(MGPipeFieldMaskHas(withoutConsumer, MGPipeInputField::GetFramebufferBindingSlot));
 
         for (SizeT i = 0; i < kMGPipeInputFieldCount; ++i) {
             const auto field = static_cast<MGPipeInputField>(i);
-            EXPECT_EQ(MGPipeFieldMaskHas(withConsumer, field),
-                      MGPipeFieldMaskHas(withoutConsumer, field))
+            EXPECT_EQ(MGPipeFieldMaskHas(withConsumer, field), MGPipeFieldMaskHas(withoutConsumer, field))
                 << kMGPipeInputFieldNames[i]
                 << "'s supplied answer moved with the P4a consumer signal. That is CORRECT "
-                   "behaviour and this assertion is a trip wire, not a defect report: the "
+                   "behavior and this assertion is a trip wire, not a defect report: the "
                    "conjunct stopped being dominated, so the memo's fourth key input is now "
                    "observable and needs the move-it-and-read-it-back pair steps 1-3 give the "
                    "other three - under split through CapsMirrorInstance().Adopt() with and "
@@ -487,23 +477,23 @@ TEST_F(FieldOwnershipTest, TheResidualFillsSuppliedMemoReKeysOnEveryInputThatMov
 
 TEST_F(FieldOwnershipTest, AServerStampMakesRecordSuppliedFieldsFreshAndWithdrawsTheRest) {
     MGPipeServerStampVerbBoundary(MGPipeVerb::Clear);
-    EXPECT_TRUE(gPipeInputs.ServerStampedVerb());
-    EXPECT_EQ(gPipeInputs.CurrentVerb(), MGPipeVerb::Clear);
-    const MGPipeFieldMask& mask = kMGPipeClassFieldMask[static_cast<SizeT>(
-        kMGPipeVerbClass[static_cast<SizeT>(MGPipeVerb::Clear)])];
+    EXPECT_TRUE(gPipeInputs->ServerStampedVerb());
+    EXPECT_EQ(gPipeInputs->CurrentVerb(), MGPipeVerb::Clear);
+    const MGPipeFieldMask& mask =
+        kMGPipeClassFieldMask[static_cast<SizeT>(kMGPipeVerbClass[static_cast<SizeT>(MGPipeVerb::Clear)])];
     SizeT stamped = 0;
     for (SizeT i = 0; i < kMGPipeInputFieldCount; ++i) {
         const auto field = static_cast<MGPipeInputField>(i);
-        const Bool fresh = MGPipeInputFieldIsFresh(gPipeInputs.FilledState(), field);
+        const Bool fresh = MGPipeInputFieldIsFresh(gPipeInputs->FilledState(), field);
         // The stamp respects the verb's own may-read table for the client fill's reason: a
         // field outside the class was never copied for this verb, so answering it would hand
         // the server the previous verb's value.
-        const Bool answerable = MGPipeFieldMaskHas(mask, field) &&
-                                (kMGPipeFieldOwnership[i] == MGPipeFieldOwnership::kRecordSupplied ||
-                                 kMGPipeFieldOwnership[i] == MGPipeFieldOwnership::kApplierDerived);
-        EXPECT_EQ(fresh, answerable)
-            << kMGPipeInputFieldNames[i] << " is " << MGPipeFieldOwnershipName(kMGPipeFieldOwnership[i])
-            << " and the stamp answered " << (fresh ? "fresh" : "stale");
+        const Bool answerable =
+            MGPipeFieldMaskHas(mask, field) && (kMGPipeFieldOwnership[i] == MGPipeFieldOwnership::kRecordSupplied ||
+                                                kMGPipeFieldOwnership[i] == MGPipeFieldOwnership::kApplierDerived);
+        EXPECT_EQ(fresh, answerable) << kMGPipeInputFieldNames[i] << " is "
+                                     << MGPipeFieldOwnershipName(kMGPipeFieldOwnership[i]) << " and the stamp answered "
+                                     << (fresh ? "fresh" : "stale");
         stamped += fresh ? 1 : 0;
     }
     // Not vacuous: kClear really does have record-supplied fields to stamp.
@@ -513,27 +503,27 @@ TEST_F(FieldOwnershipTest, AServerStampMakesRecordSuppliedFieldsFreshAndWithdraw
     // `answerable` out of kMGPipeFieldOwnership, so it can only catch a stamp that disagrees
     // with the table - never a table that is wrong. These four say what the stamp must do for
     // four fields whose class is an argument of this package rather than a lookup.
-    const MGPipeFilledState& filled = gPipeInputs.FilledState();
-    EXPECT_TRUE(MGPipeInputFieldIsFresh(filled, MGPipeInputField::GetClearColor));         // supplied
+    const MGPipeFilledState& filled = gPipeInputs->FilledState();
+    EXPECT_TRUE(MGPipeInputFieldIsFresh(filled, MGPipeInputField::GetClearColor)); // supplied
     EXPECT_TRUE(MGPipeInputFieldIsFresh(filled, MGPipeInputField::GetRenderStateParameters));
     EXPECT_FALSE(MGPipeInputFieldIsFresh(filled, MGPipeInputField::GetFramebufferBindingSlot)); // pulled
-    EXPECT_FALSE(MGPipeInputFieldIsFresh(filled, MGPipeInputField::RecordError));           // sticky
+    EXPECT_FALSE(MGPipeInputFieldIsFresh(filled, MGPipeInputField::RecordError));               // sticky
 }
 
-// THE STICKY EXEMPTION, CANCELLED. generated/PipeFilled.inc answers "fresh" for a sticky field
+// THE STICKY EXEMPTION, CANCELED. generated/PipeFilled.inc answers "fresh" for a sticky field
 // whatever the serial says - but it tests "never filled" FIRST, so the stamp's withdrawal
 // (FilledGen = 0) wins over kMGPipeInputFieldSticky without a line of the generated file
 // changing. Before this, the seven most dangerous fields were exempt by construction.
-TEST_F(FieldOwnershipTest, TheStickyExemptionIsCancelledByTheServerStamp) {
+TEST_F(FieldOwnershipTest, TheStickyExemptionIsCanceledByTheServerStamp) {
     MGPipeValidateForVerb(MGPipeVerb::Clear); // the CLIENT fills and stamps all 63, sticky included
-    EXPECT_TRUE(MGPipeInputFieldIsFresh(gPipeInputs.FilledState(), MGPipeInputField::RecordError));
+    EXPECT_TRUE(MGPipeInputFieldIsFresh(gPipeInputs->FilledState(), MGPipeInputField::RecordError));
     MGPipeServerStampVerbBoundary(MGPipeVerb::Clear);
     for (SizeT i = 0; i < kMGPipeFieldOwnershipForwardCount; ++i) {
         const MGPipeInputField field = kMGPipeFieldOwnershipForwardField[i];
         // P5f fe retired the scalar forwards to server-owned answers. Their freshness
         // comes from that ownership; the remaining client forwards lose the exemption.
         const Bool serverOwned = MGPipeFieldOwnershipOf(field) == MGPipeFieldOwnership::kApplierDerived;
-        EXPECT_EQ(MGPipeInputFieldIsFresh(gPipeInputs.FilledState(), field), serverOwned)
+        EXPECT_EQ(MGPipeInputFieldIsFresh(gPipeInputs->FilledState(), field), serverOwned)
             << kMGPipeInputFieldNames[Index(field)] << " has the wrong server-stamp freshness";
     }
 }
@@ -541,24 +531,23 @@ TEST_F(FieldOwnershipTest, TheStickyExemptionIsCancelledByTheServerStamp) {
 // E4's NEGATIVE CONTROL. Move one field from RECORD-SUPPLIED to FATAL in FieldOwnership.def
 // and this case goes red by name: the read below aborts instead of completing.
 TEST_F(FieldOwnershipTest, ARecordSuppliedFieldIsReadableAfterAServerStamp) {
-    ASSERT_EQ(MGPipeFieldOwnershipOf(MGPipeInputField::GetClearColor),
-              MGPipeFieldOwnership::kRecordSupplied);
+    ASSERT_EQ(MGPipeFieldOwnershipOf(MGPipeInputField::GetClearColor), MGPipeFieldOwnership::kRecordSupplied);
     MGPipeServerStampVerbBoundary(MGPipeVerb::Clear);
-    (void)gPipeInputs.GetClearColor();
-    (void)gPipeInputs.GetRenderStateParameters();
+    (void)gPipeInputs->GetClearColor();
+    (void)gPipeInputs->GetRenderStateParameters();
     EXPECT_EQ(MGPipeResidualPullCount(), Uint64{0});
     // The pixel store is in kReadback's class, not kClear's, so its readable half is exercised
     // under the verb that actually reads it. And P5c rv's record-supplied rows join it there:
     // GetActiveTextureUnit is exactly the read that used to count into `rsp`.
     MGPipeServerStampVerbBoundary(MGPipeVerb::ReadPixels);
-    (void)gPipeInputs.GetPixelStoreParameters(false); // the half that has a carrier
-    (void)gPipeInputs.GetActiveTextureUnit();         // P5c rv: set_context_values carries it
-    (void)gPipeInputs.GetMaxTouchedTextureUnit();
+    (void)gPipeInputs->GetPixelStoreParameters(false); // the half that has a carrier
+    (void)gPipeInputs->GetActiveTextureUnit();         // P5c rv: set_context_values carries it
+    (void)gPipeInputs->GetMaxTouchedTextureUnit();
     EXPECT_EQ(MGPipeResidualPullCount(), Uint64{0});
     // And a shutter answers the applier's own Serial under a server stamp (APPLIER-DERIVED),
     // not the client's residual-fill copy: still zero pulls, and the answer MOVES when the
     // applier's texture state does.
-    (void)gPipeInputs.GetTextureBindGeneration();
+    (void)gPipeInputs->GetTextureBindGeneration();
     EXPECT_EQ(MGPipeResidualPullCount(), Uint64{0});
 }
 
@@ -579,16 +568,16 @@ TEST_F(FieldOwnershipTest, SetContextValuesLandsInPipeInputsAndTheShuttersAnswer
     MGPipeApplySetContextValues(values);
 
     MGPipeServerStampVerbBoundary(MGPipeVerb::ReadPixels);
-    EXPECT_EQ(gPipeInputs.GetActiveTextureUnit(), 5);
-    EXPECT_EQ(gPipeInputs.GetMaxTouchedTextureUnit(), 23);
+    EXPECT_EQ(gPipeInputs->GetActiveTextureUnit(), 5);
+    EXPECT_EQ(gPipeInputs->GetMaxTouchedTextureUnit(), 23);
     MGPipeServerStampVerbBoundary(MGPipeVerb::DrawArrays);
-    EXPECT_EQ(gPipeInputs.GetTouchedBufferBindingPointCount(BufferTarget::Uniform), SizeT{7});
-    EXPECT_EQ(gPipeInputs.GetTouchedBufferBindingPointCount(BufferTarget::Vertex), SizeT{0});
-    EXPECT_TRUE(gPipeInputs.IsTransformFeedbackActive());
-    EXPECT_FALSE(gPipeInputs.IsTransformFeedbackPaused());
-    EXPECT_EQ(gPipeInputs.GetTransformFeedbackGeneration(), 0x1112131415161718ull);
-    EXPECT_EQ(gPipeInputs.GetBoundTransformFeedbackLifetimeId(), 0x2122232425262728ull);
-    EXPECT_EQ(gPipeInputs.GetTransformFeedbackCapturedVertices(), 0x3132333435363738ull);
+    EXPECT_EQ(gPipeInputs->GetTouchedBufferBindingPointCount(BufferTarget::Uniform), SizeT{7});
+    EXPECT_EQ(gPipeInputs->GetTouchedBufferBindingPointCount(BufferTarget::Vertex), SizeT{0});
+    EXPECT_TRUE(gPipeInputs->IsTransformFeedbackActive());
+    EXPECT_FALSE(gPipeInputs->IsTransformFeedbackPaused());
+    EXPECT_EQ(gPipeInputs->GetTransformFeedbackGeneration(), 0x1112131415161718ull);
+    EXPECT_EQ(gPipeInputs->GetBoundTransformFeedbackLifetimeId(), 0x2122232425262728ull);
+    EXPECT_EQ(gPipeInputs->GetTransformFeedbackCapturedVertices(), 0x3132333435363738ull);
     // Eight record-supplied reads and not one residual pull.
     EXPECT_EQ(MGPipeResidualPullCount(), Uint64{0});
 
@@ -596,12 +585,12 @@ TEST_F(FieldOwnershipTest, SetContextValuesLandsInPipeInputsAndTheShuttersAnswer
     // SHUTTERS - the value matters only in that it MOVES when the server's texture state does
     // and never walks backwards - so the pin is the identity with the applier's counters, not
     // any particular number.
-    EXPECT_EQ(gPipeInputs.GetTextureBindGeneration(), MGPipeApplierTextureShutterSerial());
-    EXPECT_EQ(gPipeInputs.GetSamplingResolutionGeneration(), MGPipeApplierTextureShutterSerial());
-    EXPECT_EQ(gPipeInputs.GetTextureContextId(), MGPipeApplierContextSerial());
+    EXPECT_EQ(gPipeInputs->GetTextureBindGeneration(), MGPipeApplierTextureShutterSerial());
+    EXPECT_EQ(gPipeInputs->GetSamplingResolutionGeneration(), MGPipeApplierTextureShutterSerial());
+    EXPECT_EQ(gPipeInputs->GetTextureContextId(), MGPipeApplierContextSerial());
     const Uint64 before = MGPipeApplierTextureShutterSerial();
     MGPipeApplierNoteTextureStateMoved();
-    EXPECT_EQ(gPipeInputs.GetTextureBindGeneration(), before + 1)
+    EXPECT_EQ(gPipeInputs->GetTextureBindGeneration(), before + 1)
         << "a texture-state apply moved the serial but the shutter did not answer with it";
     EXPECT_EQ(MGPipeResidualPullCount(), Uint64{0});
 }
@@ -611,9 +600,8 @@ TEST_F(FieldOwnershipTest, ABarrierPulledReadAfterAServerStampIsCountedNotFatal)
 #if MGTEST_HAVE_FORK
     // Historical name retained for G14: the formerly admitted read is now forbidden.
     const ChildResult r = RunInChild([] {
-
         MGPipeServerStampVerbBoundary(MGPipeVerb::DrawArrays);
-        (void)gPipeInputs.GetBoundVertexArray();
+        (void)gPipeInputs->GetBoundVertexArray();
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_NE(r.Log.find("Fatal{UnmigratedPipeInput, \"GetBoundVertexArray@DrawArrays\"}"), std::string::npos) << r.Log;
@@ -628,9 +616,8 @@ TEST_F(FieldOwnershipTest, AStickyForwardIsCountedAsAResidualPull) {
 #if MGTEST_HAVE_FORK
     // Historical name retained for G14: the formerly admitted read is now forbidden.
     const ChildResult r = RunInChild([] {
-
         MGPipeServerStampVerbBoundary(MGPipeVerb::Clear);
-        (void)gPipeInputs.ValidateProgramName(1u);
+        (void)gPipeInputs->ValidateProgramName(1u);
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_NE(r.Log.find("Fatal{UnmigratedPipeInput, \"ValidateProgramName@Clear\"}"), std::string::npos) << r.Log;
@@ -641,31 +628,31 @@ TEST_F(FieldOwnershipTest, AStickyForwardIsCountedAsAResidualPull) {
 }
 
 // ... and outside a server-stamped verb they are ordinary monolith calls, which is what keeps
-// InvalidateCompileEnv reachable from backend initialisation - the case the exemption exists
+// InvalidateCompileEnv reachable from backend initialization - the case the exemption exists
 // for - and what keeps build-split's monolith lanes behaving as a verify build's do.
 TEST_F(FieldOwnershipTest, NothingIsCountedOutsideAServerStampedVerb) {
     MGPipeValidateForVerb(MGPipeVerb::ReadPixels);
-    (void)gPipeInputs.ValidateProgramName(1u);
-    gPipeInputs.InvalidateCompileEnv();
-    (void)gPipeInputs.GetActiveTextureUnit();
+    (void)gPipeInputs->ValidateProgramName(1u);
+    gPipeInputs->InvalidateCompileEnv();
+    (void)gPipeInputs->GetActiveTextureUnit();
     EXPECT_EQ(MGPipeResidualPullCount(), Uint64{0});
-    EXPECT_FALSE(gPipeInputs.ServerStampedVerb());
+    EXPECT_FALSE(gPipeInputs->ServerStampedVerb());
 }
 
 // THE APPLIER'S OWN CLEAR, reached directly rather than through the client's fill. In a spawned
 // server MG_Impl is not in the process, so MGPipeValidateForVerb/MGPipeLeaveVerb never run and
 // MGPipeServerClearVerbBoundary is the ONLY thing that can disarm the flag; without it the
 // server latches TRUE after its first stamp and the sticky exemption - the one
-// InvalidateCompileEnv is reached from backend initialisation under - is gone for good.
+// InvalidateCompileEnv is reached from backend initialization under - is gone for good.
 TEST_F(FieldOwnershipTest, TheAppliersOwnClearDisarmsTheStampWithoutTheClientsFill) {
     MGPipeServerStampVerbBoundary(MGPipeVerb::ReadPixels);
-    ASSERT_TRUE(gPipeInputs.ServerStampedVerb());
-    (void)gPipeInputs.GetActiveTextureUnit();
+    ASSERT_TRUE(gPipeInputs->ServerStampedVerb());
+    (void)gPipeInputs->GetActiveTextureUnit();
     ASSERT_EQ(MGPipeResidualPullCount(), Uint64{0});
     MGPipeServerClearVerbBoundary();
-    EXPECT_FALSE(gPipeInputs.ServerStampedVerb());
-    (void)gPipeInputs.ValidateProgramName(1u);
-    gPipeInputs.InvalidateCompileEnv();
+    EXPECT_FALSE(gPipeInputs->ServerStampedVerb());
+    (void)gPipeInputs->ValidateProgramName(1u);
+    gPipeInputs->InvalidateCompileEnv();
     EXPECT_EQ(MGPipeResidualPullCount(), Uint64{0});
 }
 
@@ -678,11 +665,10 @@ TEST_F(FieldOwnershipTest, ABarrierPulledFieldOutsideTheVerbsClassIsStillFatal) 
 #if MGTEST_HAVE_FORK
     const ChildResult r = RunInChild([] {
         MGPipeServerStampVerbBoundary(MGPipeVerb::Clear);
-        (void)gPipeInputs.GetProgramForDraw(); // retired accessor, outside kClear too
+        (void)gPipeInputs->GetProgramForDraw(); // retired accessor, outside kClear too
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
-    EXPECT_NE(r.Log.find("Fatal{UnmigratedPipeInput, \"GetProgramForDraw@Clear\"}"), std::string::npos)
-        << r.Log;
+    EXPECT_NE(r.Log.find("Fatal{UnmigratedPipeInput, \"GetProgramForDraw@Clear\"}"), std::string::npos) << r.Log;
     EXPECT_EQ(r.Log.find("BARRIER-PULLED"), std::string::npos) << r.Log;
 #else
     GTEST_SKIP() << "needs fork";
@@ -694,7 +680,7 @@ TEST_F(FieldOwnershipTest, ResidualPullsReachThePublishedPerFrameCounter) {
     PS::SetEnabledForTesting(true);
     PS::ResetForTesting();
     MGPipeServerStampVerbBoundary(MGPipeVerb::DrawArrays);
-    (void)gPipeInputs.GetCurrentVertexAttribute(0);
+    (void)gPipeInputs->GetCurrentVertexAttribute(0);
     EXPECT_EQ(PS::FrameCalls(PS::CallClass::ResidualPulls), Uint64{0});
     EXPECT_NE(PS::FormatWindowLine().find(" rsp=0"), std::string::npos) << PS::FormatWindowLine();
     // Prove the reporting channel did not merely become a constant zero after retirement.
@@ -731,8 +717,7 @@ namespace {
         }
         void Arm(Bool arm) {
             MG_Config::Ipc.RoleSplitState = arm;
-            MG_Config::Transport = arm ? MG_Config::TransportMode::InProcess
-                                       : MG_Config::TransportMode::Monolith;
+            MG_Config::Transport = arm ? MG_Config::TransportMode::InProcess : MG_Config::TransportMode::Monolith;
         }
         MG_Config::TransportMode m_previousTransport;
         Bool m_previousKnob;
@@ -743,9 +728,9 @@ TEST_F(FieldOwnershipTest, SplitBindingPointCapacityNeverConsultsTheFrontend) {
     RoleSplitArm guard;
     guard.Arm(true);
     MGPipeServerStampVerbBoundary(MGPipeVerb::DrawArrays);
-    EXPECT_EQ(gPipeInputs.GetBufferBindingPointCount(BufferTarget::Uniform), 84u);
-    EXPECT_EQ(gPipeInputs.GetBufferBindingPointCount(BufferTarget::TransformFeedback), 84u);
-    EXPECT_EQ(gPipeInputs.GetBufferBindingPointCount(BufferTarget::PixelPack), 0u);
+    EXPECT_EQ(gPipeInputs->GetBufferBindingPointCount(BufferTarget::Uniform), 84u);
+    EXPECT_EQ(gPipeInputs->GetBufferBindingPointCount(BufferTarget::TransformFeedback), 84u);
+    EXPECT_EQ(gPipeInputs->GetBufferBindingPointCount(BufferTarget::PixelPack), 0u);
     EXPECT_EQ(MGPipeFieldOwnershipOf(MGPipeInputField::GetBufferBindingPointCount),
               MGPipeFieldOwnership::kApplierDerived);
     MGPipeServerClearVerbBoundary();
@@ -757,16 +742,16 @@ TEST_F(FieldOwnershipTest, SplitOpenSpansAreOwnedByTheApplierAndSurviveOtherBind
     auto& state = MGPipeApplier();
     state.StreamOutputSpans.clear();
     MGPipeServerStampVerbBoundary(MGPipeVerb::DrawArrays);
-    EXPECT_FALSE(gPipeInputs.HasOpenTransformFeedbackSpan(0));
-    EXPECT_FALSE(gPipeInputs.HasOpenTransformFeedbackSpan(11));
+    EXPECT_FALSE(gPipeInputs->HasOpenTransformFeedbackSpan(0));
+    EXPECT_FALSE(gPipeInputs->HasOpenTransformFeedbackSpan(11));
     state.StreamOutputSpans[11] = {};
     state.StreamOutputSpans[12] = {};
     state.BoundStreamOutputLifetimeId = 12;
-    EXPECT_TRUE(gPipeInputs.HasOpenTransformFeedbackSpan(11));
-    EXPECT_TRUE(gPipeInputs.HasOpenTransformFeedbackSpan(12));
+    EXPECT_TRUE(gPipeInputs->HasOpenTransformFeedbackSpan(11));
+    EXPECT_TRUE(gPipeInputs->HasOpenTransformFeedbackSpan(12));
     state.StreamOutputSpans.erase(12);
-    EXPECT_TRUE(gPipeInputs.HasOpenTransformFeedbackSpan(11));
-    EXPECT_FALSE(gPipeInputs.HasOpenTransformFeedbackSpan(12));
+    EXPECT_TRUE(gPipeInputs->HasOpenTransformFeedbackSpan(11));
+    EXPECT_FALSE(gPipeInputs->HasOpenTransformFeedbackSpan(12));
     EXPECT_EQ(MGPipeFieldOwnershipOf(MGPipeInputField::HasOpenTransformFeedbackSpan),
               MGPipeFieldOwnership::kApplierDerived);
     state.StreamOutputSpans.clear();
@@ -794,7 +779,7 @@ TEST_F(FieldOwnershipTest, SplitCaptureSnapshotSurvivesMakeCurrentUntilObjectRel
     returning.IsTransformFeedbackActive = 1;
     MGPipeApplySetContextValues(returning);
     EXPECT_EQ(state.BoundStreamOutputLifetimeId, begin.LifetimeId);
-    EXPECT_TRUE(gPipeInputs.HasOpenTransformFeedbackSpan(begin.LifetimeId));
+    EXPECT_TRUE(gPipeInputs->HasOpenTransformFeedbackSpan(begin.LifetimeId));
     const auto found = state.StreamOutputSpans.find(begin.LifetimeId);
     EXPECT_NE(found, state.StreamOutputSpans.end());
     if (found != state.StreamOutputSpans.end()) {
@@ -804,13 +789,13 @@ TEST_F(FieldOwnershipTest, SplitCaptureSnapshotSurvivesMakeCurrentUntilObjectRel
         EXPECT_EQ(found->second.Targets[3].Size, 64u);
     }
     MGPipeApplierReleaseObjectRecords();
-    EXPECT_FALSE(gPipeInputs.HasOpenTransformFeedbackSpan(begin.LifetimeId));
+    EXPECT_FALSE(gPipeInputs->HasOpenTransformFeedbackSpan(begin.LifetimeId));
     EXPECT_EQ(state.BoundStreamOutputLifetimeId, 0u);
 }
 
 TEST_F(FieldOwnershipTest, RoleSplitOffFoldsTheFillSideOntoTheSharedBlock) {
     EXPECT_FALSE(MGPipeRoleSplitRehearsalActive());
-    EXPECT_EQ(&MGPipeClientInputs(), &gPipeInputs);
+    EXPECT_EQ(&MGPipeClientInputs(), &*gPipeInputs);
 }
 
 // The knob alone is not the arm: under monolith transport the two roles are one thread and
@@ -821,7 +806,7 @@ TEST_F(FieldOwnershipTest, RoleSplitUnderMonolithTransportIsStillOneBlock) {
     MG_Config::Ipc.RoleSplitState = true;
     MG_Config::Transport = MG_Config::TransportMode::Monolith;
     EXPECT_FALSE(MGPipeRoleSplitRehearsalActive());
-    EXPECT_EQ(&MGPipeClientInputs(), &gPipeInputs);
+    EXPECT_EQ(&MGPipeClientInputs(), &*gPipeInputs);
 }
 
 // D1c/D10 (CONTRACT-P6 3.2, 3.4). THE PREDICATE THAT IS TRUE WITHOUT THE KNOB, and the reason
@@ -851,38 +836,37 @@ TEST_F(FieldOwnershipTest, MonolithKeepsOneBlockAndTheWiderPredicateSaysSo) {
     MG_Config::Ipc.RoleSplitState = false;
     MG_Config::Transport = MG_Config::TransportMode::Monolith;
     EXPECT_FALSE(MGPipeBlocksAreDistinct());
-    EXPECT_EQ(&MGPipeClientInputs(), &gPipeInputs);
+    EXPECT_EQ(&MGPipeClientInputs(), &*gPipeInputs);
 }
 
 TEST_F(FieldOwnershipTest, RoleSplitGivesTheFillSideADistinctBlockTheStampNeverTouches) {
     RoleSplitArm guard;
     guard.Arm(true);
     ASSERT_TRUE(MGPipeRoleSplitRehearsalActive());
-    ASSERT_NE(&MGPipeClientInputs(), &gPipeInputs);
+    ASSERT_NE(&MGPipeClientInputs(), &*gPipeInputs);
 
-    const Uint64 serverSerialBefore = gPipeInputs.FilledState().CurrentVerbSerial;
+    const Uint64 serverSerialBefore = gPipeInputs->FilledState().CurrentVerbSerial;
     const Uint64 clientSerialBefore = MGPipeClientInputs().FilledState().CurrentVerbSerial;
     MGPipeServerStampVerbBoundary(MGPipeVerb::DrawArrays);
-    EXPECT_EQ(gPipeInputs.FilledState().CurrentVerbSerial, serverSerialBefore + 1);
+    EXPECT_EQ(gPipeInputs->FilledState().CurrentVerbSerial, serverSerialBefore + 1);
     EXPECT_EQ(MGPipeClientInputs().FilledState().CurrentVerbSerial, clientSerialBefore)
         << "the server's verb stamp reached into the client block";
-    EXPECT_TRUE(gPipeInputs.ServerStampedVerb());
+    EXPECT_TRUE(gPipeInputs->ServerStampedVerb());
     EXPECT_FALSE(MGPipeClientInputs().ServerStampedVerb());
 
     // The fill side's clear is the client block's own: it must not disarm the server's stamp,
     // which is CONTRACT-P5E §3.2's "the server's stamp is server-private" as a fact rather
     // than as a comment.
     MGPipeClientClearVerbBoundary();
-    EXPECT_TRUE(gPipeInputs.ServerStampedVerb())
-        << "the client-role clear withdrew the SERVER's stamp";
+    EXPECT_TRUE(gPipeInputs->ServerStampedVerb()) << "the client-role clear withdrew the SERVER's stamp";
     MGPipeServerClearVerbBoundary();
-    EXPECT_FALSE(gPipeInputs.ServerStampedVerb());
+    EXPECT_FALSE(gPipeInputs->ServerStampedVerb());
 
     // And the server block's identity is server-owned under the rehearsal (§3.2's other half):
     // the stamp set it, and it is non-null - a null identity reads as a hit against
-    // DirectGLES' zero-initialised fb-slot memo cache, which is the unnamed crash this line
+    // DirectGLES' zero-initialized fb-slot memo cache, which is the unnamed crash this line
     // exists to preclude.
-    EXPECT_NE(gPipeInputs.ContextIdentity(), nullptr);
+    EXPECT_NE(gPipeInputs->ContextIdentity(), nullptr);
 }
 
 // The fill side's writers land in the client block alone. MGPipeLeaveVerb rather than
@@ -892,12 +876,12 @@ TEST_F(FieldOwnershipTest, RoleSplitGivesTheFillSideADistinctBlockTheStampNeverT
 TEST_F(FieldOwnershipTest, TheClientVerbLeaveWritesTheClientBlockAlone) {
     RoleSplitArm guard;
     guard.Arm(true);
-    ASSERT_NE(&MGPipeClientInputs(), &gPipeInputs);
-    const Uint64 serverSerialBefore = gPipeInputs.FilledState().CurrentVerbSerial;
+    ASSERT_NE(&MGPipeClientInputs(), &*gPipeInputs);
+    const Uint64 serverSerialBefore = gPipeInputs->FilledState().CurrentVerbSerial;
     const Uint64 clientSerialBefore = MGPipeClientInputs().FilledState().CurrentVerbSerial;
     MGPipeLeaveVerb();
     EXPECT_EQ(MGPipeClientInputs().FilledState().CurrentVerbSerial, clientSerialBefore + 1);
-    EXPECT_EQ(gPipeInputs.FilledState().CurrentVerbSerial, serverSerialBefore)
+    EXPECT_EQ(gPipeInputs->FilledState().CurrentVerbSerial, serverSerialBefore)
         << "a fill-side write reached the server block";
     EXPECT_EQ(MGPipeClientInputs().CurrentVerb(), MGPipeVerb::kVerbCount);
 }
@@ -910,13 +894,12 @@ TEST_F(FieldOwnershipTest, AClientFreshStampCannotReviveARetiredServerGetter) {
         MGPipeServerStampVerbBoundary(MGPipeVerb::DrawArrays);
         // Simulate a regressed writer stamping the old mirror as fresh. FATAL is a
         // representation verdict, not a freshness verdict, and must still reject it.
-        auto& filled = const_cast<MGPipeFilledState&>(gPipeInputs.FilledState());
+        auto& filled = const_cast<MGPipeFilledState&>(gPipeInputs->FilledState());
         filled.FilledGen[Index(MGPipeInputField::GetBoundVertexArray)] = filled.CurrentVerbSerial;
-        (void)gPipeInputs.GetBoundVertexArray();
+        (void)gPipeInputs->GetBoundVertexArray();
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
-    EXPECT_NE(r.Log.find("Fatal{UnmigratedPipeInput, \"GetBoundVertexArray@DrawArrays\"}"),
-              std::string::npos) << r.Log;
+    EXPECT_NE(r.Log.find("Fatal{UnmigratedPipeInput, \"GetBoundVertexArray@DrawArrays\"}"), std::string::npos) << r.Log;
 }
 
 TEST_F(FieldOwnershipTest, StrictErrorsTurnsABarrierPulledReadIntoANamedAbort) {
@@ -924,7 +907,7 @@ TEST_F(FieldOwnershipTest, StrictErrorsTurnsABarrierPulledReadIntoANamedAbort) {
     const ChildResult r = RunInChild([] {
         MG_Config::Ipc.StrictErrors = true;
         MGPipeServerStampVerbBoundary(MGPipeVerb::DrawArrays);
-        (void)gPipeInputs.GetBoundVertexArray();
+        (void)gPipeInputs->GetBoundVertexArray();
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_NE(r.Log.find("Fatal{UnmigratedPipeInput, \"GetBoundVertexArray@DrawArrays\"}"), std::string::npos) << r.Log;
@@ -937,7 +920,7 @@ TEST_F(FieldOwnershipTest, TheSameReadWithoutStrictErrorsSurvivesAndIsCounted) {
     const ChildResult r = RunInChild([] {
         MG_Config::Ipc.StrictErrors = false;
         MGPipeServerStampVerbBoundary(MGPipeVerb::DrawArrays);
-        (void)gPipeInputs.GetBoundVertexArray();
+        (void)gPipeInputs->GetBoundVertexArray();
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_NE(r.Log.find("Fatal{UnmigratedPipeInput, \"GetBoundVertexArray@DrawArrays\"}"), std::string::npos) << r.Log;
@@ -951,7 +934,7 @@ TEST_F(FieldOwnershipTest, AnEscalatedRecordsPullIsAdmittedAndSaysWhy) {
         MG_Config::Ipc.StrictErrors = true;
         MGPipeApplierSetCurrentRecordBarrieredByEscalation(true);
         MGPipeServerStampVerbBoundary(MGPipeVerb::DrawArrays);
-        (void)gPipeInputs.GetBoundVertexArray();
+        (void)gPipeInputs->GetBoundVertexArray();
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_NE(r.Log.find("Fatal{UnmigratedPipeInput, \"GetBoundVertexArray@DrawArrays\"}"), std::string::npos) << r.Log;
@@ -964,7 +947,7 @@ TEST_F(FieldOwnershipTest, StrictErrorsReachTheStickyForwardsAndNameThemByField)
     const ChildResult r = RunInChild([] {
         MG_Config::Ipc.StrictErrors = true;
         MGPipeServerStampVerbBoundary(MGPipeVerb::DrawArrays);
-        (void)gPipeInputs.ValidateProgramName(1u);
+        (void)gPipeInputs->ValidateProgramName(1u);
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_NE(r.Log.find("Fatal{UnmigratedPipeInput, \"ValidateProgramName@DrawArrays\"}"), std::string::npos) << r.Log;
@@ -977,7 +960,7 @@ TEST_F(FieldOwnershipTest, AnAdmittedBarrierPullIsLoudOnceAndNotFatal) {
     const ChildResult r = RunInChild([] {
         MG_Config::Ipc.StrictErrors = true;
         MGPipeServerStampVerbBoundary(MGPipeVerb::ReadPixels);
-        (void)gPipeInputs.ValidateProgramName(1u);
+        (void)gPipeInputs->ValidateProgramName(1u);
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_NE(r.Log.find("Fatal{UnmigratedPipeInput, \"ValidateProgramName@ReadPixels\"}"), std::string::npos) << r.Log;
@@ -988,7 +971,7 @@ TEST_F(FieldOwnershipTest, AnAdmittedBarrierPullIsLoudOnceAndNotFatal) {
 TEST_F(FieldOwnershipTest, AFatalClassReadAbortsEvenWithoutStrictErrors) {
     const ChildResult r = RunInChild([] {
         MGPipeServerStampVerbBoundary(MGPipeVerb::DrawArrays);
-        (void)gPipeInputs.GetTransformFeedbackPausedPrimitiveCounter();
+        (void)gPipeInputs->GetTransformFeedbackPausedPrimitiveCounter();
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_NE(r.Log.find("Fatal{UnmigratedPipeInput, "
@@ -1001,12 +984,12 @@ TEST_F(FieldOwnershipTest, AFatalClassReadAbortsEvenWithoutStrictErrors) {
 TEST_F(FieldOwnershipTest, TheComputeProgramIsServedUnderADispatchStampFromP5bOn) {
     // Historical name retained for G14: the formerly admitted read is now forbidden.
     const ChildResult r = RunInChild([] {
-
         MGPipeServerStampVerbBoundary(MGPipeVerb::DispatchCompute);
-        (void)gPipeInputs.GetProgramForDispatch();
+        (void)gPipeInputs->GetProgramForDispatch();
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
-    EXPECT_NE(r.Log.find("Fatal{UnmigratedPipeInput, \"GetProgramForDispatch@DispatchCompute\"}"), std::string::npos) << r.Log;
+    EXPECT_NE(r.Log.find("Fatal{UnmigratedPipeInput, \"GetProgramForDispatch@DispatchCompute\"}"), std::string::npos)
+        << r.Log;
     EXPECT_EQ(r.Log.find("Admitted{"), std::string::npos) << r.Log;
 }
 
@@ -1017,32 +1000,30 @@ TEST_F(FieldOwnershipTest, TheComputeProgramIsServedUnderADispatchStampFromP5bOn
 TEST_F(FieldOwnershipTest, TheUnpackHalfOfThePixelStoreAbortsWhileThePackHalfDoesNot) {
     const ChildResult fatal = RunInChild([] {
         MGPipeServerStampVerbBoundary(MGPipeVerb::ReadPixels);
-        (void)gPipeInputs.GetPixelStoreParameters(true);
+        (void)gPipeInputs->GetPixelStoreParameters(true);
     });
     ASSERT_TRUE(DiedOfAbort(fatal)) << DescribeStatus(fatal) << "\n" << fatal.Log;
-    EXPECT_NE(fatal.Log.find("Fatal{UnmigratedPipeInput, \"GetPixelStoreParameters@ReadPixels\"}"),
-              std::string::npos)
+    EXPECT_NE(fatal.Log.find("Fatal{UnmigratedPipeInput, \"GetPixelStoreParameters@ReadPixels\"}"), std::string::npos)
         << fatal.Log;
     // The line must say WHICH HALF. Without this the message is byte-identical to what a
     // genuinely stale read of the pack half would print, and the whole case for narrowing by
     // argument instead of by a second field id is that the reader is told which half they
     // asked for.
-    EXPECT_NE(fatal.Log.find("argument 0 = 1 is FATAL while the field is APPLIER-DERIVED"),
-              std::string::npos)
+    EXPECT_NE(fatal.Log.find("argument 0 = 1 is FATAL while the field is APPLIER-DERIVED"), std::string::npos)
         << fatal.Log;
 
     const ChildResult ok = RunInChild([] {
         MGPipeServerStampVerbBoundary(MGPipeVerb::ReadPixels);
-        (void)gPipeInputs.GetPixelStoreParameters(false);
+        (void)gPipeInputs->GetPixelStoreParameters(false);
         if (MGPipeResidualPullCount() != 0) ::_exit(7);
     });
     ASSERT_TRUE(ExitedWith(ok, 0)) << DescribeStatus(ok) << "\n" << ok.Log;
     EXPECT_EQ(ok.Log.find("Fatal{"), std::string::npos) << ok.Log;
 }
 
-// One function edit, five call sites (Managers.cpp:5334, DirectGLES.cpp:8051, :8702, :8997,
-// :10623). The arm is the TRANSPORT, not the build: build-split's own lanes run monolith and
-// several of the five are on ordinary monolith paths they exercise.
+// One function edit, five call sites when this test was written ("texture-remint-pull", "generate-mipmap-storage",
+// "generate-mipmap-cpu-fallback", "copy-image-shadow-mirror", "get-tex-image-shadow"), all since removed. The arm
+// is the transport, not the build: build-split's own lanes run monolith and exercised several of the five.
 TEST_F(FieldOwnershipTest, AnUnmigratedEmulationIsFatalUnderARealTransportAndInertUnderMonolith) {
     const ChildResult monolith = RunInChild([] {
         MG_Config::Transport = MG_Config::TransportMode::Monolith;
@@ -1056,8 +1037,7 @@ TEST_F(FieldOwnershipTest, AnUnmigratedEmulationIsFatalUnderARealTransportAndIne
         MGPipeUnmigratedEmulation("get-tex-image-shadow");
     });
     ASSERT_TRUE(DiedOfAbort(split)) << DescribeStatus(split) << "\n" << split.Log;
-    EXPECT_NE(split.Log.find("Fatal{UnmigratedEmulation, \"get-tex-image-shadow\"}"), std::string::npos)
-        << split.Log;
+    EXPECT_NE(split.Log.find("Fatal{UnmigratedEmulation, \"get-tex-image-shadow\"}"), std::string::npos) << split.Log;
 }
 
 // P5f terminal contract; the historical registration name is retained for G14.
@@ -1068,7 +1048,7 @@ TEST_F(FieldOwnershipTest, DualBlockMakesABarrierPulledReadANamedAbortWithoutStr
         MG_Config::Ipc.RoleSplitState = true;
         MG_Config::Ipc.StrictErrors = false;
         MGPipeServerStampVerbBoundary(MGPipeVerb::DrawArrays);
-        (void)gPipeInputs.GetBoundVertexArray();
+        (void)gPipeInputs->GetBoundVertexArray();
     });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_NE(r.Log.find("Fatal{UnmigratedPipeInput, \"GetBoundVertexArray@DrawArrays\"}"), std::string::npos) << r.Log;
@@ -1082,7 +1062,7 @@ TEST_F(FieldOwnershipTest, DualBlockDoesNotArmUnderMonolithTransport) {
         MG_Config::Ipc.RoleSplitState = true;
         // A real monolith fill, not a manufactured server stamp on a monolith process.
         MGPipeValidateForVerb(MGPipeVerb::DrawArrays);
-        (void)gPipeInputs.GetBoundVertexArray();
+        (void)gPipeInputs->GetBoundVertexArray();
         if (MGPipeRoleSplitRehearsalActive() || MGPipeResidualPullCount() != 0) ::_exit(7);
     });
     ASSERT_TRUE(ExitedWith(r, 0)) << DescribeStatus(r) << "\n" << r.Log;
@@ -1091,7 +1071,6 @@ TEST_F(FieldOwnershipTest, DualBlockDoesNotArmUnderMonolithTransport) {
 
 #endif // MGTEST_HAVE_FORK
 #endif // MOBILEGL_BUILD_DISAGGREGATED
-#endif // MOBILEGL_PIPE_PUSH
 
 int main(int argc, char** argv) {
     // Before anything logs: MG_Util::Debug::InitFile() reads the variable once, on the first

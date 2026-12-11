@@ -6,41 +6,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
-// ITransport over a connected stream socket. Package `so` (CONTRACT-P6.md).
-//
-// WHY THIS IS THE FIRST P6 CODE THAT RUNS. It is the whole control plane for a
-// second process, and it needs NOTHING from the second process to be correct:
-// CONTRACT-P6 and the spawn plan both require it green over a plain
-// socketpair() with two threads, running the WHOLE InProcessTransportTest
-// suite, BEFORE a child is ever forked. Same discipline as SessionRings.h's
-// "the attach half is the half P6 replaces, so exercise it now" - a transport
-// first exercised on the day the process appears is a transport whose bugs all
-// arrive at once.
-//
-// WHAT IT IS NOT. It is not the data plane. The hot path bypasses ITransport
-// entirely (ITransport.h) and crosses through ILink, which is a separate seam
-// with a separate implementation. This class carries the handshake, surface
-// ops, resync, aux requests and fatals - the rare, variable-length,
-// must-evolve traffic.
-//
-// THREE THINGS IT DOES NOT REINVENT, because they are already in the tree and
-// already tested:
-//   Framing.h    - AppendFrame writes [u32 'MGLF'][u32 len][payload]; FrameReader
-//                  is a real byte-stream reassembler with the BUFFER_TOO_SMALL
-//                  keep-the-message semantics ITransport requires. A socket
-//                  hands you arbitrary fragments, which is precisely what
-//                  FrameReader was written for and what InProcessTransport's
-//                  message queue never needed.
-//   FdPassing.h  - SCM_RIGHTS over a DEDICATED SOCK_DGRAM aux socket, so an fd
-//                  offer is one datagram and cannot be half-consumed.
-//   Doorbell.h   - SocketDoorbell already exists, is unit-tested, and has NO
-//                  production construction site until now. It was written for
-//                  this and is priced as new work here, not as already paid for.
-//
-// LIFETIME. The transport owns its stream fd and its aux fd and closes both in
-// Shutdown/dtor. Shutdown is idempotent and tears down BOTH directions, which
-// is what ITransport promises and what a socket does anyway: after either end
-// calls it, the peer's reads return 0 and its sends fail.
+// ITransport over a connected stream socket: the control plane (handshake, surface ops, resync,
+// aux requests, fatals). The data plane bypasses ITransport and crosses through ILink.
+// Framing.h's FrameReader reassembles the arbitrary fragments a socket delivers; descriptors
+// travel by SCM_RIGHTS on a separate aux socket (FdPassing.h), never on the framed stream.
+// The transport owns its stream and aux fds and closes both in Shutdown and the destructor.
+// Shutdown is idempotent and closes both directions: the peer's reads return 0, its sends fail.
 
 #pragma once
 #include <atomic>
@@ -66,53 +37,55 @@ namespace MobileGL::MG_Remote::Transport {
                                          std::unique_ptr<SocketTransport>& outServer);
 
         // ---- independent processes: listen / connect -----------------------
-        //
-        // THE TWO PROCESSES ARE NOT COUPLED BY INHERITANCE. An earlier shape of
-        // this package forked the server and handed it fds 3..6; that can never
-        // be the end state, where the server is a standing application and the
-        // client connects to it from somewhere else entirely - possibly from
-        // another kernel. So the rendezvous is a NAME, and both sides are
-        // started by whoever starts them.
-        //
-        // TWO CONNECTIONS, not one. SCM_RIGHTS needs a socket of its own: an fd
-        // offer is a sendmsg whose ancillary data rides with specific BYTES, and
-        // interleaving those bytes with the framed control stream would make the
-        // frame reassembler and the descriptor receiver race for the same bytes.
-        // So the client connects twice to the same listening path - first
-        // connection is control, second is aux - and the server accepts them in
-        // that order. One name, no extra configuration, and FdPassing keeps the
-        // dedicated socket it was written for.
-        //
-        // `path` is a filesystem AF_UNIX path. ARCHITECTURE.md §15.1 ruled
-        // against one for the FORK shape, where the fds were inherited and a
-        // path would have been a strictly larger attack surface for no gain.
-        // Independent processes have to name a rendezvous somehow, and a path
-        // with 0600 permissions in a private directory is the portable answer;
-        // the abstract namespace is Linux-only and TCP would be reachable off
-        // the machine.
+        // The server is a standing process reached by name; neither side inherits the other's
+        // fds. A Unix endpoint uses two connections, control then aux, because SCM_RIGHTS
+        // ancillary data must not interleave with the framed control stream. Each presents a
+        // PairBind (one shared nonce, which half) as its first frame, and the server pairs them by
+        // that nonce, never by arrival order (Server/PairAcceptor.h), so a probe's bare connect or
+        // two clients at once cannot mis-pair. `path` is a filesystem AF_UNIX path (bound 0600),
+        // '@' plus a Linux abstract name, or tcp://host:port.
         static MobileGLResult Listen(const std::string& path, int* outListenFd);
 
-        // Accepts one client's TWO connections, in order.
-        static MobileGLResult AcceptPair(int listenFd, std::uint32_t timeoutMs,
-                                         std::unique_ptr<SocketTransport>& outServer);
-
-        // The client's half: connects twice to `path`.
+        // The client's half: connects twice to `path`, each connection presenting a PairBind
+        // (the same fresh nonce; control, then aux) as its first frame. The server's half is
+        // Server::PairAcceptor.
         static MobileGLResult ConnectTo(const std::string& path, std::uint32_t timeoutMs,
                                         std::unique_ptr<SocketTransport>& outClient);
 
+        // P11 B1: the client's half when SOMEBODY ELSE connected - the `fd:<control>,<aux>`
+        // endpoint. A broker in the server's own app (the only context SELinux lets connect to its
+        // endpoint) opened both connections and handed the client ends over; this adopts them. Both
+        // must be open, connected AF_UNIX stream sockets and distinct (refused by name otherwise,
+        // nothing written). They become CLOEXEC. `pairedAtHandoff`: whoever connected them already
+        // presented the PairBind pair (ID-P11-12: the server app's broker does, at hand-off), and
+        // nothing is written; otherwise this presents one - a fresh nonce, control then aux - exactly
+        // as ConnectTo does, before the Hello. TRANSPORT_CLOSED when that send failed: the descriptors
+        // are then left open, because the server's refusal may be waiting on the control connection.
+        static MobileGLResult AdoptConnectedPair(int controlFd, int auxFd, std::unique_ptr<SocketTransport>& outClient,
+                                                 bool pairedAtHandoff = false);
+
         // ---- PH-7 (4), ID-P7-3: a TCP data connection is BOUND, not paired --------
         //
-        // AcceptPair/ConnectTo pair a session's two connections by ARRIVAL ORDER inside a
-        // window: first is control, second is data. That is a protocol only while nothing sits
-        // between the two processes. Over a Windows `adb forward` the two arrive reordered, the
-        // data connection is read as control, and every session child exits 67 waiting for a
+        // The server used to pair a session's two connections by ARRIVAL ORDER inside a window
+        // (AcceptPair): first is control, second is data. That is a protocol only while nothing
+        // sits between the two processes. Over a Windows `adb forward` the two arrive reordered,
+        // the data connection is read as control, and every session child exits 67 waiting for a
         // Hello that went down the other socket - and anybody who can reach the port can race a
         // connection into the gap and become somebody else's data plane. So on TCP the session
         // is ONE connection until it is authenticated; the server mints `Welcome.dataNonce`,
         // and the client then opens its data connection and presents the nonce as that
         // connection's first frame (DataBind). The server matches the value, not the order.
-        // Unix endpoints keep AcceptPair: their second connection is the SCM_RIGHTS socket of a
-        // same-user rendezvous, not a data plane anybody else can reach.
+        // Unix endpoints keep their two connections from the start (the second is the SCM_RIGHTS
+        // socket the Welcome's descriptors cross), and since P11 PAIR they too are matched by a
+        // value - the client's PairBind nonce - not by order.
+
+        // Is anything listening at `path` (a ConnectTo endpoint: an AF_UNIX path, '@' + an abstract
+        // name, or tcp://host:port)? One non-blocking connect per address, bounded by `timeoutMs`
+        // in total and never retried, then closed without a byte written - the server's pairing
+        // drops a connection that closes before presenting a PairBind. For deciding whether to
+        // offer a display at all, so it must not stall: a refused or absent endpoint answers at
+        // once, and only an unresponsive TCP peer can take the whole bound.
+        static bool Probe(const std::string& path, std::uint32_t timeoutMs);
 
         // Connects the control connection only on `tcp://`; identical to ConnectTo otherwise.
         static MobileGLResult ConnectControl(const std::string& path, std::uint32_t timeoutMs,
@@ -122,7 +95,8 @@ namespace MobileGL::MG_Remote::Transport {
         // StreamLink to.
         static MobileGLResult ConnectDataConnection(const std::string& path, std::uint32_t timeoutMs,
                                                     MobileGLByteSpan firstFrame, int* outFd);
-        // Accepts ONE connection (TCP options applied, CLOEXEC). MOBILEGL_ERR_TIMEOUT when none.
+        // Accepts ONE connection (TCP options applied, CLOEXEC; EINTR and ECONNABORTED re-polled -
+        // the listener is still good). MOBILEGL_ERR_TIMEOUT when none.
         // MOBILEGL_ERR_OUT_OF_MEMORY when accept(2) ran out of descriptors or memory (EMFILE,
         // ENFILE, ENOBUFS, ENOMEM): the connection stays in the backlog and the listener is fine,
         // so a caller that serves many peers can wait and try again (the TCP supervisor does);
@@ -152,8 +126,8 @@ namespace MobileGL::MG_Remote::Transport {
         std::uint64_t PeekFrameSize() override;
 
         MobileGLResult ShareFd(int fd, MobileGLByteSpan sideband) override;
-        MobileGLResult ReceiveFd(int* outFd, MobileGLMutableByteSpan sideband,
-                                 std::uint64_t* outSidebandSize, std::uint32_t timeoutMs) override;
+        MobileGLResult ReceiveFd(int* outFd, MobileGLMutableByteSpan sideband, std::uint64_t* outSidebandSize,
+                                 std::uint32_t timeoutMs) override;
 
         void Shutdown() override;
         TransportRole Role() const override { return m_role; }
@@ -186,7 +160,7 @@ namespace MobileGL::MG_Remote::Transport {
         bool m_tcp = false;
         TransportRole m_role = TransportRole::Client;
 
-        // ITransport's threading rule: callers serialise sends, and receives may
+        // ITransport's threading rule: callers serialize sends, and receives may
         // run on one dedicated reader thread concurrently with those sends. So
         // the two directions get one mutex each rather than one shared - a
         // single lock would make a blocked receive stall every send, which is

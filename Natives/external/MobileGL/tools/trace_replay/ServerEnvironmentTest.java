@@ -1,3 +1,11 @@
+// MobileGL - tools/trace_replay/ServerEnvironmentTest.java
+// Copyright (c) 2025-2026 MobileGL-Dev
+// Licensed under the GNU Lesser General Public License v3.0:
+//   https://www.gnu.org/licenses/gpl-3.0.txt
+//   https://www.gnu.org/licenses/lgpl-3.0.txt
+// SPDX-License-Identifier: LGPL-3.0-only
+// End of Source File Header
+
 package top.mobilegl.plugin;
 
 import java.util.HashMap;
@@ -93,6 +101,24 @@ public final class ServerEnvironmentTest {
                 java.util.Arrays.toString(ServerEnvironment.aspectFit(1080, 2400, 0, 0)), "[-1, -1]");
         expect("an unmeasured view fills the view",
                 java.util.Arrays.toString(ServerEnvironment.aspectFit(0, 0, 640, 480)), "[-1, -1]");
+
+        // ---- P11 B1: the apply core the supervisor announces and the broker relays ---------------------
+        // The native policy is the one source; the service only reads the supervisor's start-up line.
+        expect("the announcement as the supervisor prints it",
+                ServerEnvironment.parseReservedApplyCore("MG_Remote server: apply core reserved for dialed-in "
+                        + "shared-segment clients: 0x40 (auto: the lowest of the prime cores, the rest left to the "
+                        + "dialed-in shared-segment client)"), 0x40L);
+        expect("none reserved is 0, not absent",
+                ServerEnvironment.parseReservedApplyCore("MG_Remote server: apply core reserved for dialed-in "
+                        + "shared-segment clients: 0x0 (auto: unpinned - no asymmetric big/prime topology to split)"), 0L);
+        expect("a 64-bit mask", ServerEnvironment.parseReservedApplyCore(
+                "MG_Remote server: apply core reserved for dialed-in shared-segment clients: 0x8000000000000000 (x)"),
+                Long.MIN_VALUE);
+        expect("any other supervisor line is not the announcement",
+                ServerEnvironment.parseReservedApplyCore("MG_Remote server: pid=12 listening on @x"), -1L);
+        expect("a truncated announcement is not one",
+                ServerEnvironment.parseReservedApplyCore("MG_Remote server: apply core reserved for dialed-in "
+                        + "shared-segment clients: 0x"), -1L);
 
         if (failures != 0) {
             System.err.println("ServerEnvironmentTest: " + failures + " failure(s)");

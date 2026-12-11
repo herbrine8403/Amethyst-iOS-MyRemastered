@@ -10,7 +10,7 @@
 
 Reads the four hand-maintained sources of truth
 
-    MobileGL/MG_Pipe/PipeCalls.def      the call catalogue
+    MobileGL/MG_Pipe/PipeCalls.def      the call catalog
     MobileGL/MG_Pipe/PipeFields.def     per-payload field lists for the verify comparator
     MobileGL/MG_Pipe/Coverage.def       accessor -> call mapping for the read inventory,
                                         and the sticky-field list
@@ -23,16 +23,16 @@ plus the vendored copy of the backend read inventory
 
 and writes MobileGL/MG_Pipe/generated/*.inc. The outputs are COMMITTED; CI regenerates
 them and fails on a diff, which is what keeps the seven generators from drifting apart
-from the catalogue (they all consume the same .def).
+from the catalog (they all consume the same .def).
 
     python3 scripts/gen_pipe.py              # write the generated files, print the summary
     python3 scripts/gen_pipe.py --check      # fail if regenerating would change anything
     python3 scripts/gen_pipe.py --self-test  # the negative controls: each gate below must trip
 
-Both modes refuse a catalogue whose call payload has no field list in PipeFields.def: a
+Both modes refuse a catalog whose call payload has no field list in PipeFields.def: a
 payload the G4 comparator cannot see is a payload MOBILEGL_PIPE_VERIFY is blind to. Both
 also refuse a field list that does not name every data member of its struct (or names one
-that is not a member), and a backend accessor read through MGB_CTX-> / pGLContext-> that
+that is not a member), and a backend accessor read through gPipeInputs-> / pGLContext-> that
 has no Coverage.def row (P1 brief D8, D12).
 """
 
@@ -45,7 +45,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PIPE_DIR = os.path.join(REPO_ROOT, "MobileGL", "MG_Pipe")
 GENERATED_DIR = os.path.join(PIPE_DIR, "generated")
 INVENTORY = os.path.join(REPO_ROOT, "scripts", "data", "backend_read_inventory.md")
-FUNCTION_TABLE_HEADER = os.path.join(REPO_ROOT, "MobileGL", "MG_Backend", "BackendObject.h")
+FUNCTION_TABLE_HEADER = os.path.join(REPO_ROOT, "MobileGL", "MG_Backend", "BackendFunctions.h")
 
 GENERATED_BANNER = """// MobileGL - MobileGL/MG_Pipe/generated/{name}
 // Copyright (c) 2025-2026 MobileGL-Dev
@@ -97,6 +97,9 @@ PIPELINE_STATE_MEMBERS = [
     "TextureCubeMapSeamlessEnabled",
     "SampleCoverageValue",
     "SampleCoverageInvert",
+    "ShadingRate",
+    "ShadingRateCombinerOp0",
+    "ShadingRateCombinerOp1",
     "SampleMaskValue",
     "MinSampleShadingValue",
     "StencilStates",
@@ -223,12 +226,13 @@ def parse_calls():
 MEMCMP_FALLBACK_TYPES = set()
 
 # Where the structs named in PipeFields.def are declared: the payload header, the value
-# header, the host-span header and - for DynamicBackendParameters, the caps block - the
-# backend object header.
+# header, the host-span header, the backend capability header (DynamicBackendParameters, the
+# caps block) and the backend function table header.
 FIELD_LIST_STRUCT_HEADERS = [
     os.path.join(PIPE_DIR, "MGPipeTypes.h"),
     os.path.join(PIPE_DIR, "MGPipeValueTypes.h"),
     os.path.join(PIPE_DIR, "MGPipeHostSpan.h"),
+    os.path.join(REPO_ROOT, "MobileGL", "BackendCaps.h"),
     FUNCTION_TABLE_HEADER,
 ]
 BACKEND_DIR = os.path.join(REPO_ROOT, "MobileGL", "MG_Backend")
@@ -463,30 +467,22 @@ def check_field_lists_cover_struct_members(field_lists, payloads, header_texts=N
         sys.exit("PipeFields.def does not cover its structs:\n  " + "\n  ".join(problems))
 
 
-ACCESSOR_READ_RE = re.compile(r"\b(?:MGB_CTX|pGLContext)\s*->\s*(\w+)")
+ACCESSOR_READ_RE = re.compile(r"\b(?:gPipeInputs\.|pGLContext)\s*->\s*(\w+)")
 
 
-# The scanner's NAMED exemptions: accessors a backend reads through MGB_CTX-> / pGLContext->
+# The scanner's NAMED exemptions: accessors a backend reads through gPipeInputs-> / pGLContext->
 # that are NOT PipeInputs fields and never will be, each with the reason written down. A name
 # here is a DEBT ENTRY, not a silence: it exists so the gate can tell "scoped, named, phased"
 # from "forgot the row".
 #
-# P5c (the tx/ev/hd merge): the G6 frontend-keyed registry's framebuffer arm - two probes a
-# backend makes inside MGPipeFrontendKeyedRegistryScope (CONTRACT-P5C.md section 3.1's second
-# named exemption: the registry probes ride the scope, an unwrapped probe still aborts, and
-# the scope retires with the twin tables at P3b/P4b). They are object-registry lookups, not
-# PipeInputs state reads, so no Coverage.def row can ever describe them - a row there is a
-# field in the fill table, and these have no storage to fill.
-SCAN_EXEMPT_ACCESSORS = {
-    "GetFramebufferObject": "P5c G6 registry probe (the default framebuffer's object), inside "
-                          "MGPipeFrontendKeyedRegistryScope; retires with the twin tables (P3b/P4b)",
-    "FindFramebufferObjectByLifetimeId": "P5c G6 registry probe, inside "
-                          "MGPipeFrontendKeyedRegistryScope; retires with the twin tables (P3b/P4b)",
-}
+# P13: the last two (the G6 frontend-keyed registry's framebuffer probes, GetFramebufferObject and
+# FindFramebufferObjectByLifetimeId) went with the frontend-keyed registry itself; no backend
+# reads them any more.
+SCAN_EXEMPT_ACCESSORS = {}
 
 
 def scan_live_accessors(accessors, backend_dir=None, verbose=True):
-    """Every accessor a backend reads through MGB_CTX-> or pGLContext-> (comments and
+    """Every accessor a backend reads through gPipeInputs-> or pGLContext-> (comments and
     strings masked) must have a Coverage.def row - a read without a row is a PipeInputs
     field that does not exist. Rows no backend reads are printed, not refused (the dead
     GetBoundTransformFeedbackName row is deliberate). Returns the set of names read."""
@@ -577,7 +573,7 @@ def parse_wait_classes():
     this list is what the generated kMGPipeWaitClasses[] table spells into C++, and a copy
     here would go stale in exactly the case that matters. kWaitClassCount is the terminator and
     is NOT a class a row may carry - a row that named it would generate a table entry the
-    lookup uses to mean 'this opcode never came from the catalogue'."""
+    lookup uses to mean 'this opcode never came from the catalog'."""
     text = read(os.path.join(PIPE_DIR, "MGPipe.h"))
     body = WAIT_ENUM_RE.search(text)
     if not body:
@@ -601,7 +597,7 @@ def check_wait_classes_are_known(calls):
     compile error in one consumer.
 
       1. The token must be an MGPipeWaitClass enumerator, and never the kWaitClassCount
-         terminator, which the generated lookup uses for "not from this catalogue".
+         terminator, which the generated lookup uses for "not from this catalog".
       2. kReplySlot and kWaitReply must agree, BOTH WAYS. A reply-slot row that did not wait
          would be a waiter that hangs - the client would run on and read a slot nobody had
          posted into yet; a waiting row with no slot would block on an answer nobody posts.
@@ -694,7 +690,7 @@ def banner(name, title, sources):
 
 def gen_wire_layout(calls, payloads):
     """Compiler-evaluated wire layout, including same-width member reorders."""
-    out = [banner("PipeWireLayout.inc", "P6.5: wire layout and ordered catalogue.",
+    out = [banner("PipeWireLayout.inc", "P6.5: wire layout and ordered catalog.",
                   "PipeFields.def and PipeCalls.def")]
     out += ["struct WireLayoutMember { const char* Name; Uint64 Offset; Uint64 Size; };",
             "inline constexpr WireLayoutMember kMGPipeWireLayoutMembers[] = {"]
@@ -739,12 +735,12 @@ def gen_tables(calls):
     out.append("// A table that is not exactly its call count of function pointers has grown a")
     out.append("// member that no generator knows about.")
     out.append("static_assert(sizeof(MGPipeScreen) == kMGPipeScreenCallCount * sizeof(void (*)()),")
-    out.append("              \"MGPipeScreen is not exactly its catalogue's function pointers\");")
+    out.append("              \"MGPipeScreen is not exactly its catalog's function pointers\");")
     out.append("static_assert(sizeof(MGPipeContext) == kMGPipeContextCallCount * sizeof(void (*)()),")
-    out.append("              \"MGPipeContext is not exactly its catalogue's function pointers\");")
+    out.append("              \"MGPipeContext is not exactly its catalog's function pointers\");")
     out.append("static_assert(kMGPipeScreenCallCount + kMGPipeContextCallCount == kMGPipeCallCount);")
     out.append("static_assert(kMGPipeCallCount == MGP_CALL_LIST_DOCUMENTED_COUNT,")
-    out.append("              \"the catalogue and its documented count disagree\");")
+    out.append("              \"the catalog and its documented count disagree\");")
     return "\n".join(out) + "\n"
 
 
@@ -764,7 +760,7 @@ def gen_thunks(calls):
     return "\n".join(out)
 
 
-def gen_wire(calls, residual_fields=None):
+def gen_wire(calls):
     out = [banner("PipeWire.inc", "G3: wire records, size assertions and the applier's bounds gate.",
                   "PipeCalls.def")]
     out.append("""// Every record is a fixed header plus its payload, padded to the stream's 8-byte
@@ -837,8 +833,8 @@ enum class MGPWireOp : Uint16 {
 // GetCaps and CreateSamplerState came to carry an MGPBlobRef member with no kHasBlob on
 // their line at all - nothing compared the two, because nothing had both in one place.
 //
-// Index 0 is MGPWireOp::kInvalid and is kNone: the catalogue is 1-based, and an encoder
-// that reads flags for an opcode it never got from the catalogue must see the empty set
+// Index 0 is MGPWireOp::kInvalid and is kNone: the catalog is 1-based, and an encoder
+// that reads flags for an opcode it never got from the catalog must see the empty set
 // rather than another call's flags.
 //
 // kHasBlob here means EXACTLY "the payload owns an MGPBlobRef member". Three calls carry
@@ -857,7 +853,7 @@ enum class MGPWireOp : Uint16 {
     out.append("              \"the flags table and the opcode space disagree\");")
     out.append("""
 // The only supported read of the table. Out-of-range is kNone rather than undefined
-// behaviour, because the one caller that can pass a bad opcode is a decoder holding bytes
+// behavior, because the one caller that can pass a bad opcode is a decoder holding bytes
 // off a stream, and it must reach its own Fatal{ProtocolCorruption} rather than read past
 // the array on the way there.
 inline constexpr Uint32 MGPipeCallFlagsFor(MGPWireOp op) {
@@ -866,7 +862,7 @@ inline constexpr Uint32 MGPipeCallFlagsFor(MGPWireOp op) {
                                                            : static_cast<Uint32>(kNone);
 }
 
-// The catalogue class of every opcode, indexed the same way; index 0 is kCallClassCount,
+// The catalog class of every opcode, indexed the same way; index 0 is kCallClassCount,
 // never a real class, for the flags table's reason.
 inline constexpr Uint8 kMGPipeCallClasses[static_cast<SizeT>(MGPWireOp::kOpCount)] = {
     /*  0                         */ static_cast<Uint8>(kCallClassCount),
@@ -885,9 +881,9 @@ inline constexpr MGPipeCallClass MGPipeCallClassFor(MGPWireOp op) {
                    : kCallClassCount;
 }
 
-// P5e (MG_Remote/CONTRACT-P5E.md 2.2): THE WAIT CLASS OF EVERY OPCODE, indexed the same way.
+// P5e (2.2): THE WAIT CLASS OF EVERY OPCODE, indexed the same way.
 // Index 0 is kWaitClassCount - never a real class - for the flags table's reason: the one
-// caller that can pass an opcode this catalogue never produced is a decoder holding bytes off
+// caller that can pass an opcode this catalog never produced is a decoder holding bytes off
 // a stream, and it must reach its own Fatal{ProtocolCorruption} rather than a wait decision.
 //
 // This is the STATIC HALF of MGPipeBarriered(op, payload, applierState), the predicate the emit
@@ -912,7 +908,7 @@ inline constexpr MGPipeWaitClass MGPipeWaitClassFor(MGPWireOp op) {
 }
 
 // THE COLUMN'S OWN INVARIANT, stated in C++ as well as in the generator: a reply-slot row
-// waits for its reply and a waiting row owns a slot. gen_pipe.py refuses a catalogue where the
+// waits for its reply and a waiting row owns a slot. gen_pipe.py refuses a catalog where the
 // two disagree, and this is the same statement where a reader of the generated table will look
 // for it - a kReplySlot row that did not wait would run on and read a slot nobody had posted
 // into, and a kWaitReply row with no slot would block on an answer nobody posts.
@@ -927,7 +923,7 @@ static_assert(MGPipeWaitClassFor(MGPWireOp::ApplierReset) == kWaitApplied,
 static_assert(MGPipeWaitClassFor(MGPWireOp::ReadPixels) == kWaitReply,
               "a readback's answer is not derivable (R-5)");
 
-// Spot checks the generator states about its own output, so that a catalogue edit that
+// Spot checks the generator states about its own output, so that a catalog edit that
 // silently drops a flag is a build break here and not a wrong decode six packages away.
 static_assert(MGPipeCallFlagsFor(MGPWireOp::kInvalid) == static_cast<Uint32>(kNone),
               "opcode 0 is not a call and carries no flags");
@@ -1015,9 +1011,9 @@ inline MGPipeWireRecordApplyFn gMGPipeWireRecordApply = nullptr;
 // record's own count fields and require it to EQUAL MGPWireRecHeader::Size - belongs to the
 // decoder, which has the payload (MG_Remote/Wire's MGPipeWireRecordLayout, P5 w1).
 //
-// The switch and the opcode enum come from the same list, so a call added to the catalogue
+// The switch and the opcode enum come from the same list, so a call added to the catalog
 // cannot be forgotten here; the default arm is for the opcode that never came from this
-// catalogue at all - a byte off a corrupt stream - and it is fatal for the same reason the
+// catalog at all - a byte off a corrupt stream - and it is fatal for the same reason the
 // bounds check is.
 //
 // With no decoder installed - every monolith build, and a split build before
@@ -1045,25 +1041,6 @@ inline Bool MGPipeApplyWireRecord(MGPWireOp op, const void* record, Uint64 size,
 }
 
 #undef MGP_WIRE_CHECK_BOUNDS""")
-    # The migration carrier's layout, asserted MEMBER BY MEMBER and not only by sizeof
-    # (plan 6.3): a heterogeneous POD is where padding differs across ABIs, and the monolith
-    # verify harness is blind to it because both sides are the same translation unit. The
-    # first member is pinned at 0 and the rest are pinned to ascend, which is the strongest
-    # statement a generator that cannot see the layout can make; sizeof plus
-    # MGL_RESIDUAL_BLOCK_SIZE pins the rest, and the ratchet only ever goes DOWN.
-    if residual_fields:
-        out.append("")
-        out.append("// The ResidualValueBlock layout, from PipeFields.def's")
-        out.append("// MGP_FIELDS_ResidualValueBlock. Retiring a field without lowering")
-        out.append("// MGL_RESIDUAL_BLOCK_SIZE is a build break, which is the point.")
-        out.append("static_assert(offsetof(ResidualValueBlock, %s) == 0," % residual_fields[0])
-        out.append("              \"the residual block's first member must sit at offset 0\");")
-        for previous, member in zip(residual_fields, residual_fields[1:]):
-            out.append("static_assert(offsetof(ResidualValueBlock, %s) >" % member)
-            out.append("                  offsetof(ResidualValueBlock, %s)," % previous)
-            out.append("              \"the residual block's members must stay in declaration order\");")
-        out.append("static_assert(sizeof(ResidualValueBlock) == MGL_RESIDUAL_BLOCK_SIZE,")
-        out.append("              \"the residual ratchet only ever goes down\");")
     return "\n".join(out) + "\n"
 
 
@@ -1367,7 +1344,7 @@ def gen_fill_points(accessors, sticky, verbs, classes, fields):
     words = max(2, (len(accessors) + 63) // 64)
     sticky_names = [name for name, _ in sticky]
     out = [banner("PipeFillPoints.inc", "G5b: the verb enum, the verb classes and their may-read field masks.",
-                  "FillPoints.def, Coverage.def and MG_Backend/BackendObject.h")]
+                  "FillPoints.def, Coverage.def and MG_Backend/BackendFunctions.h")]
     out.append("""// One verb per function-pointer member of MG_Backend::GLFunctionsTable, in declaration
 // order, so the enum IS the table's member list. MG_Impl spells MGP_FILL(Verb) before every
 // call through the table; MGPipeFillForVerb fills exactly the fields of the verb's class
@@ -1684,7 +1661,7 @@ def self_test(accessors):
     # The positive control: the canned struct's exact list passes, and the parser sees the
     # padding member as padding and the function as not a member.
     check_field_lists_cover_struct_members({"Canned": ["A", "B", "C"]}, ["Canned"], [canned_struct])
-    # ... and the real catalogue's real flags and wait classes pass the same gates.
+    # ... and the real catalog's real flags and wait classes pass the same gates.
     check_call_flags_are_known(calls_for_control)
     check_wait_classes_are_known(calls_for_control)
     if trips == 0:
@@ -1724,7 +1701,7 @@ def main():
     write(os.path.join(GENERATED_DIR, "PipeTables.inc"), gen_tables(calls), args.check, changed)
     write(os.path.join(GENERATED_DIR, "PipeThunks.inc"), gen_thunks(calls), args.check, changed)
     write(os.path.join(GENERATED_DIR, "PipeWire.inc"),
-          gen_wire(calls, parse_field_lists().get("ResidualValueBlock")), args.check, changed)
+          gen_wire(calls), args.check, changed)
     write(os.path.join(GENERATED_DIR, "PipeWireLayout.inc"), gen_wire_layout(calls, payloads), args.check, changed)
     write(os.path.join(GENERATED_DIR, "PipeVerify.inc"), gen_verify(payloads), args.check, changed)
     write(os.path.join(GENERATED_DIR, "PipeFilled.inc"), gen_filled(accessors, calls, sticky, emitted),

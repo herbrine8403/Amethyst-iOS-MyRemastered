@@ -1,11 +1,19 @@
+# MobileGL - MobileGL/MG_Test/Pipe/CMakeLists.txt
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Licensed under the GNU Lesser General Public License v3.0:
+#   https://www.gnu.org/licenses/gpl-3.0.txt
+#   https://www.gnu.org/licenses/lgpl-3.0.txt
+# SPDX-License-Identifier: LGPL-3.0-only
+# End of Source File Header
+
 cmake_minimum_required(VERSION 3.14)
 
 add_executable(
-        PipeCatalogueTest
-        PipeCatalogueTest.cpp
+        PipeCatalogTest
+        PipeCatalogTest.cpp
 )
 
-target_include_directories(PipeCatalogueTest PRIVATE
+target_include_directories(PipeCatalogTest PRIVATE
         ${MGL_ROOT}/include
         ${MGL_ROOT}/MobileGL
         ${MGL_ROOT}/MobileGL/MG_Pipe
@@ -15,19 +23,25 @@ target_include_directories(PipeCatalogueTest PRIVATE
 )
 
 target_link_libraries(
-        PipeCatalogueTest PRIVATE
-        GTest::gtest_main
+        PipeCatalogTest PRIVATE
+        MobileGLTestMain
         ${LINK_LIBRARIES}
 )
 
 if (MSVC)
-        target_compile_options(PipeCatalogueTest PRIVATE /Zc:preprocessor)
+        target_compile_options(PipeCatalogTest PRIVATE /Zc:preprocessor)
 endif()
+
+# P13 W5: the record arm's fail / latch seam, in both library shapes (with and without MG_Remote).
+add_executable(RecordFailSeamTest RecordFailSeamTest.cpp)
+target_include_directories(RecordFailSeamTest PRIVATE ${MGL_ROOT}/include ${MGL_ROOT}/MobileGL)
+target_link_libraries(RecordFailSeamTest PRIVATE MobileGLTestMain ${LINK_LIBRARIES})
+gtest_discover_tests(RecordFailSeamTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
 
 # P7 B4 aggregate-wait regression control shares the production selector; no device is needed.
 add_executable(MagmaAggregateWaitTest MagmaAggregateWaitTest.cpp)
 target_include_directories(MagmaAggregateWaitTest PRIVATE ${MGL_ROOT}/include ${MGL_ROOT}/MobileGL)
-target_link_libraries(MagmaAggregateWaitTest PRIVATE GTest::gtest_main ${LINK_LIBRARIES})
+target_link_libraries(MagmaAggregateWaitTest PRIVATE MobileGLTestMain ${LINK_LIBRARIES})
 gtest_discover_tests(MagmaAggregateWaitTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
 
 # The P1 poison and verify shapes at the block level: a fake GLContext, the real filler and
@@ -81,7 +95,7 @@ foreach(pipeTest TrackerTest SlotAllocatorTest CsoCacheTest)
         )
 
         target_link_libraries(${pipeTest} PRIVATE
-                GTest::gtest_main
+                MobileGLTestMain
                 ${LINK_LIBRARIES}
         )
 
@@ -133,7 +147,7 @@ target_include_directories(MagmaPipeIdentityTest PRIVATE
 )
 
 target_link_libraries(MagmaPipeIdentityTest PRIVATE
-        GTest::gtest_main
+        MobileGLTestMain
         ${LINK_LIBRARIES}
 )
 
@@ -163,7 +177,7 @@ endif()
 foreach(pipeTest ResourceEmitTest VertexInputEmitTest
                  FramebufferEmitTest TextureEmitTest SamplerEmitTest ImageEmitTest
                  ProgramEmitTest CompositeResolverTest
-                 ShaderBufferEmitTest)
+                 ShaderBufferEmitTest RecorderGoldenTest)
         add_executable(${pipeTest} ${pipeTest}.cpp)
 
         target_include_directories(${pipeTest} PRIVATE
@@ -184,6 +198,11 @@ foreach(pipeTest ResourceEmitTest VertexInputEmitTest
                 target_compile_options(${pipeTest} PRIVATE /Zc:preprocessor)
         endif()
 endforeach()
+
+# P13 W8: the recorder goldens live beside the source, so a regeneration
+# (MOBILEGL_RECORDER_GOLDEN_WRITE=1) writes the checked-in files.
+target_compile_definitions(RecorderGoldenTest PRIVATE
+        MGL_RECORDER_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/goldens/recorder")
 
 # P5 package p1: table 2 (PipeInputs field ownership) at runtime. Registered in EVERY
 # configuration rather than behind `if (MOBILEGL_BUILD_DISAGGREGATED)` like the Wire suite,
@@ -218,23 +237,26 @@ if (MSVC)
 endif()
 
 include(GoogleTest)
-gtest_discover_tests(PipeCatalogueTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
+gtest_discover_tests(PipeCatalogTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
 # This source scanner must inspect the configured checkout, including in out-of-tree builds.
 # Apply the override after GoogleTest's deferred discovery, and only to this one test.
-file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/PipeCatalogueSourceRoot.cmake" CONTENT
-"if(\"PipeCatalogue.FrontendNeverTakesAnApplierAddress\" IN_LIST PipeCatalogueTest_TESTS)
-    set_tests_properties(PipeCatalogue.FrontendNeverTakesAnApplierAddress PROPERTIES
+# CTestTestfile scripts run with no policy settings, so IN_LIST (CMP0057) is not available here
+# on CMake 3.x: use list(FIND) instead.
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/PipeCatalogSourceRoot.cmake" CONTENT
+"list(FIND PipeCatalogTest_TESTS \"PipeCatalog.FrontendNeverTakesAnApplierAddress\" _mglSourceRootTest)
+if(NOT _mglSourceRootTest EQUAL -1)
+    set_tests_properties(PipeCatalog.FrontendNeverTakesAnApplierAddress PROPERTIES
         WORKING_DIRECTORY [==[${MGL_ROOT}]==])
 endif()
 ")
 set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
-    "${CMAKE_CURRENT_BINARY_DIR}/PipeCatalogueSourceRoot.cmake")
+    "${CMAKE_CURRENT_BINARY_DIR}/PipeCatalogSourceRoot.cmake")
 
 gtest_discover_tests(FieldOwnershipTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
 foreach(pipeTest ResourceEmitTest VertexInputEmitTest
                  FramebufferEmitTest TextureEmitTest SamplerEmitTest ImageEmitTest
                  ProgramEmitTest CompositeResolverTest
-                 ShaderBufferEmitTest)
+                 ShaderBufferEmitTest RecorderGoldenTest)
         gtest_discover_tests(${pipeTest} DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)
 endforeach()
 gtest_discover_tests(MagmaPipeIdentityTest DISCOVERY_TIMEOUT 30 PROPERTIES LABELS unit)

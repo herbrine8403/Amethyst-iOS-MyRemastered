@@ -6,25 +6,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
-// P5 package w1: the G3 record codec.
+// The record codec: one call in, bytes out; bytes in, one MGPipeApply* call out. This file owns no
+// semantics: every decoder arm ends in an existing MGPipeApply* function or in the verb sink.
 //
-// ONE CALL IN, BYTES OUT; BYTES IN, ONE MGPipeApply* CALL OUT. This file owns NO semantics -
-// MG_Pipe/PipeApply.cpp is not edited by this package and every decoder arm ends in an
-// existing free function or in the verb sink v1 installs. An arm that "handles" a record
-// itself rather than delegating is a review failure (R-4's rule, one level down).
-//
-// THE THING THAT MOST NEARLY WENT WRONG, WRITTEN AT THE TOP BECAUSE IT IS INVISIBLE:
-// MGPWireRecHeader::Flags and Transport::RingRecordHeader::flags ARE THE SAME 16-BIT FIELD,
-// and the two flag spaces COLLIDE. MGPipeCallFlags::kVarTail is 1<<2 and
-// RingRecordFlags::kRecPad is 1<<2, so an encoder that stamped MGPipeCallFlagsFor(op) into
-// the header - which the generated comment ("MGPipeCallFlags of the call") invites - would
-// make RingConsumer::Pop skip every one of the nine kVarTail records as a WRAP FILLER.
-// Silently, with no checksum anywhere on this ring. MGPipeCallFlags::kHostSpan (1<<3) lands
-// on kRecBorrowSlot the same way and would retire those slots on the GPU timeline instead of
-// on apply. So: THE HEADER CARRIES RING FRAMING FLAGS, and the call's own flags are read from
-// the opcode through MGPipeCallFlagsFor (R-13.4), which is why that table was generated in the
-// first place. The static_asserts below pin the collision so it cannot be re-introduced by
-// someone who reads the comment and not this file.
+// MGPWireRecHeader::Flags and Transport::RingRecordHeader::flags are the same 16-bit field, and the
+// call-flag and ring-flag spaces collide (kVarTail == kRecPad, kHostSpan == kRecBorrowSlot,
+// kReplySlot == kRecVarTail). The header carries ring framing flags only; a call's own flags come
+// from the opcode through MGPipeCallFlagsFor. Stamping call flags would make RingConsumer::Pop skip
+// kVarTail records as wrap fillers. The static_asserts below pin the collision.
 
 #include <MG_Remote/Transport/LinkMetrics.h>
 #include "PipeWireCodec.h"
@@ -35,7 +24,8 @@
 #include <MG_Pipe/PipeApply.h>
 // R-6's tier gate, and the ONE spelling of it (b1's file, unchanged by this package): the
 // MapPersistent arm below asks it the same question MGPipeApplyMapPersistent asks.
-#include <MG_Remote/Client/PersistentMapTracker.h>
+#include <MG_State/GLState/BufferState/PersistentMapTracker.h>
+#include <MG_Remote/Client/AdoptTierChoice.h>
 #include <MG_Remote/Protocol/generated/protocol_generated.h>
 #include <MG_State/GLState/ProgramState/ProgramArtifactsCodec.h>
 #include <MG_Util/Debug/Log.h>
@@ -78,24 +68,18 @@ namespace MobileGL::MG_Remote::Wire {
     // enums - every bit, the exact overlap mask, and the completeness of the translation - and
     // a new enumerator on either side breaks the build rather than being dropped in silence.
     namespace FlagSpace {
-        constexpr Uint16 kCallAll = static_cast<Uint16>(MG_Pipe::kNeedsAck) |
-                                    static_cast<Uint16>(MG_Pipe::kHasBlob) |
-                                    static_cast<Uint16>(MG_Pipe::kVarTail) |
-                                    static_cast<Uint16>(MG_Pipe::kHostSpan) |
-                                    static_cast<Uint16>(MG_Pipe::kReplySlot) |
-                                    static_cast<Uint16>(MG_Pipe::kOptional);
-        constexpr Uint16 kRingAll = static_cast<Uint16>(Transport::kRecNeedsAck) |
-                                    static_cast<Uint16>(Transport::kRecHasBlob) |
-                                    static_cast<Uint16>(Transport::kRecPad) |
-                                    static_cast<Uint16>(Transport::kRecBorrowSlot) |
-                                    static_cast<Uint16>(Transport::kRecVarTail);
+        constexpr Uint16 kCallAll = static_cast<Uint16>(MG_Pipe::kNeedsAck) | static_cast<Uint16>(MG_Pipe::kHasBlob) |
+                                    static_cast<Uint16>(MG_Pipe::kVarTail) | static_cast<Uint16>(MG_Pipe::kHostSpan) |
+                                    static_cast<Uint16>(MG_Pipe::kReplySlot) | static_cast<Uint16>(MG_Pipe::kOptional);
+        constexpr Uint16 kRingAll =
+            static_cast<Uint16>(Transport::kRecNeedsAck) | static_cast<Uint16>(Transport::kRecHasBlob) |
+            static_cast<Uint16>(Transport::kRecPad) | static_cast<Uint16>(Transport::kRecBorrowSlot) |
+            static_cast<Uint16>(Transport::kRecVarTail) | static_cast<Uint16>(Transport::kRecNoReply);
         // The three call flags the encoder TRANSLATES, and the three it deliberately drops
         // because MGPipeCallFlagsFor(op) recovers them from the opcode.
         constexpr Uint16 kTranslated = static_cast<Uint16>(MG_Pipe::kNeedsAck) |
-                                       static_cast<Uint16>(MG_Pipe::kHasBlob) |
-                                       static_cast<Uint16>(MG_Pipe::kVarTail);
-        constexpr Uint16 kDropped = static_cast<Uint16>(MG_Pipe::kHostSpan) |
-                                    static_cast<Uint16>(MG_Pipe::kReplySlot) |
+                                       static_cast<Uint16>(MG_Pipe::kHasBlob) | static_cast<Uint16>(MG_Pipe::kVarTail);
+        constexpr Uint16 kDropped = static_cast<Uint16>(MG_Pipe::kHostSpan) | static_cast<Uint16>(MG_Pipe::kReplySlot) |
                                     static_cast<Uint16>(MG_Pipe::kOptional);
     } // namespace FlagSpace
 
@@ -103,7 +87,7 @@ namespace MobileGL::MG_Remote::Wire {
                   "MGPipeCallFlags gained or lost an enumerator; re-derive the translation in "
                   "EncodeRecord and extend the overlap assertions below before assuming the "
                   "new bit is safe to drop");
-    static_assert(FlagSpace::kRingAll == 0x1Fu,
+    static_assert(FlagSpace::kRingAll == 0x3Fu,
                   "RingRecordFlags gained or lost an enumerator; the two spaces share one "
                   "16-bit field, so a new ring bit may now alias a call flag");
     static_assert((FlagSpace::kTranslated | FlagSpace::kDropped) == FlagSpace::kCallAll &&
@@ -111,38 +95,42 @@ namespace MobileGL::MG_Remote::Wire {
                   "every MGPipeCallFlags bit must be either translated or deliberately "
                   "dropped; a seventh enumerator that needs a ring bit would otherwise be "
                   "dropped in silence");
-    // FIVE OF THE SIX CALL-FLAG BITS ALIAS A RING BIT. Only kOptional (1<<5) is free, and it
-    // is free by luck rather than by design - RingRecordFlags simply has not reached 1<<5 yet.
+    // ALL SIX CALL-FLAG BITS NOW ALIAS A RING BIT. The sixth, kOptional, was free "by luck
+    // rather than by design" (RingRecordFlags had not reached 1<<5) until P12 gave bit 5 a
+    // meaning of its own, kRecNoReply. The alias is harmless for the usual reason - kOptional is
+    // in kDropped, so it is never stamped into this field, and kRecNoReply is only ever set by
+    // the encoder's translation - and the named assert below is where that is stated rather than
+    // assumed. What it costs is the WARNING this comment used to carry: there is no spare bit
+    // left, so the next call flag or ring flag needs a wider field, not another enumerator.
     static_assert((FlagSpace::kCallAll & FlagSpace::kRingAll) == FlagSpace::kRingAll,
                   "the overlap between the two flag spaces moved");
     // Named individually so a failure says WHICH pair, and so the three that actually bite are
     // impossible to overlook while reading.
-    static_assert(static_cast<Uint16>(MG_Pipe::kNeedsAck) ==
-                      static_cast<Uint16>(Transport::kRecNeedsAck),
+    static_assert(static_cast<Uint16>(MG_Pipe::kNeedsAck) == static_cast<Uint16>(Transport::kRecNeedsAck),
                   "kNeedsAck == kRecNeedsAck (harmless: the meanings agree)");
-    static_assert(static_cast<Uint16>(MG_Pipe::kHasBlob) ==
-                      static_cast<Uint16>(Transport::kRecHasBlob),
+    static_assert(static_cast<Uint16>(MG_Pipe::kHasBlob) == static_cast<Uint16>(Transport::kRecHasBlob),
                   "kHasBlob == kRecHasBlob (harmless: the meanings agree)");
-    static_assert(static_cast<Uint16>(MG_Pipe::kVarTail) ==
-                      static_cast<Uint16>(Transport::kRecPad),
+    static_assert(static_cast<Uint16>(MG_Pipe::kVarTail) == static_cast<Uint16>(Transport::kRecPad),
                   "kVarTail == kRecPad - THE DANGEROUS ONE. Stamping MGPipeCallFlags into the "
                   "header would make RingConsumer::Pop discard all nine kVarTail opcodes as "
                   "wrap fillers. The encoder must translate, never stamp; if this ever stops "
                   "being true, keep translating anyway - two flag spaces in one field is the "
                   "hazard, not this particular overlap");
-    static_assert(static_cast<Uint16>(MG_Pipe::kHostSpan) ==
-                      static_cast<Uint16>(Transport::kRecBorrowSlot),
+    static_assert(static_cast<Uint16>(MG_Pipe::kHostSpan) == static_cast<Uint16>(Transport::kRecBorrowSlot),
                   "kHostSpan == kRecBorrowSlot - a stamped host-span record would look like a "
                   "slot borrowed into the GPU timeline and retire on completedFrameSerial");
-    static_assert(static_cast<Uint16>(MG_Pipe::kReplySlot) ==
-                      static_cast<Uint16>(Transport::kRecVarTail),
+    static_assert(static_cast<Uint16>(MG_Pipe::kReplySlot) == static_cast<Uint16>(Transport::kRecVarTail),
                   "kReplySlot == kRecVarTail - live in the REVERSE direction: the encoder "
                   "stamps kRecVarTail on nine opcodes, and a reader who believes "
                   "PipeWire.inc's 'MGPipeCallFlags of the call' comment reads those nine as "
                   "kReplySlot");
-    static_assert((static_cast<Uint16>(MG_Pipe::kOptional) & FlagSpace::kRingAll) == 0,
-                  "kOptional is the one call flag with no ring alias, and only because "
-                  "RingRecordFlags has not reached 1<<5");
+    static_assert(static_cast<Uint16>(MG_Pipe::kOptional) == static_cast<Uint16>(Transport::kRecNoReply),
+                  "kOptional == kRecNoReply - the alias P12 created. Harmless because kOptional "
+                  "is in kDropped (never stamped) and kRecNoReply is only ever set by the "
+                  "encoder: a reader that saw a stamped kOptional would read \"do not answer\" off "
+                  "a flag that means \"this call may be absent from the backend table\". If this "
+                  "pair ever stops being true, keep translating anyway - the hazard is two flag "
+                  "spaces in one field, not this particular overlap");
 
     // ---- and the two headers really are one layout -----------------------------------
     //
@@ -153,142 +141,139 @@ namespace MobileGL::MG_Remote::Wire {
     static_assert(sizeof(MGPWireRecHeader) == sizeof(Transport::RingRecordHeader));
     static_assert(offsetof(MGPWireRecHeader, Op) == offsetof(Transport::RingRecordHeader, kind),
                   "MGPWireRecHeader::Op and RingRecordHeader::kind are the same two bytes");
-    static_assert(offsetof(MGPWireRecHeader, Flags) ==
-                      offsetof(Transport::RingRecordHeader, flags),
+    static_assert(offsetof(MGPWireRecHeader, Flags) == offsetof(Transport::RingRecordHeader, flags),
                   "MGPWireRecHeader::Flags and RingRecordHeader::flags are the same two bytes");
     static_assert(offsetof(MGPWireRecHeader, Size) == offsetof(Transport::RingRecordHeader, size),
                   "MGPWireRecHeader::Size and RingRecordHeader::size are the same four bytes");
 
     // ---------------------------------------------------------------------------------
-    // The catalogue, once. Name and payload type per opcode.
+    // The catalog, once. Name and payload type per opcode.
     // ---------------------------------------------------------------------------------
     //
     // ONE LIST, THREE READERS: the name table (Fatal lines), the payload-size table (the tail
     // arithmetic's base) and the decoder's own completeness assertion. Hand-maintained lists
-    // that say the same thing three times are how a catalogue edit lands in two of them.
+    // that say the same thing three times are how a catalog edit lands in two of them.
     // gen_pipe.py owns PipeCalls.def and PipeWire.inc; this list is held to them by the
     // kOpCount assertion under it, which is the strongest statement a non-generated file can
     // make about a generated enum.
-#define MGPW_FOR_EACH_CALL(X)                                                                  \
-    X(GetCaps, MGPCaps)                                                                        \
-    X(ResourceCreate, MGPResourceDesc)                                                         \
-    X(ResourceRespecify, MGPResourceDesc)                                                      \
-    X(ResourceDestroy, MGPHandleOnly)                                                          \
-    X(MapPersistent, MGPHandleOnly)                                                            \
-    X(UnmapPersistent, MGPHandleOnly)                                                          \
-    X(FenceCreate, MGPHandleOnly)                                                              \
-    X(FenceStatus, MGPHandleOnly)                                                              \
-    X(FenceWait, MGPFenceWait)                                                                 \
-    X(FenceDestroy, MGPHandleOnly)                                                             \
-    X(QueryCreate, MGPQueryDesc)                                                               \
-    X(QueryBegin, MGPQueryDesc)                                                                \
-    X(QueryEnd, MGPQueryDesc)                                                                  \
-    X(QueryAvailable, MGPHandleOnly)                                                           \
-    X(QueryResult, MGPQueryResultRequest)                                                      \
-    X(QueryDestroy, MGPHandleOnly)                                                             \
-    X(CreateRenderState, MGPRenderStateDesc)                                                   \
-    X(BindRenderState, MGPBindRenderState)                                                     \
-    X(DeleteRenderState, MGPHandleOnly)                                                        \
-    X(CreateVertexElements, MGPVertexElements)                                                 \
-    X(BindVertexElements, MGPHandleOnly)                                                       \
-    X(DeleteVertexElements, MGPHandleOnly)                                                     \
-    X(CreateSamplerState, MGPSamplerDesc)                                                      \
-    X(DeleteSamplerState, MGPHandleOnly)                                                       \
-    X(CreateSamplerView, MGPSamplerView)                                                       \
-    X(DeleteSamplerView, MGPHandleOnly)                                                        \
-    X(CreateShaderState, MGPProgramDesc)                                                       \
-    X(BindShaderState, MGPHandleOnly)                                                          \
-    X(DeleteShaderState, MGPHandleOnly)                                                        \
-    X(SetDynamicState, MGPDynamicState)                                                        \
-    X(SetFramebufferState, MGPFramebufferState)                                                \
-    X(SetVertexBuffers, MGPVertexBuffers)                                                      \
-    X(SetIndexBuffer, MGPIndexBuffer)                                                          \
-    X(SetIndirectBuffers, MGPIndirectBuffers)                                                  \
-    X(SetSamplerViews, MGPSamplerViews)                                                        \
-    X(BindSamplerStates, MGPSamplerStates)                                                     \
-    X(SetShaderImages, MGPShaderImages)                                                        \
-    X(SetShaderBuffers, MGPShaderBuffers)                                                      \
-    X(SetStreamOutputTargets, MGPStreamOutputTargets)                                          \
-    X(SetGlobalConstants, MGPGlobalConstants)                                                  \
-    X(SetVertexAttribDefaults, MGPVertexAttribDefaults)                                        \
-    X(SetPixelPackState, MGPPixelPackState)                                                    \
-    X(SetPatchState, MGPPatchState)                                                            \
-    X(SetDrawProgram, MGPHandleOnly)                                                           \
-    X(SetDispatchProgram, MGPHandleOnly)                                                       \
-    X(SetResidualValueState, MGPResidualValueState)                                            \
-    X(SetTextureParams, MGPTextureParams)                                                      \
-    X(ResourceSubData, MGPSubData)                                                             \
-    X(BufferSubDataResident, MGPSubData)                                                       \
-    X(ResourceSubDataComplete, MGPSubDataComplete)                                             \
-    X(ResourceFlushRange, MGPFlushRange)                                                       \
-    X(ResourceReadback, MGPReadback)                                                           \
-    X(ResourceCopyRegion, MGPCopyRegion)                                                       \
-    X(GenerateMipmap, MGPMipPlan)                                                              \
-    X(GetTextureImage, MGPReadbackInfo)                                                        \
-    X(Blit, MGPBlit)                                                                           \
-    X(Clear, MGPClear)                                                                         \
-    X(ReadPixels, MGPReadbackInfo)                                                             \
-    X(DrawVbo, MGPDrawInfo)                                                                    \
-    X(LaunchGrid, MGPGridInfo)                                                                 \
-    X(MemoryBarrier, MGPMemoryBarrier)                                                         \
-    X(BeginStreamOutput, MGPStreamOutputBegin)                                                 \
-    X(EndStreamOutput, MGPXfbAccounting)                                                       \
-    X(PauseStreamOutput, MGPStreamOutputControl)                                               \
-    X(ResumeStreamOutput, MGPStreamOutputControl)                                              \
-    X(Flush, MGPFlush)                                                                         \
-    X(Present, MGPPresent)                                                                     \
-    X(SetSwapInterval, MGPSwapInterval)                                                        \
-    X(QueryTimestamp, MGPTimestampRequest)                                                     \
-    X(QueryCounter, MGPQueryDesc)                                                              \
-    X(FenceWaitServer, MGPFenceWait)                                                           \
-    X(BindShaderImage, MGPImageBind)                                                           \
-    X(PatchParameter, MGPPatchParameter)                                                       \
-    X(BindStreamOutput, MGPStreamOutputBind)                                                   \
-    X(SetStorageBlockBinding, MGPStorageBlockBinding)                                          \
-    X(CopyFramebufferToTexture, MGPCopyFromFramebuffer)                                        \
-    X(ApplierReset, MGPApplierReset)                                                           \
-    X(ObjectDeath, MGPHandleOnly)                                                              \
-    X(SetContextValues, MGPContextValues)                                                      \
-    X(SetProgramBindings, MGPProgramBindings)                                                  \
-    X(DeleteStreamOutput, MGPStreamOutputBind)
+#define MGPW_FOR_EACH_CALL(X)                                                                                          \
+    X(GetCaps, MGPCaps)                                                                                                \
+    X(ResourceCreate, MGPResourceDesc)                                                                                 \
+    X(ResourceRespecify, MGPResourceDesc)                                                                              \
+    X(ResourceDestroy, MGPHandleOnly)                                                                                  \
+    X(MapPersistent, MGPHandleOnly)                                                                                    \
+    X(UnmapPersistent, MGPHandleOnly)                                                                                  \
+    X(FenceCreate, MGPHandleOnly)                                                                                      \
+    X(FenceStatus, MGPHandleOnly)                                                                                      \
+    X(FenceWait, MGPFenceWait)                                                                                         \
+    X(FenceDestroy, MGPHandleOnly)                                                                                     \
+    X(QueryCreate, MGPQueryDesc)                                                                                       \
+    X(QueryBegin, MGPQueryDesc)                                                                                        \
+    X(QueryEnd, MGPQueryDesc)                                                                                          \
+    X(QueryAvailable, MGPHandleOnly)                                                                                   \
+    X(QueryResult, MGPQueryResultRequest)                                                                              \
+    X(QueryDestroy, MGPHandleOnly)                                                                                     \
+    X(CreateRenderState, MGPRenderStateDesc)                                                                           \
+    X(BindRenderState, MGPBindRenderState)                                                                             \
+    X(DeleteRenderState, MGPHandleOnly)                                                                                \
+    X(CreateVertexElements, MGPVertexElements)                                                                         \
+    X(BindVertexElements, MGPHandleOnly)                                                                               \
+    X(DeleteVertexElements, MGPHandleOnly)                                                                             \
+    X(CreateSamplerState, MGPSamplerDesc)                                                                              \
+    X(DeleteSamplerState, MGPHandleOnly)                                                                               \
+    X(CreateSamplerView, MGPSamplerView)                                                                               \
+    X(DeleteSamplerView, MGPHandleOnly)                                                                                \
+    X(CreateShaderState, MGPProgramDesc)                                                                               \
+    X(BindShaderState, MGPHandleOnly)                                                                                  \
+    X(DeleteShaderState, MGPHandleOnly)                                                                                \
+    X(SetDynamicState, MGPDynamicState)                                                                                \
+    X(SetFramebufferState, MGPFramebufferState)                                                                        \
+    X(SetVertexBuffers, MGPVertexBuffers)                                                                              \
+    X(SetIndexBuffer, MGPIndexBuffer)                                                                                  \
+    X(SetIndirectBuffers, MGPIndirectBuffers)                                                                          \
+    X(SetSamplerViews, MGPSamplerViews)                                                                                \
+    X(BindSamplerStates, MGPSamplerStates)                                                                             \
+    X(SetShaderImages, MGPShaderImages)                                                                                \
+    X(SetShaderBuffers, MGPShaderBuffers)                                                                              \
+    X(SetStreamOutputTargets, MGPStreamOutputTargets)                                                                  \
+    X(SetGlobalConstants, MGPGlobalConstants)                                                                          \
+    X(SetVertexAttribDefaults, MGPVertexAttribDefaults)                                                                \
+    X(SetPixelPackState, MGPPixelPackState)                                                                            \
+    X(SetPatchState, MGPPatchState)                                                                                    \
+    X(SetDrawProgram, MGPHandleOnly)                                                                                   \
+    X(SetDispatchProgram, MGPHandleOnly)                                                                               \
+    X(SetResidualValueState, MGPResidualValueState)                                                                    \
+    X(SetTextureParams, MGPTextureParams)                                                                              \
+    X(ResourceSubData, MGPSubData)                                                                                     \
+    X(BufferSubDataResident, MGPSubData)                                                                               \
+    X(ResourceSubDataComplete, MGPSubDataComplete)                                                                     \
+    X(ResourceFlushRange, MGPFlushRange)                                                                               \
+    X(ResourceReadback, MGPReadback)                                                                                   \
+    X(ResourceCopyRegion, MGPCopyRegion)                                                                               \
+    X(GenerateMipmap, MGPMipPlan)                                                                                      \
+    X(GetTextureImage, MGPReadbackInfo)                                                                                \
+    X(Blit, MGPBlit)                                                                                                   \
+    X(Clear, MGPClear)                                                                                                 \
+    X(ReadPixels, MGPReadbackInfo)                                                                                     \
+    X(DrawVbo, MGPDrawInfo)                                                                                            \
+    X(LaunchGrid, MGPGridInfo)                                                                                         \
+    X(MemoryBarrier, MGPMemoryBarrier)                                                                                 \
+    X(BeginStreamOutput, MGPStreamOutputBegin)                                                                         \
+    X(EndStreamOutput, MGPXfbAccounting)                                                                               \
+    X(PauseStreamOutput, MGPStreamOutputControl)                                                                       \
+    X(ResumeStreamOutput, MGPStreamOutputControl)                                                                      \
+    X(Flush, MGPFlush)                                                                                                 \
+    X(Present, MGPPresent)                                                                                             \
+    X(SetSwapInterval, MGPSwapInterval)                                                                                \
+    X(QueryTimestamp, MGPTimestampRequest)                                                                             \
+    X(QueryCounter, MGPQueryDesc)                                                                                      \
+    X(FenceWaitServer, MGPFenceWait)                                                                                   \
+    X(BindShaderImage, MGPImageBind)                                                                                   \
+    X(PatchParameter, MGPPatchParameter)                                                                               \
+    X(BindStreamOutput, MGPStreamOutputBind)                                                                           \
+    X(SetStorageBlockBinding, MGPStorageBlockBinding)                                                                  \
+    X(CopyFramebufferToTexture, MGPCopyFromFramebuffer)                                                                \
+    X(ApplierReset, MGPApplierReset)                                                                                   \
+    X(ObjectDeath, MGPHandleOnly)                                                                                      \
+    X(SetContextValues, MGPContextValues)                                                                              \
+    X(SetProgramBindings, MGPProgramBindings)                                                                          \
+    X(DeleteStreamOutput, MGPStreamOutputBind)                                                                         \
+    X(ReadPixelsToBuffer, MGPReadbackToBuffer)                                                                         \
+    X(GetTextureImageToBuffer, MGPReadbackToBuffer)                                                                    \
+    X(BindContext, MGPBindContext)                                                                                     \
+    X(SharedImage, MGPSharedImageOp)
 
     namespace {
 
-        constexpr Uint64 Align8(Uint64 value) { return (value + 7u) & ~Uint64(7u); }
+        constexpr Uint64 Align8(Uint64 value) {
+            return (value + 7u) & ~Uint64(7u);
+        }
 
 #define MGPW_NAME_ROW(Name, Payload) #Name,
-        constexpr const char* kWireOpNames[] = {
-            "<kInvalid>",
-            MGPW_FOR_EACH_CALL(MGPW_NAME_ROW)
-        };
+        constexpr const char* kWireOpNames[] = {"<kInvalid>", MGPW_FOR_EACH_CALL(MGPW_NAME_ROW)};
 #undef MGPW_NAME_ROW
 
-        // The catalogue grew or shrank. Add the new opcode to MGPW_FOR_EACH_CALL, give it an
+        // The catalog grew or shrank. Add the new opcode to MGPW_FOR_EACH_CALL, give it an
         // arm in ApplyChecked, and decide in CONTRACT-P5.md table 1 whether it carries bytes.
-        static_assert(sizeof(kWireOpNames) / sizeof(kWireOpNames[0]) ==
-                          static_cast<SizeT>(MGPWireOp::kOpCount),
+        static_assert(sizeof(kWireOpNames) / sizeof(kWireOpNames[0]) == static_cast<SizeT>(MGPWireOp::kOpCount),
                       "PipeCalls.def and this file's call list disagree");
 
         // The payload struct's own sizeof, which is what the tail arithmetic starts from.
         // NOT sizeof(MGPWireRec_X) - 8: three payloads are not multiples of 8 and the record
         // is rounded up around them.
 #define MGPW_SIZE_ROW(Name, Payload) sizeof(MG_Pipe::Payload),
-        constexpr Uint64 kWirePayloadBytes[] = {
-            0,
-            MGPW_FOR_EACH_CALL(MGPW_SIZE_ROW)
-        };
+        constexpr Uint64 kWirePayloadBytes[] = {0, MGPW_FOR_EACH_CALL(MGPW_SIZE_ROW)};
 #undef MGPW_SIZE_ROW
         static_assert(sizeof(kWirePayloadBytes) / sizeof(kWirePayloadBytes[0]) ==
-                          static_cast<SizeT>(MGPWireOp::kOpCount));
+                      static_cast<SizeT>(MGPWireOp::kOpCount));
 
         // PH-1 (3): the pre-gate in DecodeAndApply (AdmitsTheGeneratedGate) asks "shorter than
         // its own type" with this file's payload list, and the generated MGP_WIRE_CHECK_BOUNDS
         // asks it with sizeof(MGPWireRec_X). Pinned equal row by row, so a record the pre-gate
         // admits can never be one the generated gate would still abort on.
-#define MGPW_REC_ROW(Name, Payload)                                                            \
-        static_assert(sizeof(MG_Pipe::MGPWireRec_##Name) ==                                    \
-                          Align8(sizeof(MGPWireRecHeader) + sizeof(MG_Pipe::Payload)),         \
-                      "MGPWireRec_" #Name " and this file's payload row disagree on size");
+#define MGPW_REC_ROW(Name, Payload)                                                                                    \
+    static_assert(sizeof(MG_Pipe::MGPWireRec_##Name) == Align8(sizeof(MGPWireRecHeader) + sizeof(MG_Pipe::Payload)),   \
+                  "MGPWireRec_" #Name " and this file's payload row disagree on size");
         MGPW_FOR_EACH_CALL(MGPW_REC_ROW)
 #undef MGPW_REC_ROW
 
@@ -297,16 +282,11 @@ namespace MobileGL::MG_Remote::Wire {
         // corrupt Count can never wrap the arithmetic that is supposed to catch it.
         constexpr Uint64 kMaxRecordBytesOnTheWire = 0xFFFFFFFFull;
 
-        // MGPResidualValueState's blob is the block itself, which only ever ratchets DOWN.
-        static_assert(sizeof(ResidualValueBlock) == MGL_RESIDUAL_BLOCK_SIZE);
-
         // CreateShaderState's seven blob members are one contiguous run, which is what lets
         // the honesty pass walk them as an array.
-        static_assert(offsetof(MGPProgramDesc, Reflection) ==
-                          offsetof(MGPProgramDesc, Spirv) + 6 * sizeof(MGPBlobRef),
+        static_assert(offsetof(MGPProgramDesc, Reflection) == offsetof(MGPProgramDesc, Spirv) + 6 * sizeof(MGPBlobRef),
                       "MGPProgramDesc's seven MGPBlobRefs must stay contiguous");
-        static_assert(offsetof(MGPCaps, RendererInfo) ==
-                          offsetof(MGPCaps, FormatCapabilities) + sizeof(MGPBlobRef),
+        static_assert(offsetof(MGPCaps, RendererInfo) == offsetof(MGPCaps, FormatCapabilities) + sizeof(MGPBlobRef),
                       "MGPCaps's two MGPBlobRefs must stay contiguous");
 
         // Where an op's MGPBlobRef members live inside its payload. Ten rows: the eight
@@ -358,13 +338,25 @@ namespace MobileGL::MG_Remote::Wire {
         // The one place a count-times-element-size becomes a byte count. Uint32 * a small
         // constant cannot overflow 64 bits, and the total is bounded above before anyone
         // indexes with it.
-        Uint64 TailBytesFor(Uint64 count, Uint64 elementBytes) { return count * elementBytes; }
+        Uint64 TailBytesFor(Uint64 count, Uint64 elementBytes) {
+            return count * elementBytes;
+        }
 
         // The process resolver is a plain function pointer with no user datum
         // (MGPipeHostSpan.h:46), so the table it resolves through has to be found here.
+        //
+        // P14 S2: TWO PLACES, IN THIS ORDER. The CALLING THREAD's binding is the authoritative one
+        // - a served session's threads are bound to that session's table (ThreadSessionScope), so
+        // two sessions in one process never resolve each other's segments. The process-wide table
+        // below is the fallback for a thread with no binding, which is every shape that has only
+        // one session (and is what the thread-bound call reduces to there).
         SegmentTable* g_processResolverTable = nullptr;
+        thread_local SegmentTable* t_threadResolverTable = nullptr;
 
         const void* ProcessResolverThunk(Uint32 seg, Uint64 offset, Uint64 size) {
+            if (SegmentTable* const bound = t_threadResolverTable) {
+                return bound->Resolve(seg, offset, size);
+            }
             if (g_processResolverTable == nullptr) {
                 return nullptr;
             }
@@ -392,12 +384,14 @@ namespace MobileGL::MG_Remote::Wire {
     // ---------------------------------------------------------------------------------
 
     void WireProtocolFatal(const char* what, const char* detail) {
-        SessionFail(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"%s\"} %s", what, detail != nullptr ? detail : "");
+        SessionFail(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"%s\"} %s", what,
+                    detail != nullptr ? detail : "");
     }
 
     void WireProtocolFatalAt(const char* what, Uint64 got, Uint64 expected) {
-        SessionFail(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"%s\"} got=%llu expected=%llu", what,
-                static_cast<unsigned long long>(got), static_cast<unsigned long long>(expected));
+        SessionFail(MGFatalFamily::ProtocolCorruption,
+                    "MGPipe: Fatal{ProtocolCorruption, \"%s\"} got=%llu expected=%llu", what,
+                    static_cast<unsigned long long>(got), static_cast<unsigned long long>(expected));
     }
 
     // PH-1 (3): the same two lines through the latch (PipeWireCodec.h says where each is used).
@@ -407,9 +401,9 @@ namespace MobileGL::MG_Remote::Wire {
     }
 
     Bool WireProtocolLatchAt(const char* what, Uint64 got, Uint64 expected) {
-        return SessionLatch(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"%s\"} got=%llu expected=%llu",
-                            what, static_cast<unsigned long long>(got),
-                            static_cast<unsigned long long>(expected));
+        return SessionLatch(MGFatalFamily::ProtocolCorruption,
+                            "MGPipe: Fatal{ProtocolCorruption, \"%s\"} got=%llu expected=%llu", what,
+                            static_cast<unsigned long long>(got), static_cast<unsigned long long>(expected));
     }
 
     // ---------------------------------------------------------------------------------
@@ -429,8 +423,7 @@ namespace MobileGL::MG_Remote::Wire {
 
     void SegmentTable::Install(SegmentId seg, SegmentView view) {
         if (seg == kSegNone || static_cast<Uint32>(seg) > static_cast<Uint32>(kSegAdopt)) {
-            WireProtocolFatalAt("SegmentTable::Install", static_cast<Uint64>(seg),
-                                static_cast<Uint64>(kSegAdopt));
+            WireProtocolFatalAt("SegmentTable::Install", static_cast<Uint64>(seg), static_cast<Uint64>(kSegAdopt));
         }
         m_views[static_cast<SizeT>(seg)] = view;
     }
@@ -443,8 +436,9 @@ namespace MobileGL::MG_Remote::Wire {
     }
 
     const void* SegmentTable::Resolve(Uint32 seg, Uint64 offset, Uint64 size) const {
-        // 0 is "no segment", ALWAYS (table 0), and 0xFFFFFFFF is P8's index-mirror sentinel
-        // which this phase does not resolve. Both land here as "unknown", and the CALLER
+        // 0 is "no segment", ALWAYS (table 0), and 0xFFFFFFFF is the RESERVED index-mirror
+        // sentinel (P8-F: the mirror was never built, so nothing resolves it and no client of
+        // ours sends it). Both land here as "unknown", and the CALLER
         // escalates to Fatal - a unit case has to be able to exercise this arithmetic without
         // dying.
         if (seg == kSegNone || seg > static_cast<Uint32>(kSegAdopt)) {
@@ -455,8 +449,9 @@ namespace MobileGL::MG_Remote::Wire {
         }
         if (m_link) {
             const void* bytes = nullptr;
-            return m_link->ResolveSpan(static_cast<Transport::LinkSegment>(seg), {offset, size}, &bytes)
-                       == MOBILEGL_OK ? bytes : nullptr;
+            return m_link->ResolveSpan(static_cast<Transport::LinkSegment>(seg), {offset, size}, &bytes) == MOBILEGL_OK
+                       ? bytes
+                       : nullptr;
         }
         const SegmentView& view = m_views[static_cast<SizeT>(seg)];
         if (view.Base == nullptr) {
@@ -470,24 +465,39 @@ namespace MobileGL::MG_Remote::Wire {
         return static_cast<const Uint8*>(view.Base) + offset;
     }
 
+    void SegmentTable::BindThreadResolver() {
+        t_threadResolverTable = this;
+    }
+
+    void SegmentTable::UnbindThreadResolver() {
+        t_threadResolverTable = nullptr;
+    }
+
     void SegmentTable::InstallProcessResolver() {
-        if (MG_Pipe::gMGPipeSegmentResolver != nullptr && g_processResolverTable != this) {
-            // Table 3: there is exactly ONE gMGPipeSegmentResolver per process, the SERVER
-            // role installs it before the apply thread starts, and the client never resolves a
-            // span at all. Two roles racing on one inline variable is loud rather than silent
-            // because of this line.
+        if (t_threadResolverTable != nullptr && t_threadResolverTable != this) {
+            // Table 3, P14 S2: one thread resolves through ONE table. Two tables on one thread is
+            // the shape this line exists to make loud - a session's threads are per session, so a
+            // well-formed process never reaches it, while a second SESSION (its own threads, its
+            // own table) is exactly what the per-thread binding is for and does not.
             WireProtocolFatal("SegmentTable::InstallProcessResolver",
-                              "a process segment resolver is already installed; the server role "
-                              "installs it once, before the apply thread starts");
+                              "a process segment resolver is already installed ON THIS THREAD for "
+                              "another session's table; a served session's threads belong to one "
+                              "session");
+        }
+        if (MG_Pipe::gMGPipeSegmentResolver == nullptr) {
+            MG_Pipe::gMGPipeSegmentResolver = &ProcessResolverThunk;
         }
         g_processResolverTable = this;
-        MG_Pipe::gMGPipeSegmentResolver = &ProcessResolverThunk;
+        BindThreadResolver();
     }
 
     void SegmentTable::UninstallProcessResolver() {
         // Teardown order (table 3): uninstall AFTER the join, never before - a record still in
-        // flight can still resolve.
-        MG_Pipe::gMGPipeSegmentResolver = nullptr;
+        // flight can still resolve. P14 S2: this unbinds the calling thread and drops the
+        // process-wide fallback only; the hook stays installed because another session of this
+        // process may still be decoding records (ServerSession::Close gates this call on the last
+        // session).
+        UnbindThreadResolver();
         g_processResolverTable = nullptr;
     }
 
@@ -501,63 +511,54 @@ namespace MobileGL::MG_Remote::Wire {
                 // The monolith shape: Seg = None, Offset = a host address, Size = 0. Legal
                 // there, and precisely what must not cross (rule A). Reading it as "absent"
                 // would silently drop the bytes of every record an unconverted emitter sent.
-                return SessionLatch(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"%s.blob\"} a blob with Size 0 "
-                        "declares Seg=%u Offset=%llu; under split a blobref is either fully "
-                        "declared or all three fields zero",
-                        WireOpName(op), static_cast<unsigned>(blob.Seg),
-                        static_cast<unsigned long long>(blob.Offset));
+                return SessionLatch(MGFatalFamily::ProtocolCorruption,
+                                    "MGPipe: Fatal{ProtocolCorruption, \"%s.blob\"} a blob with Size 0 "
+                                    "declares Seg=%u Offset=%llu; under split a blobref is either fully "
+                                    "declared or all three fields zero",
+                                    WireOpName(op), static_cast<unsigned>(blob.Seg),
+                                    static_cast<unsigned long long>(blob.Offset));
             }
             return true;
         }
         if (blob.Seg == kSegNone) {
-            return SessionLatch(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"%s.blob\"} Size=%llu with no segment "
-                    "(R-2.3): a non-zero Size must name a real SEG_*",
-                    WireOpName(op), static_cast<unsigned long long>(blob.Size));
+            return SessionLatch(MGFatalFamily::ProtocolCorruption,
+                                "MGPipe: Fatal{ProtocolCorruption, \"%s.blob\"} Size=%llu with no segment "
+                                "(R-2.3): a non-zero Size must name a real SEG_*",
+                                WireOpName(op), static_cast<unsigned long long>(blob.Size));
         }
-        // R-2.3's SECOND HALF: "inside SOME segment" IS NOT THE RULE. Contract table 1 gives
-        // every client->server content blob - groups A, B and C, all nineteen rows - the ONE
-        // carrier SEG_STAGE, and R-10 sends blobs there whole. Until this arm existed the only
-        // test was that the run resolved, so `CreateSamplerState.Parameters={Seg=SEG_REPLY,...}`
-        // was accepted and APPLIED: a server-owned segment, whose reuse is the reply pool's
-        // business and has nothing to do with stage retirement, carrying bytes the applier
-        // then read. It also went unpoisoned - NoteResolvedRun skipped every non-stage carrier
-        // - so rule C's only mechanical control read zero on exactly the record that needed it.
-        //
-        // The segment is checked BEFORE the resolve, deliberately: a forged SEG_REPLY run that
-        // happens to lie inside a mapped reply pool must be refused for naming the wrong
-        // carrier, not left to pass or fail on whether that pool is mapped at all.
-        //
-        // NOT A NEW FATAL FAMILY. The review suggested `Fatal{BlobNotStaged}`; this is
-        // ProtocolCorruption like every other R-2 honesty arm, because the families are the
-        // vocabulary the operator and the CI greps share (ProtocolCorruption, AbiMismatch,
-        // UnmigratedVerb, UnmigratedPipeInput, UnsetCallMask, RingOverrun) and a one-off
-        // seventh name would be a token nothing else in the tree recognises. The SEGMENT is in
-        // the message, which is what has to be greppable.
+        // Every client->server content blob is staged whole in SEG_STAGE, so a blob naming any
+        // other segment is refused even when its run resolves: a SEG_REPLY run would be read from
+        // server-owned memory that stage retirement does not govern and the poison audit
+        // (NoteResolvedRun) does not cover. The segment is checked before Resolve, so a forged run
+        // is refused for its carrier whether or not that segment is mapped. The family stays
+        // ProtocolCorruption, shared by every honesty check; the segment number is in the message.
         if (blob.Seg != kSegStage) {
-            return SessionLatch(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"%s.blob\"} seg=%u offset=%llu "
-                    "size=%llu is not SEG_STAGE(%u); every client->server content blob is "
-                    "staged whole in SEG_STAGE (contract table 1 groups A/B/C, R-10) and no "
-                    "other segment may carry one",
-                    WireOpName(op), static_cast<unsigned>(blob.Seg),
-                    static_cast<unsigned long long>(blob.Offset),
-                    static_cast<unsigned long long>(blob.Size),
-                    static_cast<unsigned>(kSegStage));
+            return SessionLatch(MGFatalFamily::ProtocolCorruption,
+                                "MGPipe: Fatal{ProtocolCorruption, \"%s.blob\"} seg=%u offset=%llu "
+                                "size=%llu is not SEG_STAGE(%u); every client->server content blob is "
+                                "staged whole in SEG_STAGE (contract table 1 groups A/B/C, R-10) and no "
+                                "other segment may carry one",
+                                WireOpName(op), static_cast<unsigned>(blob.Seg),
+                                static_cast<unsigned long long>(blob.Offset),
+                                static_cast<unsigned long long>(blob.Size), static_cast<unsigned>(kSegStage));
         }
         if (segments.Resolve(blob.Seg, blob.Offset, blob.Size) == nullptr) {
-            return SessionLatch(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"%s.blob\"} seg=%u offset=%llu size=%llu "
-                    "does not lie inside that segment (R-2.3)",
-                    WireOpName(op), static_cast<unsigned>(blob.Seg),
-                    static_cast<unsigned long long>(blob.Offset),
-                    static_cast<unsigned long long>(blob.Size));
+            return SessionLatch(MGFatalFamily::ProtocolCorruption,
+                                "MGPipe: Fatal{ProtocolCorruption, \"%s.blob\"} seg=%u offset=%llu size=%llu "
+                                "does not lie inside that segment (R-2.3)",
+                                WireOpName(op), static_cast<unsigned>(blob.Seg),
+                                static_cast<unsigned long long>(blob.Offset),
+                                static_cast<unsigned long long>(blob.Size));
         }
         return true;
     }
 
     Bool RequireDeclaredBlob(MGPWireOp op, const MGPBlobRef& blob, const SegmentTable& segments) {
         if (blob.Size == 0) {
-            return SessionLatch(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"%s.blob\"} the record's own fields say "
-                    "it carries content and its blob declares none (R-2.2 / rule A)",
-                    WireOpName(op));
+            return SessionLatch(MGFatalFamily::ProtocolCorruption,
+                                "MGPipe: Fatal{ProtocolCorruption, \"%s.blob\"} the record's own fields say "
+                                "it carries content and its blob declares none (R-2.2 / rule A)",
+                                WireOpName(op));
         }
         return CheckBlobIsHonest(op, blob, segments);
     }
@@ -567,9 +568,8 @@ namespace MobileGL::MG_Remote::Wire {
             // Rule B. In one address space this pointer WORKS, which is the whole reason the
             // rule has to be mechanical: an inproc implementation that kept using it is
             // indistinguishable from a correct one until the day it is a second process.
-            return WireProtocolLatch("host-span",
-                                     "MGHostSpan::Ptr is non-null under split; the encoder writes "
-                                     "nullptr and names SEG_STAGE (R-2.1)");
+            return WireProtocolLatch("host-span", "MGHostSpan::Ptr is non-null under split; the encoder writes "
+                                                  "nullptr and names SEG_STAGE (R-2.1)");
         }
         if (span.Size != 0 && span.Seg == kMGHostSpanSegNone) {
             return WireProtocolLatchAt("host-span.seg", span.Size, 0);
@@ -594,19 +594,18 @@ namespace MobileGL::MG_Remote::Wire {
         // resolver, reads outside the segment. P5 emits no spans, so this was latent; P8 arms
         // it, which is exactly when nobody will be reading this code.
         if (segments.Resolve(span.Seg, span.Offset, span.Size) == nullptr) {
-            return SessionLatch(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"host-span\"} seg=%u offset=%llu "
-                    "size=%llu does not lie inside that segment (R-2.3 arm 4)",
-                    static_cast<unsigned>(span.Seg),
-                    static_cast<unsigned long long>(span.Offset),
-                    static_cast<unsigned long long>(span.Size));
+            return SessionLatch(MGFatalFamily::ProtocolCorruption,
+                                "MGPipe: Fatal{ProtocolCorruption, \"host-span\"} seg=%u offset=%llu "
+                                "size=%llu does not lie inside that segment (R-2.3 arm 4)",
+                                static_cast<unsigned>(span.Seg), static_cast<unsigned long long>(span.Offset),
+                                static_cast<unsigned long long>(span.Size));
         }
         return true;
     }
 
-    Bool CheckDrawUserIndices(const MGPDrawInfo& info, const MGPDrawRange* ranges,
-                              const MGHostSpan& span) {
-        if ((info.Flags & kDrawHasUserIndices) == 0 || (info.Flags & kDrawIsIndirect) != 0 ||
-            info.NumDraws != 1 || ranges == nullptr) {
+    Bool CheckDrawUserIndices(const MGPDrawInfo& info, const MGPDrawRange* ranges, const MGHostSpan& span) {
+        if ((info.Flags & kDrawHasUserIndices) == 0 || (info.Flags & kDrawIsIndirect) != 0 || info.NumDraws != 1 ||
+            ranges == nullptr) {
             return WireProtocolLatch("DrawVbo.userIndices.shape",
                                      "a user-index span requires exactly one direct indexed range");
         }
@@ -650,10 +649,9 @@ namespace MobileGL::MG_Remote::Wire {
         switch (op) {
         case MGPWireOp::SetVertexBuffers: {
             const auto& p = *static_cast<const MGPVertexBuffers*>(payload);
-            if (p.Count > kMGPipeMaxVertexAttribs ||
-                static_cast<Uint64>(p.Start) + p.Count > kMGPipeMaxVertexAttribs) {
-                return WireProtocolLatchAt("SetVertexBuffers.Count",
-                                           static_cast<Uint64>(p.Start) + p.Count, kMGPipeMaxVertexAttribs);
+            if (p.Count > kMGPipeMaxVertexAttribs || static_cast<Uint64>(p.Start) + p.Count > kMGPipeMaxVertexAttribs) {
+                return WireProtocolLatchAt("SetVertexBuffers.Count", static_cast<Uint64>(p.Start) + p.Count,
+                                           kMGPipeMaxVertexAttribs);
             }
             tail0 = TailBytesFor(p.Count, sizeof(MGPVertexBuffer));
             tails = 1;
@@ -672,8 +670,8 @@ namespace MobileGL::MG_Remote::Wire {
         case MGPWireOp::BindSamplerStates: {
             const auto& p = *static_cast<const MGPSamplerStates*>(payload);
             if (static_cast<Uint64>(p.Start) + p.Count > kMGPipeMaxTextureUnits) {
-                return WireProtocolLatchAt("BindSamplerStates.Count",
-                                           static_cast<Uint64>(p.Start) + p.Count, kMGPipeMaxTextureUnits);
+                return WireProtocolLatchAt("BindSamplerStates.Count", static_cast<Uint64>(p.Start) + p.Count,
+                                           kMGPipeMaxTextureUnits);
             }
             tail0 = TailBytesFor(p.Count, sizeof(MGPipeHandle));
             tails = 1;
@@ -691,7 +689,7 @@ namespace MobileGL::MG_Remote::Wire {
         }
         case MGPWireOp::SetShaderBuffers: {
             // TWO TAILS. HostSpanCount is 0 or Count and NEVER anything else
-            // (MGPipeTypes.h:820-823), because the two arrays stay index-aligned; a third
+            // (MGPShaderBuffers in MGPipeTypes.h), because the two arrays stay index-aligned; a third
             // value would let a record describe spans for ranges it does not have.
             const auto& p = *static_cast<const MGPShaderBuffers*>(payload);
             // P5e (sb, CONTRACT-P5E.md §1): the class and the window, bounded HERE as well as
@@ -724,7 +722,7 @@ namespace MobileGL::MG_Remote::Wire {
         }
         case MGPWireOp::SetProgramBindings: {
             // THREE TAILS, THREE COUNTS, THREE INDEX SPACES (P5e,
-            // MG_Remote/CONTRACT-P5E.md §1): Int32[BlockBindingCount] in GL uniform-block index
+            // the contract §1): Int32[BlockBindingCount] in GL uniform-block index
             // order, MGPProgramSamplerUnit[SamplerUnitCount] ascending by Location, and
             // MGPProgramStorageOverride[StorageOverrideCount] whose Name is a host span staged
             // whole - the override map is name-keyed by design.
@@ -744,8 +742,8 @@ namespace MobileGL::MG_Remote::Wire {
                                            kMGPipeMaxProgramSamplerUnits);
             }
             if (p.StorageOverrideCount > kMGPipeMaxProgramStorageOverrides) {
-                return WireProtocolLatchAt("SetProgramBindings.StorageOverrideCount",
-                                           p.StorageOverrideCount, kMGPipeMaxProgramStorageOverrides);
+                return WireProtocolLatchAt("SetProgramBindings.StorageOverrideCount", p.StorageOverrideCount,
+                                           kMGPipeMaxProgramStorageOverrides);
             }
             tail0 = TailBytesFor(p.BlockBindingCount, sizeof(Int32));
             tail1 = TailBytesFor(p.SamplerUnitCount, sizeof(MGPProgramSamplerUnit));
@@ -785,7 +783,7 @@ namespace MobileGL::MG_Remote::Wire {
             break;
         }
         case MGPWireOp::BufferSubDataResident: {
-            // NO TAIL, because its catalogue row has no kVarTail (PipeCalls.def gives it
+            // NO TAIL, because its catalog row has no kVarTail (PipeCalls.def gives it
             // kHasBlob|kOptional) and MGPipeApplyBufferSubDataResident takes no regions. The
             // layout used to share ResourceSubData's arm, which meant a record with
             // RegionCount = 2 was REQUIRED to carry 80 bytes the arm then dropped on the
@@ -812,9 +810,8 @@ namespace MobileGL::MG_Remote::Wire {
             // buffer by GL rule - and an indirect draw declares no ranges, because the server
             // never reads the indirect buffer to learn a count and the client has none to send.
             if (userIndices && indirect) {
-                return WireProtocolLatch("DrawVbo.Flags",
-                                         "kDrawHasUserIndices and kDrawIsIndirect are exclusive; an "
-                                         "indirect draw's indices come from the bound element buffer");
+                return WireProtocolLatch("DrawVbo.Flags", "kDrawHasUserIndices and kDrawIsIndirect are exclusive; an "
+                                                          "indirect draw's indices come from the bound element buffer");
             }
             if (indirect && p.NumDraws != 0) {
                 return WireProtocolLatchAt("DrawVbo.NumDraws", p.NumDraws, 0);
@@ -866,10 +863,11 @@ namespace MobileGL::MG_Remote::Wire {
     // Encoder
     // ---------------------------------------------------------------------------------
 
-    PipeWireEncoder::PipeWireEncoder(Transport::ILink* link, SegmentTable* segments)
-        : m_segments(segments) {
+    PipeWireEncoder::PipeWireEncoder(Transport::ILink* link, SegmentTable* segments) : m_segments(segments) {
         if (!link) return;
-        m_progress = link->Progress(); m_signals = link->Signals(); m_cmd = &link->CommandsOut();
+        m_progress = link->Progress();
+        m_signals = link->Signals();
+        m_cmd = &link->CommandsOut();
         m_link = link->Capabilities().PublishIsDelivery ? nullptr : link;
     }
 
@@ -878,26 +876,27 @@ namespace MobileGL::MG_Remote::Wire {
         : m_cmd(cmd), m_stage(stage), m_segments(segments) {
         if (control) {
             m_progress = &control->Progress;
-            m_signals = {&control->cmdHead, &control->submittedSeq, &control->consumerParked,
-                         &control->producerParked, &control->eventRingFull};
+            m_signals = {&control->cmdHead, &control->submittedSeq, &control->consumerParked, &control->producerParked,
+                         &control->eventRingFull};
         }
     }
 
-    Bool PipeWireEncoder::Valid() const { return m_progress != nullptr && m_cmd != nullptr; }
+    Bool PipeWireEncoder::Valid() const {
+        return m_progress != nullptr && m_cmd != nullptr;
+    }
 
     Bool PipeWireEncoder::CheckCancellation() {
-        if (Cancelled() || (m_cancellationHook && m_cancellationHook(m_cancellationSelf)) ||
+        if (Canceled() || (m_cancellationHook && m_cancellationHook(m_cancellationSelf)) ||
             (m_stageRetirementBell && m_stageRetirementBell->Dead())) {
-            m_cancelled = true;
+            m_canceled = true;
         }
-        return m_cancelled;
+        return m_canceled;
     }
 
     Uint8* PipeWireEncoder::StageAllocate(Uint64 size) {
         if (CheckCancellation()) return nullptr;
         if (m_stageBase == nullptr) {
-            const SegmentView view = m_segments != nullptr ? m_segments->Get(kSegStage)
-                                                           : SegmentView{};
+            const SegmentView view = m_segments != nullptr ? m_segments->Get(kSegStage) : SegmentView{};
             if (view.Base == nullptr || view.Size == 0) {
                 WireProtocolFatal("PipeWireEncoder::StageBytes", "SEG_STAGE has no segment view");
             }
@@ -918,13 +917,13 @@ namespace MobileGL::MG_Remote::Wire {
 
         const Uint64 need = Align8(size);
         if (need > m_stageCapacity) {
-            SessionFail(MGFatalFamily::RingOverrun, "MGPipe: Fatal{RingOverrun, \"SEG_STAGE\"} a %llu byte blob cannot fit a "
-                    "%llu byte staging segment at any occupancy; a blob is staged whole, so a "
-                    "row that cuts its content at MGPipeStageChunkBytes() never reaches this - "
-                    "raise MOBILEGL_IPC_STAGE_MB or report the record type with no cut to the "
-                    "integrator",
-                    static_cast<unsigned long long>(size),
-                    static_cast<unsigned long long>(m_stageCapacity));
+            SessionFail(MGFatalFamily::RingOverrun,
+                        "MGPipe: Fatal{RingOverrun, \"SEG_STAGE\"} a %llu byte blob cannot fit a "
+                        "%llu byte staging segment at any occupancy; a blob is staged whole, so a "
+                        "row that cuts its content at MGPipeStageChunkBytes() never reaches this - "
+                        "raise MOBILEGL_IPC_STAGE_MB or report the record type with no cut to the "
+                        "integrator",
+                        static_cast<unsigned long long>(size), static_cast<unsigned long long>(m_stageCapacity));
         }
 
         // P6 GATE 8's FIRST NUMBER (CONTRACT-P6.md §9 item 8): the bytes this producer staged. The
@@ -974,13 +973,14 @@ namespace MobileGL::MG_Remote::Wire {
             }
             if (m_stageRetirementBell == nullptr || m_stageMarkFront == m_stageMarks.size()) break;
             const Uint64 pending = m_stageMarks[m_stageMarkFront].Seq;
-            const auto ready = [&] {
-                return m_progress->retiredSeq.load(std::memory_order_acquire) >= pending;
-            };
+            const auto ready = [&] { return m_progress->retiredSeq.load(std::memory_order_acquire) >= pending; };
             if (!ready()) {
                 // The allocation still cannot progress after reclamation. Count this
                 // blocked allocation once, not each watermark poll or each reclaimed mark.
-                if (!waited) { ++m_stageReclaimWaits; waited = true; }
+                if (!waited) {
+                    ++m_stageReclaimWaits;
+                    waited = true;
+                }
                 // P5e (ra, CONTRACT-P5E §2.6): drain BEFORE parking and again after waking.
                 // Before, because the ring may already be full and the server already stopped
                 // - in which case retiredSeq will never move and there is nothing to wake us;
@@ -990,40 +990,39 @@ namespace MobileGL::MG_Remote::Wire {
                 if (m_stageWaitHook != nullptr) m_stageWaitHook(m_stageWaitSelf);
                 if (m_link) m_link->Flush();
                 if (CheckCancellation()) return nullptr;
-                if (!ready() && !m_stageRetirementBell->Wait(*m_signals.ProducerParked, ready, 0,
-                                                           m_stageWaitTimeoutMs)) {
+                if (!ready() &&
+                    !m_stageRetirementBell->Wait(*m_signals.ProducerParked, ready, 0, m_stageWaitTimeoutMs)) {
                     if (CheckCancellation()) return nullptr;
                     SessionFail(MGFatalFamily::RetirementWaitFailed,
-                        "MGPipe: Fatal{RetirementWaitFailed, \"SEG_STAGE\"} live peer did not retire "
-                        "the pending allocation within %u ms", m_stageWaitTimeoutMs);
+                                "MGPipe: Fatal{RetirementWaitFailed, \"SEG_STAGE\"} live peer did not retire "
+                                "the pending allocation within %u ms",
+                                m_stageWaitTimeoutMs);
                 }
                 if (m_stageWaitHook != nullptr) m_stageWaitHook(m_stageWaitSelf);
             }
             ReclaimStagedBytes();
         }
-        SessionFail(MGFatalFamily::RingOverrun, "MGPipe: Fatal{RingOverrun, \"SEG_STAGE\"} a %llu byte blob does not fit a %llu "
-                "byte staging segment with %llu bytes still in flight (retiredSeq=%llu); a "
-                "blob is staged whole and only the rows that cut at the stage chunk budget "
-                "stay small - raise MOBILEGL_IPC_STAGE_MB or report that row to the integrator",
-                static_cast<unsigned long long>(size),
-                static_cast<unsigned long long>(m_stageCapacity),
-                static_cast<unsigned long long>(m_stageHead - m_stageTail),
-                static_cast<unsigned long long>(
-                    m_progress != nullptr ? m_progress->retiredSeq.load(std::memory_order_acquire) : 0));
+        SessionFail(MGFatalFamily::RingOverrun,
+                    "MGPipe: Fatal{RingOverrun, \"SEG_STAGE\"} a %llu byte blob does not fit a %llu "
+                    "byte staging segment with %llu bytes still in flight (retiredSeq=%llu); a "
+                    "blob is staged whole and only the rows that cut at the stage chunk budget "
+                    "stay small - raise MOBILEGL_IPC_STAGE_MB or report that row to the integrator",
+                    static_cast<unsigned long long>(size), static_cast<unsigned long long>(m_stageCapacity),
+                    static_cast<unsigned long long>(m_stageHead - m_stageTail),
+                    static_cast<unsigned long long>(
+                        m_progress != nullptr ? m_progress->retiredSeq.load(std::memory_order_acquire) : 0));
     }
 
     MGPBlobRef PipeWireEncoder::StageBytes(const void* bytes, Uint64 size) {
         if (CheckCancellation()) return {};
         if (!Valid() || m_segments == nullptr) {
-            WireProtocolFatal("PipeWireEncoder::StageBytes",
-                              "no command producer or segment table installed");
+            WireProtocolFatal("PipeWireEncoder::StageBytes", "no command producer or segment table installed");
         }
         if (size == 0) {
             // "The record declared no blob" and "the record declared an empty blob" must not
             // be spelled the same way on a wire (R-2.2), so this is a programming error rather
             // than an empty ref.
-            WireProtocolFatal("PipeWireEncoder::StageBytes",
-                              "a content blob may not declare zero bytes (R-2.2)");
+            WireProtocolFatal("PipeWireEncoder::StageBytes", "a content blob may not declare zero bytes (R-2.2)");
         }
         if (bytes == nullptr) {
             WireProtocolFatal("PipeWireEncoder::StageBytes", "non-zero size with a null source");
@@ -1052,15 +1051,15 @@ namespace MobileGL::MG_Remote::Wire {
         return ref;
     }
 
-    Uint64 PipeWireEncoder::EncodeRecord(MGPWireOp op, const void* payload, Uint64 payloadBytes,
-                                         const void* varTail, Uint64 varTailBytes) {
+    Uint64 PipeWireEncoder::EncodeRecord(MGPWireOp op, const void* payload, Uint64 payloadBytes, const void* varTail,
+                                         Uint64 varTailBytes) {
         WireTail tail{varTail, varTailBytes};
         return EncodeRecord(op, payload, payloadBytes, &tail, varTail != nullptr ? 1u : 0u);
     }
 
-    Uint64 PipeWireEncoder::EncodeRecord(MGPWireOp op, const void* payload, Uint64 payloadBytes,
-                                         const WireTail* tails, Uint32 tailCount) {
-        if (Cancelled()) return kInvalidSeq;
+    Uint64 PipeWireEncoder::EncodeRecord(MGPWireOp op, const void* payload, Uint64 payloadBytes, const WireTail* tails,
+                                         Uint32 tailCount, Bool noReply) {
+        if (Canceled()) return kInvalidSeq;
         if (!Valid()) {
             WireProtocolFatal("PipeWireEncoder::EncodeRecord", "no SEG_CMD producer installed");
         }
@@ -1070,8 +1069,7 @@ namespace MobileGL::MG_Remote::Wire {
 
         WireRecordLayout layout{};
         if (!MGPipeWireRecordLayout(op, payload, layout)) {
-            WireProtocolFatalAt("PipeWireEncoder::EncodeRecord",
-                                static_cast<Uint64>(op),
+            WireProtocolFatalAt("PipeWireEncoder::EncodeRecord", static_cast<Uint64>(op),
                                 static_cast<Uint64>(MGPWireOp::kOpCount));
         }
         if (payloadBytes != layout.PayloadBytes) {
@@ -1111,13 +1109,14 @@ namespace MobileGL::MG_Remote::Wire {
         if (total > m_cmd->MaxRecordBytes()) {
             // R-10's record bound. The content rows cut their BLOBS at the stage chunk budget
             // (MGPipeStageChunkBytes); a record's own bytes have no such budget and die here.
-            SessionFail(MGFatalFamily::RingOverrun, "MGPipe: Fatal{RingOverrun, \"%s\"} a %llu byte record exceeds "
-                    "RingProducer::MaxRecordBytes() == %llu (half of a %llu byte SEG_CMD); the stage chunk "
-                    "budget cuts blobs, not a record's own bytes - report the row to the "
-                    "integrator",
-                    WireOpName(op), static_cast<unsigned long long>(total),
-                    static_cast<unsigned long long>(m_cmd->MaxRecordBytes()),
-                    static_cast<unsigned long long>(m_cmd->Capacity()));
+            SessionFail(MGFatalFamily::RingOverrun,
+                        "MGPipe: Fatal{RingOverrun, \"%s\"} a %llu byte record exceeds "
+                        "RingProducer::MaxRecordBytes() == %llu (half of a %llu byte SEG_CMD); the stage chunk "
+                        "budget cuts blobs, not a record's own bytes - report the row to the "
+                        "integrator",
+                        WireOpName(op), static_cast<unsigned long long>(total),
+                        static_cast<unsigned long long>(m_cmd->MaxRecordBytes()),
+                        static_cast<unsigned long long>(m_cmd->Capacity()));
         }
 
         // MGPipeCallFlags -> RingRecordFlags. See the file header: these are two flag spaces
@@ -1127,35 +1126,21 @@ namespace MobileGL::MG_Remote::Wire {
         if ((callFlags & static_cast<Uint32>(kNeedsAck)) != 0) ringFlags |= Transport::kRecNeedsAck;
         if ((callFlags & static_cast<Uint32>(kHasBlob)) != 0) ringFlags |= Transport::kRecHasBlob;
         if ((callFlags & static_cast<Uint32>(kVarTail)) != 0) ringFlags |= Transport::kRecVarTail;
+        // P12: THE ONE BIT THAT IS NOT A TRANSLATION OF THE OPCODE, because it is not a property
+        // of the row - set_texture_params waits for an unconfirmed object and does not for a
+        // confirmed one, so the same opcode answers both ways and only the client knows which.
+        if (noReply) ringFlags |= Transport::kRecNoReply;
 
-        // BOTH WRAP READINGS ARE TAKEN FROM THE PRODUCER'S OWN CURSOR, not from a flag Reserve
-        // does not return. The cursor is a monotonic byte count and the ring is indexed
-        // `cursor & mask`, so `cursor / capacity` is the number of times the byte area has been
-        // reused - and Reserve advances the cursor by `total` for a contiguous record and by
-        // `spaceToEnd + total` when it had to lay a kRecPad filler down to the boundary first
-        // (Ring.cpp). Everything below is exact arithmetic over those two facts, which keeps
-        // both counters in the encoder - where R-10's maximum already lives - rather than
-        // adding members to a Transport class the wire package does not own.
-        //
-        // AND THEY ARE TWO COUNTERS BECAUSE THEY ARE TWO EVENTS, which one measurement made
-        // unmissable: a workload whose records repeat at a uniform stride that DIVIDES the
-        // capacity lands on the boundary exactly, every time, for ever. Driving 1310824 bytes
-        // of clears and draws through a 1 MiB SEG_CMD produced ZERO pads - the ring went round
-        // once and a half and never straddled - so "did a pad happen" is NOT the question "did
-        // this ring wrap", and a lane that asked the first one while meaning the second would
-        // have gone red for a property of its own arithmetic.
-        //
-        //   m_cmdWraps      the head crossed a multiple of the capacity: the ring went round.
-        //                   Guaranteed once more bytes are written than the ring holds, which
-        //                   is what makes it something exit gate E3(e) can ASSERT.
-        //   m_cmdWrapPads   a kRecPad filler was laid because a record would have straddled
-        //                   the boundary. R-9's "a pad does not advance seq, both sides skip
-        //                   it and count again" is about THIS one, and it is RECORDED rather
-        //                   than asserted, because whether it ever happens is a property of
-        //                   the record sizes and not of the ring.
+        // Both wrap counters come from the producer's own monotonic head: the ring is indexed
+        // `head & mask`, and Reserve advances the head by `total`, or by `spaceToEnd + total` when
+        // it first lays a kRecPad filler up to the boundary (Ring.cpp).
+        //   m_cmdWraps     the head crossed a multiple of the capacity; guaranteed once more bytes
+        //                  are written than the ring holds.
+        //   m_cmdWrapPads  a filler was laid because a record would have straddled the boundary;
+        //                  it depends on record sizes (a stride that divides the capacity never
+        //                  pads), so it is recorded, never asserted.
         const Uint64 headBeforeReserve = m_cmd->LocalHead();
-        void* slot = m_cmd->Reserve(static_cast<Uint16>(op), ringFlags,
-                                    total - sizeof(MGPWireRecHeader));
+        void* slot = m_cmd->Reserve(static_cast<Uint16>(op), ringFlags, total - sizeof(MGPWireRecHeader));
         if (slot != nullptr) {
             const Uint64 headAfterReserve = m_cmd->LocalHead();
             if ((headAfterReserve - headBeforeReserve) > total) {
@@ -1188,8 +1173,8 @@ namespace MobileGL::MG_Remote::Wire {
         if (payloadSlack != 0) {
             std::memset(bytes + payloadBytes, 0, static_cast<SizeT>(payloadSlack));
         }
-        Uint64 written = layout.TailCount > 0 ? layout.TailOffset[0] - sizeof(MGPWireRecHeader)
-                                              : total - sizeof(MGPWireRecHeader);
+        Uint64 written =
+            layout.TailCount > 0 ? layout.TailOffset[0] - sizeof(MGPWireRecHeader) : total - sizeof(MGPWireRecHeader);
         for (Uint32 i = 0; i < tailCount; ++i) {
             const Uint64 at = layout.TailOffset[i] - sizeof(MGPWireRecHeader);
             if (at > written) {
@@ -1221,12 +1206,12 @@ namespace MobileGL::MG_Remote::Wire {
                 // here and a Fatal on a peer - exactly the asymmetry EncodeRecord's own
                 // comment says it exists to prevent.
                 if (op == MGPWireOp::CreateShaderState && i < 6 && blob.Size != 0) {
-                    SessionFail(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"CreateShaderState.Spirv[%u]\"} "
-                            "declares %llu bytes at the ENCODER; under split the modules travel "
-                            "inside the Reflection archive and the six per-stage runs stay "
-                            "undeclared",
-                            static_cast<unsigned>(i),
-                            static_cast<unsigned long long>(blob.Size));
+                    SessionFail(MGFatalFamily::ProtocolCorruption,
+                                "MGPipe: Fatal{ProtocolCorruption, \"CreateShaderState.Spirv[%u]\"} "
+                                "declares %llu bytes at the ENCODER; under split the modules travel "
+                                "inside the Reflection archive and the six per-stage runs stay "
+                                "undeclared",
+                                static_cast<unsigned>(i), static_cast<unsigned long long>(blob.Size));
                 }
             }
         }
@@ -1266,6 +1251,12 @@ namespace MobileGL::MG_Remote::Wire {
         if (MG_Util::PipeStats::Enabled()) {
             MG_Util::PipeStats::AddCalls(MG_Util::PipeStats::CallClass::WireRecords, 1);
         }
+        // THE SAME COMMIT, SPLIT BY OP (P12). The CallClass above answers "how many records"; this
+        // answers "which rows", which is the question a wait count cannot: the device run had one
+        // atlas frame pay 43,232 waits while the upload row paid none, so the next thing to know is
+        // how many records those waits were bought for and by whom. Counted here for the reason the
+        // comment above gives - after chunking, no emitter knows how many records its call made.
+        Transport::LinkMetricsNoteRecord(static_cast<std::uint32_t>(op));
 
         ++m_emitSeq;
         // The stage mark: where SEG_STAGE stood once everything this record names had been
@@ -1306,8 +1297,7 @@ namespace MobileGL::MG_Remote::Wire {
         }
         const Uint64 retired = m_progress->retiredSeq.load(std::memory_order_acquire);
         Uint64 upTo = m_stageTail;
-        while (m_stageMarkFront < m_stageMarks.size() &&
-               m_stageMarks[m_stageMarkFront].Seq <= retired) {
+        while (m_stageMarkFront < m_stageMarks.size() && m_stageMarks[m_stageMarkFront].Seq <= retired) {
             upTo = m_stageMarks[m_stageMarkFront].StageCursor;
             ++m_stageMarkFront;
         }
@@ -1339,13 +1329,17 @@ namespace MobileGL::MG_Remote::Wire {
         }
     }
 
-    Uint64 PipeWireEncoder::StagedBytesInFlight() const { return m_stageHead - m_stageTail; }
+    Uint64 PipeWireEncoder::StagedBytesInFlight() const {
+        return m_stageHead - m_stageTail;
+    }
 
     // THE STORAGE, NOT THE LIVE COUNT. `size() - front` is the number of marks still in
     // flight, and it stays at one or two even while the vector behind it grows for ever - so a
     // control written against it would have gone green through exactly the leak it was meant
     // to catch. What leaks is the container, so that is what this reports.
-    SizeT PipeWireEncoder::StageMarksHeld() const { return m_stageMarks.size(); }
+    SizeT PipeWireEncoder::StageMarksHeld() const {
+        return m_stageMarks.size();
+    }
 
     void PipeWireEncoder::Publish() {
         if (m_cmd == nullptr) {
@@ -1372,9 +1366,13 @@ namespace MobileGL::MG_Remote::Wire {
         ReclaimStagedBytes();
     }
 
-    Uint64 PipeWireEncoder::EmitSeq() const { return m_emitSeq; }
+    Uint64 PipeWireEncoder::EmitSeq() const {
+        return m_emitSeq;
+    }
 
-    Uint64 PipeWireEncoder::MaxRecordBytesSeen() const { return m_maxRecordBytes; }
+    Uint64 PipeWireEncoder::MaxRecordBytesSeen() const {
+        return m_maxRecordBytes;
+    }
 
     const char* PipeWireEncoder::MaxRecordOpName() const {
         return m_maxRecordOp == MG_Pipe::MGPWireOp::kOpCount ? "none" : WireOpName(m_maxRecordOp);
@@ -1387,11 +1385,17 @@ namespace MobileGL::MG_Remote::Wire {
         return (m_cmd != nullptr && m_cmd->Valid()) ? m_cmd->MaxRecordBytes() : 0;
     }
 
-    Uint64 PipeWireEncoder::CmdWraps() const { return m_cmdWraps; }
+    Uint64 PipeWireEncoder::CmdWraps() const {
+        return m_cmdWraps;
+    }
 
-    Uint64 PipeWireEncoder::CmdWrapPads() const { return m_cmdWrapPads; }
+    Uint64 PipeWireEncoder::CmdWrapPads() const {
+        return m_cmdWrapPads;
+    }
 
-    Uint64 PipeWireEncoder::StageReclaimWaits() const { return m_stageReclaimWaits; }
+    Uint64 PipeWireEncoder::StageReclaimWaits() const {
+        return m_stageReclaimWaits;
+    }
 
     Uint64 PipeWireEncoder::CmdBytesWritten() const {
         // LocalHead(), not RingControl::head: the producer's own cursor includes records
@@ -1409,11 +1413,10 @@ namespace MobileGL::MG_Remote::Wire {
         InstallApplyHook();
     }
 
-    PipeWireDecoder::PipeWireDecoder(Transport::RingControl* control, SegmentTable* segments,
-                                     ReplySink* replies)
+    PipeWireDecoder::PipeWireDecoder(Transport::RingControl* control, SegmentTable* segments, ReplySink* replies)
         : m_valid(control != nullptr), m_segments(segments), m_replies(replies) {
         m_auditPoison = MG_Config::Ipc.Audit;
-        // Once, at construction, beside the resolver it is modelled on - not per record from
+        // Once, at construction, beside the resolver it is modeled on - not per record from
         // the apply thread. The thunk is inert without a decoder on the calling thread, so an
         // early install changes nothing for a monolith caller of MGPipeApplyWireRecord.
         InstallApplyHook();
@@ -1423,32 +1426,61 @@ namespace MobileGL::MG_Remote::Wire {
         MG_Pipe::gMGPipeWireRecordApply = &MGPipeWireRecordApplyThunk;
     }
 
-    void PipeWireDecoder::UninstallApplyHook() { MG_Pipe::gMGPipeWireRecordApply = nullptr; }
+    void PipeWireDecoder::UninstallApplyHook() {
+        MG_Pipe::gMGPipeWireRecordApply = nullptr;
+    }
 
-    Bool PipeWireDecoder::Valid() const { return m_valid && m_segments != nullptr; }
+    Bool PipeWireDecoder::Valid() const {
+        return m_valid && m_segments != nullptr;
+    }
 
-    Uint64 PipeWireDecoder::AppliedSeq() const { return m_applySeq; }
+    Uint64 PipeWireDecoder::AppliedSeq() const {
+        return m_applySeq;
+    }
 
-    void PipeWireDecoder::SetVerbSink(WireVerbSink* sink) { m_verbs = sink; }
+    void PipeWireDecoder::SetVerbSink(WireVerbSink* sink) {
+        m_verbs = sink;
+    }
 
-    WireVerbSink* PipeWireDecoder::VerbSink() const { return m_verbs; }
+    WireVerbSink* PipeWireDecoder::VerbSink() const {
+        return m_verbs;
+    }
 
-    void PipeWireDecoder::SetAuditPoison(Bool enabled) { m_auditPoison = enabled; }
+    void PipeWireDecoder::SetAuditPoison(Bool enabled) {
+        m_auditPoison = enabled;
+    }
 
-    Bool PipeWireDecoder::AuditPoison() const { return m_auditPoison; }
+    Bool PipeWireDecoder::AuditPoison() const {
+        return m_auditPoison;
+    }
 
-    Uint64 PipeWireDecoder::PoisonedStageBytes() const { return m_poisonedBytes; }
+    Uint64 PipeWireDecoder::PoisonedStageBytes() const {
+        return m_poisonedBytes;
+    }
 
-    Bool PipeWireDecoder::LastAcceptanceKnown() const { return m_lastAcceptanceKnown; }
+    Bool PipeWireDecoder::LastAcceptanceKnown() const {
+        return m_lastAcceptanceKnown;
+    }
 
-    Bool PipeWireDecoder::LastAcceptance() const { return m_lastAcceptance; }
+    Bool PipeWireDecoder::LastAcceptance() const {
+        return m_lastAcceptance;
+    }
 
-    Uint64 PipeWireDecoder::AcceptedRecords() const { return m_accepted; }
+    Uint64 PipeWireDecoder::AcceptedRecords() const {
+        return m_accepted;
+    }
 
-    Uint64 PipeWireDecoder::DeclinedRecords() const { return m_declined; }
+    Uint64 PipeWireDecoder::DeclinedRecords() const {
+        return m_declined;
+    }
+    Uint64 PipeWireDecoder::AnsweredRecords() const {
+        return m_answered;
+    }
+    Uint64 PipeWireDecoder::SkippedAnswers() const {
+        return m_skipped;
+    }
 
-    void PipeWireDecoder::PostReply(MGPWireOp op, Uint64 seq, Int32 status, const void* bytes,
-                                    Uint64 size) {
+    void PipeWireDecoder::PostReply(MGPWireOp op, Uint64 seq, Int32 status, const void* bytes, Uint64 size) {
         // THE ONE GATE ON SEG_REPLY. s1 sizes ReplyPool from MGPipeCallFlagsFor - table 0 says
         // that table is what "every package" reads - so writing SEG_REPLY[seq % slots] for a
         // record the pool reserved no slot for silently overwrites a waiter's answer. And
@@ -1456,10 +1488,11 @@ namespace MobileGL::MG_Remote::Wire {
         // then fails for ever: the barrier HANGS rather than returning something wrong, which
         // is the harder failure to diagnose of the two.
         if ((MGPipeCallFlagsFor(op) & static_cast<Uint32>(kReplySlot)) == 0) {
-            SessionFail(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"%s\"} the decoder tried to answer into "
-                    "a reply slot for a call the catalogue gives no kReplySlot; s1 sizes "
-                    "ReplyPool from MGPipeCallFlagsFor and reserved none",
-                    WireOpName(op));
+            SessionFail(MGFatalFamily::ProtocolCorruption,
+                        "MGPipe: Fatal{ProtocolCorruption, \"%s\"} the decoder tried to answer into "
+                        "a reply slot for a call the catalog gives no kReplySlot; s1 sizes "
+                        "ReplyPool from MGPipeCallFlagsFor and reserved none",
+                        WireOpName(op));
         }
         if (m_replies != nullptr) {
             m_replies->PostReply(seq, status, bytes, size);
@@ -1484,21 +1517,22 @@ namespace MobileGL::MG_Remote::Wire {
         // the audit has stopped covering the carrier, which is the same failure as no audit at
         // all - the reason the run-count overflow just below is a Fatal too.
         if (blob.Size == 0 || blob.Seg != kSegStage) {
-            return SessionLatch(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"%s\"} the audit was asked to record a "
-                    "resolved run with seg=%u size=%llu; only declared SEG_STAGE(%u) runs "
-                    "reach the poison fill (R-2.5)",
-                    WireOpName(op), static_cast<unsigned>(blob.Seg),
-                    static_cast<unsigned long long>(blob.Size),
-                    static_cast<unsigned>(kSegStage));
+            return SessionLatch(MGFatalFamily::ProtocolCorruption,
+                                "MGPipe: Fatal{ProtocolCorruption, \"%s\"} the audit was asked to record a "
+                                "resolved run with seg=%u size=%llu; only declared SEG_STAGE(%u) runs "
+                                "reach the poison fill (R-2.5)",
+                                WireOpName(op), static_cast<unsigned>(blob.Seg),
+                                static_cast<unsigned long long>(blob.Size), static_cast<unsigned>(kSegStage));
         }
         if (m_resolvedCount >= sizeof(m_resolved) / sizeof(m_resolved[0])) {
             // LOUD, NOT A SILENT DROP. This array is what the 0xDD fill covers, and a poison
             // that quietly stopped covering a run is the same failure as no poison at all -
             // rule C's only mechanical control going dark without a line in the log.
-            return SessionLatch(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"%s\"} more than %llu SEG_STAGE runs in "
-                    "one record; the audit fill would stop covering them",
-                    WireOpName(op),
-                    static_cast<unsigned long long>(sizeof(m_resolved) / sizeof(m_resolved[0])));
+            return SessionLatch(MGFatalFamily::ProtocolCorruption,
+                                "MGPipe: Fatal{ProtocolCorruption, \"%s\"} more than %llu SEG_STAGE runs in "
+                                "one record; the audit fill would stop covering them",
+                                WireOpName(op),
+                                static_cast<unsigned long long>(sizeof(m_resolved) / sizeof(m_resolved[0])));
         }
         m_resolved[m_resolvedCount++] = blob;
         return true;
@@ -1532,15 +1566,13 @@ namespace MobileGL::MG_Remote::Wire {
             // Every run here has already been through Resolve, so this is unreachable today -
             // but it is the one place in the file where a wrap would be an arbitrary 0xDD
             // memset, and "unreachable" is not a reason to write the weaker test.
-            if (view.Base == nullptr || blob.Offset > view.Size ||
-                blob.Size > view.Size - blob.Offset) {
+            if (view.Base == nullptr || blob.Offset > view.Size || blob.Size > view.Size - blob.Offset) {
                 continue;
             }
             // R-2.5. The record has been applied and its bytes are retired, so an applier that
             // kept the pointer reads 0xDD next frame instead of bytes that merely happen to
             // still be there. Exactly the runs this record resolved, not a conservative window.
-            std::memset(static_cast<Uint8*>(view.Base) + blob.Offset, 0xDD,
-                        static_cast<SizeT>(blob.Size));
+            std::memset(static_cast<Uint8*>(view.Base) + blob.Offset, 0xDD, static_cast<SizeT>(blob.Size));
             m_poisonedBytes += blob.Size;
         }
         m_resolvedCount = 0;
@@ -1561,8 +1593,7 @@ namespace MobileGL::MG_Remote::Wire {
             if (!SessionLatchArmed()) return true;
             const SizeT index = static_cast<SizeT>(op);
             if (index == 0 || index >= static_cast<SizeT>(MGPWireOp::kOpCount)) {
-                return WireProtocolLatchAt("opcode", static_cast<Uint64>(op),
-                                           static_cast<Uint64>(MGPWireOp::kOpCount));
+                return WireProtocolLatchAt("opcode", static_cast<Uint64>(op), static_cast<Uint64>(MGPWireOp::kOpCount));
             }
             WireRecordLayout minimum{};
             (void)MGPipeWireRecordLayout(op, nullptr, minimum);
@@ -1577,8 +1608,7 @@ namespace MobileGL::MG_Remote::Wire {
     } // namespace
 
     Bool PipeWireDecoder::AdmitOrDecline(const Transport::RingRecordView& record) {
-        if ((record.flags & Transport::kRecPad) != 0 ||
-            record.kind == Transport::kRingPadRecordKind) {
+        if ((record.flags & Transport::kRecPad) != 0 || record.kind == Transport::kRingPadRecordKind) {
             return true; // DecodeAndApply's pad arm names it (R-9)
         }
         const Uint64 size = record.payloadSize + sizeof(MGPWireRecHeader);
@@ -1595,8 +1625,7 @@ namespace MobileGL::MG_Remote::Wire {
         if (!Valid()) {
             WireProtocolFatal("PipeWireDecoder::DecodeAndApply", "no control page or segment table");
         }
-        if ((record.flags & Transport::kRecPad) != 0 ||
-            record.kind == Transport::kRingPadRecordKind) {
+        if ((record.flags & Transport::kRecPad) != 0 || record.kind == Transport::kRingPadRecordKind) {
             // R-9: a pad does not advance seq, and both sides skip it BEFORE counting.
             // RingConsumer::Pop already does; one that reached here has been counted, and a
             // seq that drifted by one silently reads another call's reply slot.
@@ -1637,22 +1666,12 @@ namespace MobileGL::MG_Remote::Wire {
     }
 
     // ---------------------------------------------------------------------------------
-    // The 71 arms
+    // The decoder arms
     // ---------------------------------------------------------------------------------
-    //
-    // EVERY ARM ENDS IN AN EXISTING MGPipeApply* FREE FUNCTION, in the verb sink, or in
-    // `false`. None of them interprets a field: the packed MGPSubData::Target, the
-    // MGPImageView::Access encoding and MGPFramebufferState::DrawBuffers' -1 token are all
-    // read by the applier that already owns them, which is why table 0 could say "a decoder
-    // that open-codes it is the class-1 defect" and this file could obey.
-    //
-    // `false` means "this build deliberately does not implement it" and is the answer for the
-    // 30-odd rows off P5's reduced path (BRIEF §4's exclusion list: the fence family, the
-    // query family, compute, XFB, indirect, copy-region, GetTextureImage, GenerateMipmap,
-    // SetShaderBuffers, SetStreamOutputTargets, ResourceSubDataComplete). They are NOT
-    // unchecked: every one of them runs the same bounds gate, the same tail cross-check and
-    // the same blob honesty pass before it declines, so the phase that implements one inherits
-    // a validated record rather than a validation problem.
+    // Every arm ends in an existing MGPipeApply* function, in the verb sink, or in `false`. No arm
+    // interprets a field (the packed MGPSubData::Target, MGPImageView::Access, DrawBuffers' -1
+    // token): the applier that owns the encoding reads it. `false` declines a row this build does
+    // not implement, after the same bounds gate, tail cross-check and blob checks as every row.
     Bool PipeWireDecoder::ApplyChecked(MGPWireOp op, const void* record, Uint64 size) {
         const auto* base = static_cast<const Uint8*>(record);
         const void* payload = base + sizeof(MGPWireRecHeader);
@@ -1665,8 +1684,7 @@ namespace MobileGL::MG_Remote::Wire {
         WireRecordLayout layout{};
         const SizeT opIndex = static_cast<SizeT>(op);
         if (opIndex == 0 || opIndex >= static_cast<SizeT>(MGPWireOp::kOpCount)) {
-            return WireProtocolLatchAt("opcode", static_cast<Uint64>(op),
-                                       static_cast<Uint64>(MGPWireOp::kOpCount));
+            return WireProtocolLatchAt("opcode", static_cast<Uint64>(op), static_cast<Uint64>(MGPWireOp::kOpCount));
         }
         // With the opcode known, false here means a count bound in the layout latched.
         if (!MGPipeWireRecordLayout(op, payload, layout)) return false;
@@ -1674,15 +1692,16 @@ namespace MobileGL::MG_Remote::Wire {
         // record type)`; it CANNOT SEE THE TAIL, so this is the first thing that holds a
         // record declaring Count = 4000 while carrying 8 bytes to its own arithmetic.
         if (size != layout.TotalBytes) {
-            return SessionLatch(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"%s\"} the record declares Size=%llu and "
-                    "its own count fields describe %llu bytes (fixed payload %llu + tails "
-                    "%llu/%llu/%llu)",
-                    WireOpName(op), static_cast<unsigned long long>(size),
-                    static_cast<unsigned long long>(layout.TotalBytes),
-                    static_cast<unsigned long long>(layout.PayloadBytes),
-                    static_cast<unsigned long long>(layout.TailBytes[0]),
-                    static_cast<unsigned long long>(layout.TailBytes[1]),
-                    static_cast<unsigned long long>(layout.TailBytes[2]));
+            return SessionLatch(MGFatalFamily::ProtocolCorruption,
+                                "MGPipe: Fatal{ProtocolCorruption, \"%s\"} the record declares Size=%llu and "
+                                "its own count fields describe %llu bytes (fixed payload %llu + tails "
+                                "%llu/%llu/%llu)",
+                                WireOpName(op), static_cast<unsigned long long>(size),
+                                static_cast<unsigned long long>(layout.TotalBytes),
+                                static_cast<unsigned long long>(layout.PayloadBytes),
+                                static_cast<unsigned long long>(layout.TailBytes[0]),
+                                static_cast<unsigned long long>(layout.TailBytes[1]),
+                                static_cast<unsigned long long>(layout.TailBytes[2]));
         }
 
         // The record's own ordinal, which is its reply-slot id (R-3). 1-based, and m_applySeq
@@ -1692,31 +1711,16 @@ namespace MobileGL::MG_Remote::Wire {
         const auto tailAt = [&](Uint32 i) -> const Uint8* {
             return layout.TailBytes[i] != 0 ? base + layout.TailOffset[i] : nullptr;
         };
-        // The four Bool-returning appliers answer ACCEPTANCE, not "applied" (R-5: the client
-        // may not re-derive it, because an if-constexpr discard, a stale handle and a refused
-        // record are all invisible from the call site).
-        //
-        // IT NOW RIDES THE REPLY SLOT, AND THAT IS THE RULING THIS COMMENT ASKED FOR. The text
-        // that stood here said the answer could not ride a slot "until the integrator rules on
-        // which half of the contract moves (table 0 says these four use DECLINED; the
-        // catalogue gives them no slot)". Both halves have since moved the same way: ID-31
-        // gave `ResourceCreate` kReplySlot and `kMGPipeCallFlags` now carries the flag on all
-        // four (PipeWire.inc rows 2, 3, 47, 48), and P5 ruling R-17 states that the acceptance
-        // answers "come back through the reply slot inside the barrier's wait". So the
-        // conflict is resolved in favour of table 0, the pool reserves these seqs like any
-        // other, and `PostReply`'s own Fatal - which trips on a row with no kReplySlot - is
-        // what keeps this honest if a flag is ever taken away again.
-        //
-        // WITHOUT THIS THE CLIENT CANNOT RUN AT ALL: `ClientSession::EmitAndWait` asks the
-        // catalogue, not the caller, whether a row owns a slot, so all four would wait for an
-        // answer nobody wrote and take `Fatal{ReplyMissing}` inside the barrier. Recording the
-        // acceptance locally as well is kept, because `LastAcceptance()` and the two counters
-        // are what the monolith-side decoder cases are asserted on.
-        //
-        // OWNERSHIP: MG_Remote/Wire/* is package w1's and w1 is not in wave 2. This hunk is
-        // four lines inside one lambda, made under R-17 by c1 because it is the server half of
-        // the routing R-17 assigns, and it is called out in c1-v2.md so the integrator can
-        // move it if the call belongs elsewhere.
+        // The four Bool appliers (ResourceCreate, ResourceRespecify, ResourceSubData,
+        // SetTextureParams) answer acceptance, not "applied", and the client may not re-derive it:
+        // a discarded, stale-handle or refused record looks the same from the call site. The answer
+        // goes to the record's reply slot (the rows carry kReplySlot; a waiting client that finds
+        // none takes Fatal{ReplyMissing}) unless the producer set kRecNoReply in the ring framing
+        // flags; the client decides that per call (set_texture_params waits only for an
+        // unconfirmed object), so the opcode cannot. The local tally (LastAcceptance(), the
+        // counters) is kept either way; decoder tests assert it.
+        const Bool answerSkipped =
+            (static_cast<const MGPWireRecHeader*>(record)->Flags & static_cast<Uint16>(Transport::kRecNoReply)) != 0;
         const auto noteAcceptance = [&](Bool accepted) {
             m_lastAcceptanceKnown = true;
             m_lastAcceptance = accepted;
@@ -1725,10 +1729,19 @@ namespace MobileGL::MG_Remote::Wire {
             } else {
                 ++m_declined;
             }
+            // THE BOOKKEEPING ABOVE IS NOT CONDITIONAL, and the skip is placed BELOW it rather
+            // than around it on purpose: m_accepted / m_declined / LastAcceptance are the
+            // acceptance record (MG_Test asserts on them), while the PostReply below is the WIRE
+            // cost this bit exists to remove. A row whose answer is skipped still has to say what
+            // it decided - "nobody reads the answer" is not "nothing happened".
+            if (answerSkipped) {
+                ++m_skipped;
+                return;
+            }
+            ++m_answered;
             // DECLINED is a real answer and carries no payload (ReplySlot.h): the four Bool
             // rows say `false` with it, exactly as MapPersistent says nullptr with it.
-            PostReply(op, seq, accepted ? ReplySink::kStatusOk : ReplySink::kStatusDeclined,
-                      nullptr, 0);
+            PostReply(op, seq, accepted ? ReplySink::kStatusOk : ReplySink::kStatusDeclined, nullptr, 0);
         };
 
         switch (op) {
@@ -1758,7 +1771,7 @@ namespace MobileGL::MG_Remote::Wire {
             const auto& desc = *static_cast<const MGPResourceDesc*>(payload);
             // R-13.3: `initialBytes` IS ALWAYS NULL UNDER SPLIT. Initial content arrives as
             // resource_subdata records immediately after this one, which is what the texture
-            // path already does (TextureEmit.h:1137).
+            // path already does (ApplyRespecify in TextureEmit.h).
             //
             // The scope and exact mutable-level extent are one carrier value. Read each part
             // through the helpers; forgetting the presence byte would turn a whole-resource
@@ -1767,10 +1780,8 @@ namespace MobileGL::MG_Remote::Wire {
             const MGPRespecifiedLevel* scope = nullptr;
             if (!MGPipeRespecifyIsWholeResource(desc)) {
                 level = MGPipeMakeRespecifiedLevel(MGPipeRespecifiedUploadTargetOf(desc),
-                                                   MGPipeRespecifiedLevelOf(desc),
-                                                   MGPipeRespecifiedWidthOf(desc),
-                                                   MGPipeRespecifiedHeightOf(desc),
-                                                   MGPipeRespecifiedDepthOf(desc));
+                                                   MGPipeRespecifiedLevelOf(desc), MGPipeRespecifiedWidthOf(desc),
+                                                   MGPipeRespecifiedHeightOf(desc), MGPipeRespecifiedDepthOf(desc));
                 scope = &level;
             }
             noteAcceptance(MGPipeApplyResourceRespecify(desc, nullptr, scope));
@@ -1781,26 +1792,28 @@ namespace MobileGL::MG_Remote::Wire {
             MGPipeApplyResourceDestroy(*static_cast<const MGPHandleOnly*>(payload));
             return true;
 
-        case MGPWireOp::MapPersistent:
-            // R-6 / R-2.4: A CONSTANT DECLINE IN P5, and the applier is not called at all.
-            // Two reasons, and the second is the one worth writing down: the answer is a HOST
-            // POINTER, which cannot cross; and MGPWireRec_MapPersistent's payload is a bare
-            // MGPHandleOnly, so the record carries NEITHER the `size` NOR the `seedBytes` the
-            // entry point takes. The phase that lands a real map_persistent needs a payload
-            // change (MGPipeTypes.h, c0's file) before it can even call the applier.
-            //
-            // DECLINED is a real answer, not a failure: the three frontend sites already
-            // tolerate it (BufferObject.cpp:238, :603-606, :657-660).
-            //
-            // THE TIER IS CONSULTED HERE, AND IT IS THE SAME CONJUNCTION THE MONOLITH APPLIER
-            // USES (PipeApply.cpp's `Transport != Monolith && AdoptTierIsEmulate()`). The arm
-            // used to decline UNCONDITIONALLY and AdoptTier had no reference anywhere on the
-            // codec path, so MOBILEGL_IPC_ADOPT_TIER=0 and =1 - which contract §5 promises
-            // "parse and are Fatal at use, naming P11" - decoded as an ordinary DECLINED and
-            // the operator got a run that looked like a working T0. AdoptTierIsEmulate returns
-            // true at T2 and ABORTS at T0/T1 on its own named diagnostic, so the return value
-            // is deliberately not a branch: P5 declines at every tier it survives (R-6), and
-            // the two forbidden ones never get this far.
+        case MGPWireOp::MapPersistent: {
+            // P11 B2 (CONTRACT-P11.md B2): A T0 SESSION'S ADOPTION RIDES THIS RECORD. The verb
+            // sink takes the client's AHardwareBuffer for this seq off the aux socket and imports
+            // it (Server/AdoptInbox.h says why that wait cannot hang the apply thread); it answers
+            // for itself or says "not T0", and everything below is the T2 arm, unchanged.
+            Int32 t0Status = ReplySink::kStatusDeclined;
+            Uint64 inProcessBase = 0;
+            if (m_verbs != nullptr &&
+                m_verbs->OnMapPersistent(*static_cast<const MGPHandleOnly*>(payload), seq, t0Status, inProcessBase)) {
+                if (inProcessBase != 0)
+                    PostReply(op, seq, t0Status, &inProcessBase, sizeof(inProcessBase));
+                else
+                    PostReply(op, seq, t0Status, nullptr, 0);
+                return true;
+            }
+        }
+            // The T2 path declines without calling the applier: the answer would be a host
+            // pointer, which cannot cross, and the payload is a bare MGPHandleOnly without the size
+            // or seed bytes the applier takes. DECLINED is a real answer the frontend tolerates.
+            // AdoptTierIsEmulate() is asked as in MGPipeApplyMapPersistent, so a T0/T1 knob with no
+            // handshake-settled tier fails by name instead of passing as a silent T2; its value is
+            // ignored because every settled tier declines here.
             if (MG_Config::Transport != MG_Config::TransportMode::Monolith) {
                 (void)MG_Remote::Client::AdoptTierIsEmulate();
             }
@@ -1820,12 +1833,12 @@ namespace MobileGL::MG_Remote::Wire {
         case MGPWireOp::FenceStatus:
         case MGPWireOp::FenceWait: {
             Uint32 result = 0;
-            const Bool ok = m_verbs != nullptr &&
-                (op == MGPWireOp::FenceStatus
-                     ? m_verbs->OnFenceStatus(*static_cast<const MGPHandleOnly*>(payload), result)
-                     : m_verbs->OnFenceWait(*static_cast<const MGPFenceWait*>(payload), result));
-            PostReply(op, seq, ok ? ReplySink::kStatusOk : ReplySink::kStatusDeclined,
-                      ok ? &result : nullptr, ok ? sizeof(result) : 0);
+            const Bool ok =
+                m_verbs != nullptr && (op == MGPWireOp::FenceStatus
+                                           ? m_verbs->OnFenceStatus(*static_cast<const MGPHandleOnly*>(payload), result)
+                                           : m_verbs->OnFenceWait(*static_cast<const MGPFenceWait*>(payload), result));
+            PostReply(op, seq, ok ? ReplySink::kStatusOk : ReplySink::kStatusDeclined, ok ? &result : nullptr,
+                      ok ? sizeof(result) : 0);
             return ok;
         }
         case MGPWireOp::QueryCreate:
@@ -1841,22 +1854,24 @@ namespace MobileGL::MG_Remote::Wire {
         case MGPWireOp::QueryAvailable: {
             Uint32 result = 0;
             const Bool ok = m_verbs && m_verbs->OnQueryAvailable(*static_cast<const MGPHandleOnly*>(payload), result);
-            PostReply(op, seq, ok ? ReplySink::kStatusOk : ReplySink::kStatusDeclined,
-                      ok ? &result : nullptr, ok ? sizeof(result) : 0);
+            PostReply(op, seq, ok ? ReplySink::kStatusOk : ReplySink::kStatusDeclined, ok ? &result : nullptr,
+                      ok ? sizeof(result) : 0);
             return ok;
         }
         case MGPWireOp::QueryResult: {
             QueryResultReply result{};
-            const Bool ok = m_verbs && m_verbs->OnQueryResult(*static_cast<const MGPQueryResultRequest*>(payload), result);
-            PostReply(op, seq, ok ? ReplySink::kStatusOk : ReplySink::kStatusDeclined,
-                      ok ? &result : nullptr, ok ? sizeof(result) : 0);
+            const Bool ok =
+                m_verbs && m_verbs->OnQueryResult(*static_cast<const MGPQueryResultRequest*>(payload), result);
+            PostReply(op, seq, ok ? ReplySink::kStatusOk : ReplySink::kStatusDeclined, ok ? &result : nullptr,
+                      ok ? sizeof(result) : 0);
             return ok;
         }
         case MGPWireOp::QueryTimestamp: {
             Int64 result = 0;
-            const Bool ok = m_verbs && m_verbs->OnQueryTimestamp(*static_cast<const MGPTimestampRequest*>(payload), result);
-            PostReply(op, seq, ok ? ReplySink::kStatusOk : ReplySink::kStatusDeclined,
-                      ok ? &result : nullptr, ok ? sizeof(result) : 0);
+            const Bool ok =
+                m_verbs && m_verbs->OnQueryTimestamp(*static_cast<const MGPTimestampRequest*>(payload), result);
+            PostReply(op, seq, ok ? ReplySink::kStatusOk : ReplySink::kStatusDeclined, ok ? &result : nullptr,
+                      ok ? sizeof(result) : 0);
             return ok;
         }
 
@@ -1868,8 +1883,7 @@ namespace MobileGL::MG_Remote::Wire {
                 // Contract table 1 row 1: nothing reads Blob.Size today, so the decoder is
                 // where the record is held to it. The expected length is not a guess - the
                 // chunk table computes it from the mask the record itself carries.
-                const Uint64 expected =
-                    static_cast<Uint64>(MGPipePipelineChunkBlobBytes(desc.ChunkMask));
+                const Uint64 expected = static_cast<Uint64>(MGPipePipelineChunkBlobBytes(desc.ChunkMask));
                 if (!RequireDeclaredBlob(op, desc.Blob, *m_segments)) return false;
                 if (desc.Blob.Size != expected) {
                     return WireProtocolLatchAt("CreateRenderState.Blob", desc.Blob.Size, expected);
@@ -1894,7 +1908,7 @@ namespace MobileGL::MG_Remote::Wire {
         case MGPWireOp::CreateVertexElements: {
             const auto& desc = *static_cast<const MGPVertexElements*>(payload);
             // The blob's length cross-check against the two counts is the applier's already
-            // (PipeApply.cpp:1990-1999) and is the model every other row copies; the decoder
+            // (MGPipeApplyCreateVertexElements in PipeApply.cpp) and is the model every other row copies; the decoder
             // adds only what the applier cannot see, which is that the bytes exist at all.
             const void* blob = ResolveOrFatal(op, desc.Blob);
             if (blob == nullptr) return false;
@@ -1913,9 +1927,9 @@ namespace MobileGL::MG_Remote::Wire {
         case MGPWireOp::CreateSamplerState: {
             const auto& desc = *static_cast<const MGPSamplerDesc*>(payload);
             // R-13.1 gave this call its kHasBlob. The serialization IS the memcpy - a POD -
-            // and borderColorForm must survive BYTE FOR BYTE, because all three colour
+            // and borderColorForm must survive BYTE FOR BYTE, because all three color
             // representations are always numerically populated and it is the only thing that
-            // says which one the backend must use (MGPipeTypes.h:425-428).
+            // says which one the backend must use (MGPSamplerDesc in MGPipeTypes.h).
             if (!RequireDeclaredBlob(op, desc.Parameters, *m_segments)) return false;
             if (desc.Parameters.Size != sizeof(MobileGL::SamplerParameters)) {
                 return WireProtocolLatchAt("CreateSamplerState.Parameters", desc.Parameters.Size,
@@ -1947,10 +1961,10 @@ namespace MobileGL::MG_Remote::Wire {
         case MGPWireOp::CreateShaderState: {
             const auto& desc = *static_cast<const MGPProgramDesc*>(payload);
             // ONE ARCHIVE, NOT SEVEN RUNS - w1's ruling, and the cheapest one available.
-            // EncodeProgramArtifacts already serialises SpirvArtifacts::generatedSpirv, i.e.
+            // EncodeProgramArtifacts already serializes SpirvArtifacts::generatedSpirv, i.e.
             // every stage module, so Reflection names the WHOLE archive and Spirv[0..5] stay
             // undeclared. Shipping the modules a second time would double the largest record
-            // in the catalogue for no reader at all: MGPipeApplyCreateShaderState takes
+            // in the catalog for no reader at all: MGPipeApplyCreateShaderState takes
             // (desc, link*, spirv*) and reads the modules out of spirv->generatedSpirv -
             // PipeApply.cpp touches neither desc.Spirv[] nor desc.Reflection.
             //
@@ -1962,11 +1976,11 @@ namespace MobileGL::MG_Remote::Wire {
             for (Uint32 i = 0; i < 6; ++i) {
                 if (!CheckBlobIsHonest(op, desc.Spirv[i], *m_segments)) return false;
                 if (desc.Spirv[i].Size != 0) {
-                    return SessionLatch(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"CreateShaderState.Spirv[%u]\"} "
-                            "declares %llu bytes; under split the modules travel inside the "
-                            "Reflection archive and the six per-stage runs stay undeclared",
-                            static_cast<unsigned>(i),
-                            static_cast<unsigned long long>(desc.Spirv[i].Size));
+                    return SessionLatch(MGFatalFamily::ProtocolCorruption,
+                                        "MGPipe: Fatal{ProtocolCorruption, \"CreateShaderState.Spirv[%u]\"} "
+                                        "declares %llu bytes; under split the modules travel inside the "
+                                        "Reflection archive and the six per-stage runs stay undeclared",
+                                        static_cast<unsigned>(i), static_cast<unsigned long long>(desc.Spirv[i].Size));
                 }
             }
             const void* archiveBytes = ResolveOrFatal(op, desc.Reflection);
@@ -1984,8 +1998,7 @@ namespace MobileGL::MG_Remote::Wire {
             // ProgramArtifactsCodec.h.
             auto archive = MakeShared<MG_State::GLState::ProgramArchive>();
             if (!MG_State::GLState::DecodeProgramArchive(static_cast<const Uint8*>(archiveBytes),
-                                                         static_cast<SizeT>(desc.Reflection.Size),
-                                                         *archive)) {
+                                                         static_cast<SizeT>(desc.Reflection.Size), *archive)) {
                 // PH-5's ArchiveVector bound (ProgramArtifactsCodec.cpp) refuses here too: a
                 // vector count whose immediate allocation exceeds the archive's remaining bytes
                 // makes DecodeProgramArchive answer false.
@@ -2011,8 +2024,7 @@ namespace MobileGL::MG_Remote::Wire {
             const auto& dyn = *static_cast<const MGPDynamicState*>(payload);
             const void* chunks = nullptr;
             if (dyn.ChunkMask != 0) {
-                const Uint64 expected =
-                    static_cast<Uint64>(MGPipeDynamicChunkBlobBytes(dyn.ChunkMask));
+                const Uint64 expected = static_cast<Uint64>(MGPipeDynamicChunkBlobBytes(dyn.ChunkMask));
                 if (!RequireDeclaredBlob(op, dyn.Blob, *m_segments)) return false;
                 if (dyn.Blob.Size != expected) {
                     return WireProtocolLatchAt("SetDynamicState.Blob", dyn.Blob.Size, expected);
@@ -2059,14 +2071,14 @@ namespace MobileGL::MG_Remote::Wire {
             return true;
 
         case MGPWireOp::SetShaderBuffers: {
-            // P5e (sb, MG_Remote/CONTRACT-P5E.md §5.6): THE APPLIER ENTRY POINT EXISTS NOW and
+            // P5e (sb §5.6): THE APPLIER ENTRY POINT EXISTS NOW and
             // this is the row's sink. The paragraph that stood here said "no applier entry
             // point exists, and P5 does not invent one: the call is on BRIEF §4's exclusion
             // list" - true for the whole of P5 through P5d, and withdrawn by the phase whose
             // entire point is that the server stops walking the client's binding-point table.
             //
             // THE HOST-SPAN PASS STILL RUNS FIRST, and it runs whether or not the record is
-            // applied: kCapNeedsHostUboBytes is 0 for the whole of P5 (table 0), so the second
+            // applied: kCapNeedsHostUboBytes is RESERVED (P8-F, never published), so the second
             // tail is always absent here, and this pass is what says so out loud if it ever is
             // not. A span that was going to be refused must be refused BEFORE the applier has
             // stored the window it rides with.
@@ -2078,7 +2090,7 @@ namespace MobileGL::MG_Remote::Wire {
                     std::memcpy(&span, reinterpret_cast<const Uint8*>(spans) + i * sizeof(MGHostSpan),
                                 sizeof(MGHostSpan));
                     // ALL FOUR ARMS, the segment-range one included: this row and DrawVbo are
-                    // the only two host-span carriers in the catalogue, and an out-of-segment
+                    // the only two host-span carriers in the catalog, and an out-of-segment
                     // span used to pass every check here.
                     if (!CheckHostSpanIsHonest(span, *m_segments)) return false;
                 }
@@ -2096,7 +2108,7 @@ namespace MobileGL::MG_Remote::Wire {
             return false;
 
         case MGPWireOp::SetProgramBindings: {
-            // P5e, opcode 80 (MG_Remote/CONTRACT-P5E.md §1). c0e wrote the shape check and left
+            // P5e, opcode 80 (§1). c0e wrote the shape check and left
             // the arm declining; PACKAGE pg COMPLETES IT. What the record needs before its
             // consumer sees it is its shape - the three declared counts against their bounds
             // and the three-tail arithmetic, both of which MGPipeWireRecordLayout above has
@@ -2123,8 +2135,8 @@ namespace MobileGL::MG_Remote::Wire {
                 overrideNames.reserve(static_cast<SizeT>(count));
                 for (Uint64 i = 0; i < count; ++i) {
                     MGPProgramStorageOverride entry{};
-                    std::memcpy(&entry, reinterpret_cast<const Uint8*>(overrides) +
-                                            i * sizeof(MGPProgramStorageOverride),
+                    std::memcpy(&entry,
+                                reinterpret_cast<const Uint8*>(overrides) + i * sizeof(MGPProgramStorageOverride),
                                 sizeof(MGPProgramStorageOverride));
                     if (!CheckHostSpanIsHonest(entry.Name, *m_segments)) return false;
                     // THE NUL IS THE CLIENT'S AND IS CHECKED, not assumed: the emitter stages
@@ -2134,8 +2146,7 @@ namespace MobileGL::MG_Remote::Wire {
                     // cannot see.
                     const auto* name = static_cast<const char*>(
                         m_segments->Resolve(entry.Name.Seg, entry.Name.Offset, entry.Name.Size));
-                    if (entry.Name.Size == 0 || name == nullptr ||
-                        name[entry.Name.Size - 1] != '\0') {
+                    if (entry.Name.Size == 0 || name == nullptr || name[entry.Name.Size - 1] != '\0') {
                         return WireProtocolLatch("SetProgramBindings.StorageOverrides.Name",
                                                  "an override name span is empty or is not "
                                                  "NUL-terminated; the applier copies it as a C string");
@@ -2144,17 +2155,15 @@ namespace MobileGL::MG_Remote::Wire {
                 }
             }
             MGPipeApplySetProgramBindings(
-                bindings,
-                layout.TailBytes[0] != 0 ? reinterpret_cast<const Int32*>(tailAt(0)) : nullptr,
-                layout.TailBytes[1] != 0 ? reinterpret_cast<const MGPProgramSamplerUnit*>(tailAt(1))
-                                         : nullptr,
+                bindings, layout.TailBytes[0] != 0 ? reinterpret_cast<const Int32*>(tailAt(0)) : nullptr,
+                layout.TailBytes[1] != 0 ? reinterpret_cast<const MGPProgramSamplerUnit*>(tailAt(1)) : nullptr,
                 overrides, overrideNames.empty() ? nullptr : overrideNames.data());
             return true;
         }
 
         case MGPWireOp::SetGlobalConstants: {
             const auto& rec = *static_cast<const MGPGlobalConstants*>(payload);
-            // The length cross-check is the applier's (PipeApply.cpp:2784, against the
+            // The length cross-check is the applier's (PipeApply.cpp's MGPipeApplySetGlobalConstants, against the
             // program's GlobalUboSize, which this record does not carry). Under rule A it
             // stops being inert for the first time, which is the whole point of arming Size.
             const void* bytes = ResolveOrFatal(op, rec.Blob);
@@ -2186,31 +2195,11 @@ namespace MobileGL::MG_Remote::Wire {
             MGPipeApplySetDispatchProgram(*static_cast<const MGPHandleOnly*>(payload));
             return true;
 
-        case MGPWireOp::SetResidualValueState: {
-            // THE HARDEST ROW IN TABLE 1, and it is hard for a reason that does not show in
-            // the payload: MGPipeApplySetResidualValueState takes `const ResidualValueBlock&`
-            // - not a payload, not a const void* - and MGPResidualValueState is NEVER
-            // INSTANTIATED on the live path (PipeFill.cpp:2184 passes the block straight to
-            // the applier). So the encoder had to invent both the record fill and the blob
-            // fill, and this is the first code in the tree that reads either.
-            //
-            // The block is the blob, whole, and its size only ever ratchets DOWN
-            // (MGL_RESIDUAL_BLOCK_SIZE, 1248 -> 8 at P2, 0 at P13). Requiring exact equality
-            // rather than ">=" is what makes a client built against an older block a loud
-            // mismatch instead of a silently short read of CapabilityBits.
-            const auto& rec = *static_cast<const MGPResidualValueState*>(payload);
-            if (!RequireDeclaredBlob(op, rec.Blob, *m_segments)) return false;
-            if (rec.Blob.Size != sizeof(ResidualValueBlock)) {
-                return WireProtocolLatchAt("SetResidualValueState.Blob", rec.Blob.Size,
-                                           sizeof(ResidualValueBlock));
-            }
-            const void* bytes = ResolveOrFatal(op, rec.Blob);
-            if (bytes == nullptr) return false;
-            ResidualValueBlock block{};
-            std::memcpy(&block, bytes, sizeof(block));
-            MGPipeApplySetResidualValueState(block);
-            return true;
-        }
+        case MGPWireOp::SetResidualValueState:
+            // RETIRED (P13 W3c), on op 50's precedent: ResidualValueBlock is deleted, no client
+            // emits this row, and a record that claims it is declined after the bounds gate and
+            // the blob honesty pass above have run. The row stays because opcodes only grow.
+            return false;
 
         case MGPWireOp::SetTextureParams:
             noteAcceptance(MGPipeApplySetTextureParams(*static_cast<const MGPTextureParams*>(payload)));
@@ -2220,17 +2209,16 @@ namespace MobileGL::MG_Remote::Wire {
         case MGPWireOp::ResourceSubData: {
             const auto& rec = *static_cast<const MGPSubData*>(payload);
             const Bool hasExtent = rec.LevelWidth || rec.LevelHeight || rec.LevelDepth;
-            if (hasExtent && (rec.Target == kMGPipeResourceTargetBuffer || !rec.LevelWidth ||
-                    !rec.LevelHeight || !rec.LevelDepth || rec.LevelWidth > 0x7fffffffu ||
-                    rec.LevelHeight > 0x7fffffffu || rec.LevelDepth > 0x7fffffffu ||
-                    rec.UnionBox.X < 0 || rec.UnionBox.Y < 0 || rec.UnionBox.Z < 0 ||
-                    Uint64(rec.UnionBox.X) + rec.UnionBox.W > rec.LevelWidth ||
-                    Uint64(rec.UnionBox.Y) + rec.UnionBox.H > rec.LevelHeight ||
-                    Uint64(rec.UnionBox.Z) + rec.UnionBox.D > rec.LevelDepth))
+            if (hasExtent && (rec.Target == kMGPipeResourceTargetBuffer || !rec.LevelWidth || !rec.LevelHeight ||
+                              !rec.LevelDepth || rec.LevelWidth > 0x7fffffffu || rec.LevelHeight > 0x7fffffffu ||
+                              rec.LevelDepth > 0x7fffffffu || rec.UnionBox.X < 0 || rec.UnionBox.Y < 0 ||
+                              rec.UnionBox.Z < 0 || Uint64(rec.UnionBox.X) + rec.UnionBox.W > rec.LevelWidth ||
+                              Uint64(rec.UnionBox.Y) + rec.UnionBox.H > rec.LevelHeight ||
+                              Uint64(rec.UnionBox.Z) + rec.UnionBox.D > rec.LevelDepth))
                 return WireProtocolLatch("ResourceSubData.LevelExtent", "invalid full image extent or dirty box");
             // Rule A arms both halves. The buffer half already declared a real size in
-            // monolith and is cross-checked at PipeApply.cpp:702; THE TEXTURE HALF DECLARED 0
-            // (TextureEmit.h:1265-1267, on the grounds that the byte count was "the server's
+            // monolith and is cross-checked by PipeApply.cpp's SubDataBoxFault; THE TEXTURE HALF DECLARED 0
+            // (TextureEmit.h's EmitOneLevel, on the grounds that the byte count was "the server's
             // to compute") and under split it must declare too - a length the reader computes
             // from the record it is checking is not a bounds check.
             const Bool namesABuffer = rec.Target == kMGPipeResourceTargetBuffer;
@@ -2239,18 +2227,17 @@ namespace MobileGL::MG_Remote::Wire {
             // record could describe a real destination and declare no bytes. A box is either
             // EMPTY (every extent zero, which is how a pull that needs nothing is spelled) or
             // WHOLE; a partially-zero extent is neither, and no emitter produces one.
-            const Bool boxIsEmpty =
-                rec.UnionBox.W == 0 && rec.UnionBox.H == 0 && rec.UnionBox.D == 0;
-            const Bool boxIsWhole =
-                rec.UnionBox.W != 0 && rec.UnionBox.H != 0 && rec.UnionBox.D != 0;
+            const Bool boxIsEmpty = rec.UnionBox.W == 0 && rec.UnionBox.H == 0 && rec.UnionBox.D == 0;
+            const Bool boxIsWhole = rec.UnionBox.W != 0 && rec.UnionBox.H != 0 && rec.UnionBox.D != 0;
             if (!namesABuffer && !boxIsEmpty && !boxIsWhole) {
-                return SessionLatch(MGFatalFamily::ProtocolCorruption, "MGPipe: Fatal{ProtocolCorruption, \"ResourceSubData\"} the union box "
-                        "%ux%ux%u has a zero extent on some axes and not others; a box is "
-                        "either empty or whole",
-                        rec.UnionBox.W, rec.UnionBox.H, rec.UnionBox.D);
+                return SessionLatch(MGFatalFamily::ProtocolCorruption,
+                                    "MGPipe: Fatal{ProtocolCorruption, \"ResourceSubData\"} the union box "
+                                    "%ux%ux%u has a zero extent on some axes and not others; a box is "
+                                    "either empty or whole",
+                                    rec.UnionBox.W, rec.UnionBox.H, rec.UnionBox.D);
             }
-            const Bool carriesContent = namesABuffer ? MGPipeSubDataBufferSize(rec) != 0
-                                                     : (boxIsWhole || rec.RegionCount != 0);
+            const Bool carriesContent =
+                namesABuffer ? MGPipeSubDataBufferSize(rec) != 0 : (boxIsWhole || rec.RegionCount != 0);
             const void* bytes = nullptr;
             if (carriesContent) {
                 bytes = ResolveOrFatal(op, rec.Blob);
@@ -2258,8 +2245,7 @@ namespace MobileGL::MG_Remote::Wire {
             } else if (!CheckBlobIsHonest(op, rec.Blob, *m_segments)) {
                 return false;
             }
-            noteAcceptance(MGPipeApplyResourceSubData(
-                rec, bytes, reinterpret_cast<const MGPSubRegion*>(tailAt(0))));
+            noteAcceptance(MGPipeApplyResourceSubData(rec, bytes, reinterpret_cast<const MGPSubRegion*>(tailAt(0))));
             return true;
         }
 
@@ -2280,8 +2266,10 @@ namespace MobileGL::MG_Remote::Wire {
         }
 
         case MGPWireOp::ResourceSubDataComplete:
-            // The forward terminator of a SERVER-initiated texture pull (section 7.1). There
-            // is no client producer and no applier; the reverse channel is P7/P9.
+            // RETIRED (P9 W2). It was to be the forward terminator of a SERVER-initiated texture
+            // pull (section 7.1), and no such pull exists: a re-mint reads the GPU level and the
+            // server's own staged store. The row stays because opcodes
+            // only ever grow; no client emits it and a record that claims it is declined.
             return false;
 
         case MGPWireOp::ResourceFlushRange:
@@ -2289,17 +2277,16 @@ namespace MobileGL::MG_Remote::Wire {
             // drives rewrites its range from the AUTHORITATIVE SHADOW, which rule C makes
             // server-owned, so resource_subdata is already the only way bytes reach it and a
             // second way would be a forgeable one. AccessFlags cross verbatim, never
-            // normalised (PipeApply.h:902-903).
+            // normalized (MGPipeApplyResourceFlushRange in PipeApply.h).
             MGPipeApplyResourceFlushRange(*static_cast<const MGPFlushRange*>(payload), nullptr);
             return true;
 
-        case MGPWireOp::ResourceReadback:
-            // The BYTES go back in SEG_EVENT through OnBufferWriteback (contract table 1 row
-            // 22) - the destination is the client's shadow and the size is the resource's, not
-            // a fixed slot's - so the reply slot carries COMPLETION only.
-            MGPipeApplyResourceReadback(*static_cast<const MGPReadback*>(payload));
-            PostReply(op, seq, ReplySink::kStatusOk, nullptr, 0);
+        case MGPWireOp::ResourceReadback: {
+            // The reply carries the outcome. Any bytes travel through OnBufferWriteback.
+            const Bool accepted = MGPipeApplyResourceReadback(*static_cast<const MGPReadback*>(payload));
+            PostReply(op, seq, accepted ? ReplySink::kStatusOk : ReplySink::kStatusDeclined, nullptr, 0);
             return true;
+        }
 
         // P5b (CONTRACT-P5B.md): the two transfer verbs with no applier reach the sink like the
         // class-B five. resource_copy_region = glCopyImageSubData (i1), generate_mipmap =
@@ -2307,12 +2294,10 @@ namespace MobileGL::MG_Remote::Wire {
         // bounds gate above is the whole validation; what the sink does with a renderbuffer
         // endpoint or an emulation site is the contract's, not the codec's.
         case MGPWireOp::ResourceCopyRegion:
-            return m_verbs != nullptr &&
-                   m_verbs->OnResourceCopyRegion(*static_cast<const MGPCopyRegion*>(payload));
+            return m_verbs != nullptr && m_verbs->OnResourceCopyRegion(*static_cast<const MGPCopyRegion*>(payload));
 
         case MGPWireOp::GenerateMipmap:
-            return m_verbs != nullptr &&
-                   m_verbs->OnGenerateMipmap(*static_cast<const MGPMipPlan*>(payload));
+            return m_verbs != nullptr && m_verbs->OnGenerateMipmap(*static_cast<const MGPMipPlan*>(payload));
 
         case MGPWireOp::GetTextureImage:
             return m_verbs != nullptr &&
@@ -2326,7 +2311,7 @@ namespace MobileGL::MG_Remote::Wire {
             return m_verbs != nullptr && m_verbs->OnClear(*static_cast<const MGPClear*>(payload));
 
         case MGPWireOp::ReadPixels:
-            // P5 BLOCKS on read_pixels (ROADMAP.md:21) and the pixels come back in the reply
+            // P5 BLOCKS on read_pixels (ARCHITECTURE.md §13.1) and the pixels come back in the reply
             // slot, which is why ReplyPool::SlotBytes() is sized from the scenario's largest
             // read rather than guessed. MGPReadbackInfo has DstOffset/DstSize and no Seg on
             // purpose: in P5 the destination is ALWAYS SEG_REPLY (contract table 1 row 23).
@@ -2343,8 +2328,7 @@ namespace MobileGL::MG_Remote::Wire {
             MGHostSpan span{};
             if ((info.Flags & kDrawHasUserIndices) != 0) {
                 if (layout.TailCount != 2 || layout.TailBytes[1] != sizeof(MGHostSpan)) {
-                    return WireProtocolLatchAt("DrawVbo.userIndices", layout.TailBytes[1],
-                                               sizeof(MGHostSpan));
+                    return WireProtocolLatchAt("DrawVbo.userIndices", layout.TailBytes[1], sizeof(MGHostSpan));
                 }
                 std::memcpy(&span, tailAt(1), sizeof(span));
                 // ALL FOUR ARMS. WireVerbSink's header promises OnDrawVbo "a DECODED,
@@ -2352,8 +2336,7 @@ namespace MobileGL::MG_Remote::Wire {
                 // left SEG_STAGE reached the sink and that promise was false. P5b's d1 is what
                 // arms this path (client-side index arrays staged whole, CONTRACT-P5B.md d1).
                 if (!CheckHostSpanIsHonest(span, *m_segments)) return false;
-                if (!CheckDrawUserIndices(info, reinterpret_cast<const MGPDrawRange*>(tailAt(0)), span))
-                    return false;
+                if (!CheckDrawUserIndices(info, reinterpret_cast<const MGPDrawRange*>(tailAt(0)), span)) return false;
                 userIndices = &span;
             }
             // P5b d1: the indirect block, in the span's place. The layout already refused a
@@ -2362,15 +2345,13 @@ namespace MobileGL::MG_Remote::Wire {
             MGPDrawIndirect indirectBlock{};
             if ((info.Flags & kDrawIsIndirect) != 0) {
                 if (layout.TailCount != 2 || layout.TailBytes[1] != sizeof(MGPDrawIndirect)) {
-                    return WireProtocolLatchAt("DrawVbo.indirect", layout.TailBytes[1],
-                                               sizeof(MGPDrawIndirect));
+                    return WireProtocolLatchAt("DrawVbo.indirect", layout.TailBytes[1], sizeof(MGPDrawIndirect));
                 }
                 std::memcpy(&indirectBlock, tailAt(1), sizeof(indirectBlock));
                 indirect = &indirectBlock;
             }
             return m_verbs != nullptr &&
-                   m_verbs->OnDrawVbo(info, reinterpret_cast<const MGPDrawRange*>(tailAt(0)),
-                                      userIndices, indirect);
+                   m_verbs->OnDrawVbo(info, reinterpret_cast<const MGPDrawRange*>(tailAt(0)), userIndices, indirect);
         }
 
         case MGPWireOp::Present:
@@ -2382,20 +2363,17 @@ namespace MobileGL::MG_Remote::Wire {
         // an MGPipeApply* and none gains one (CONTRACT-P5B.md): the payloads are plain PODs the
         // bounds gate has already proved, so each arm hands over and stops.
         case MGPWireOp::LaunchGrid:
-            return m_verbs != nullptr &&
-                   m_verbs->OnLaunchGrid(*static_cast<const MGPGridInfo*>(payload));
+            return m_verbs != nullptr && m_verbs->OnLaunchGrid(*static_cast<const MGPGridInfo*>(payload));
 
         case MGPWireOp::MemoryBarrier:
-            return m_verbs != nullptr &&
-                   m_verbs->OnMemoryBarrier(*static_cast<const MGPMemoryBarrier*>(payload));
+            return m_verbs != nullptr && m_verbs->OnMemoryBarrier(*static_cast<const MGPMemoryBarrier*>(payload));
 
         case MGPWireOp::BeginStreamOutput:
             return m_verbs != nullptr &&
                    m_verbs->OnBeginStreamOutput(*static_cast<const MGPStreamOutputBegin*>(payload));
 
         case MGPWireOp::EndStreamOutput:
-            return m_verbs != nullptr &&
-                   m_verbs->OnEndStreamOutput(*static_cast<const MGPXfbAccounting*>(payload));
+            return m_verbs != nullptr && m_verbs->OnEndStreamOutput(*static_cast<const MGPXfbAccounting*>(payload));
 
         case MGPWireOp::PauseStreamOutput:
             return m_verbs != nullptr &&
@@ -2407,18 +2385,26 @@ namespace MobileGL::MG_Remote::Wire {
 
         // ---- the five P5b-appended verbs, opcodes 72..76 ---------------------------------------
         case MGPWireOp::BindShaderImage:
-            return m_verbs != nullptr &&
-                   m_verbs->OnBindShaderImage(*static_cast<const MGPImageBind*>(payload));
+            return m_verbs != nullptr && m_verbs->OnBindShaderImage(*static_cast<const MGPImageBind*>(payload));
 
         case MGPWireOp::PatchParameter:
-            return m_verbs != nullptr &&
-                   m_verbs->OnPatchParameter(*static_cast<const MGPPatchParameter*>(payload));
+            return m_verbs != nullptr && m_verbs->OnPatchParameter(*static_cast<const MGPPatchParameter*>(payload));
 
         case MGPWireOp::BindStreamOutput:
-            return m_verbs != nullptr &&
-                   m_verbs->OnBindStreamOutput(*static_cast<const MGPStreamOutputBind*>(payload));
+            return m_verbs != nullptr && m_verbs->OnBindStreamOutput(*static_cast<const MGPStreamOutputBind*>(payload));
         case MGPWireOp::DeleteStreamOutput:
             return m_verbs && m_verbs->OnDeleteStreamOutput(*static_cast<const MGPStreamOutputBind*>(payload));
+
+        // P9 (CONTRACT-P9.md §1): the pack-buffer readbacks. No reply sink on purpose - the
+        // destination is a resource handle and nothing is answered - so a sink that wanted
+        // one could only be reading the wrong row.
+        case MGPWireOp::ReadPixelsToBuffer:
+            return m_verbs != nullptr &&
+                   m_verbs->OnReadPixelsToBuffer(*static_cast<const MGPReadbackToBuffer*>(payload));
+
+        case MGPWireOp::GetTextureImageToBuffer:
+            return m_verbs != nullptr &&
+                   m_verbs->OnGetTextureImageToBuffer(*static_cast<const MGPReadbackToBuffer*>(payload));
 
         case MGPWireOp::SetStorageBlockBinding: {
             // The block name is the ONE string on the wire (CONTRACT-P5B.md i1): a kHasBlob
@@ -2447,22 +2433,42 @@ namespace MobileGL::MG_Remote::Wire {
 
         case MGPWireOp::CopyFramebufferToTexture:
             return m_verbs != nullptr &&
-                   m_verbs->OnCopyFramebufferToTexture(
-                       *static_cast<const MGPCopyFromFramebuffer*>(payload));
+                   m_verbs->OnCopyFramebufferToTexture(*static_cast<const MGPCopyFromFramebuffer*>(payload));
 
-        // ---- P5c's two control records, opcodes 77..78 (MG_Remote/CONTRACT-P5C.md §5) --------
-        //
-        // Fixed-size PODs the bounds gate has already proved; neither carries a blob, a tail
-        // or a reply, so each arm hands over and stops. ObjectDeath's null-handle refusal is
-        // the sink's, not the codec's: the codec proves SHAPES, and "the client emits nothing
-        // for an object that never crossed" (§5.2) is a contract fact about the peer.
+            // ---- P5c's two control records, opcodes 77..78 (§5) --------
+            //
+            // Fixed-size PODs the bounds gate has already proved; neither carries a blob, a tail
+            // or a reply, so each arm hands over and stops. ObjectDeath's null-handle refusal is
+            // the sink's, not the codec's: the codec proves SHAPES, and "the client emits nothing
+            // for an object that never crossed" (§5.2) is a contract fact about the peer.
         case MGPWireOp::ApplierReset:
-            return m_verbs != nullptr &&
-                   m_verbs->OnApplierReset(*static_cast<const MGPApplierReset*>(payload));
+            return m_verbs != nullptr && m_verbs->OnApplierReset(*static_cast<const MGPApplierReset*>(payload));
 
         case MGPWireOp::ObjectDeath:
-            return m_verbs != nullptr &&
-                   m_verbs->OnObjectDeath(*static_cast<const MGPHandleOnly*>(payload));
+            return m_verbs != nullptr && m_verbs->OnObjectDeath(*static_cast<const MGPHandleOnly*>(payload));
+
+        // ---- P14 S1 (docs/Disaggregated/design/11-state-ownership.md): bind_context, opcode 84.
+        //
+        // The third control record, and the applier_reset shape exactly: a fixed-size POD with
+        // no blob, no tail and no reply, so the generated bounds gate is the whole validation
+        // and the arm hands over. What the sink does with the token - "this session's current
+        // context" - is a session fact, not a shape.
+        case MGPWireOp::BindContext:
+            return m_verbs != nullptr && m_verbs->OnBindContext(*static_cast<const MGPBindContext*>(payload));
+
+        // ---- shared images, opcode 85.
+        //
+        // A fixed-size POD; every operation is answered, and a refusal is an answer (DECLINED,
+        // the sink logs why) rather than a fault: an import of a descriptor this server never
+        // exported is something a compositor is allowed to try.
+        case MGPWireOp::SharedImage: {
+            MGPSharedImageReply result{};
+            const Bool ok = m_verbs != nullptr &&
+                            m_verbs->OnSharedImage(*static_cast<const MGPSharedImageOp*>(payload), seq, result);
+            PostReply(op, seq, ok ? ReplySink::kStatusOk : ReplySink::kStatusDeclined, ok ? &result : nullptr,
+                      ok ? sizeof(result) : 0);
+            return ok;
+        }
 
         // ---- P5c rv (CONTRACT-P5C.md §5.3): the residual-value record, opcode 79 -------------
         //
@@ -2476,7 +2482,7 @@ namespace MobileGL::MG_Remote::Wire {
             return true;
 
         case MGPWireOp::SetSwapInterval:
-            // Class C, wave 3 (census-classC.md "static cross"); not a verb (FillPoints.def:21).
+            // Class C, wave 3 (census-classC.md "static cross"); not a verb (no MGP_FILL_VERB_LIST row).
             return false;
 
         case MGPWireOp::Flush:
@@ -2490,8 +2496,7 @@ namespace MobileGL::MG_Remote::Wire {
         case MGPWireOp::kInvalid:
         case MGPWireOp::kOpCount:
         default:
-            return WireProtocolLatchAt("opcode", static_cast<Uint64>(op),
-                                       static_cast<Uint64>(MGPWireOp::kOpCount));
+            return WireProtocolLatchAt("opcode", static_cast<Uint64>(op), static_cast<Uint64>(MGPWireOp::kOpCount));
         }
     }
 

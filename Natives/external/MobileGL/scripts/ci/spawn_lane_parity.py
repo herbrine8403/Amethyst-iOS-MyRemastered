@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+# MobileGL - scripts/ci/spawn_lane_parity.py
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Licensed under the GNU Lesser General Public License v3.0:
+#   https://www.gnu.org/licenses/gpl-3.0.txt
+#   https://www.gnu.org/licenses/lgpl-3.0.txt
+# SPDX-License-Identifier: LGPL-3.0-only
+# End of Source File Header
+
 """Exit gate 9.2: integration-spawn's case-name set equals integration-split's.
 
 WHY A GATE AND NOT A COMMENT. The two lanes are registered from one macro, so today they agree
@@ -17,11 +25,11 @@ runs", not "runs inproc"), and that arm's scenario is monolith-only by construct
 have a spawn counterpart, so it is named as an exception rather than allowed to widen the
 tolerance for everything else.
 
-P7 PACKAGE L ADDS THE SAME QUESTION FOR MAGMA, IN TWO TIERS, AND THE NORMALISATION IS
+P7 PACKAGE L ADDS THE SAME QUESTION FOR MAGMA, IN TWO TIERS, AND THE NORMALIZATION IS
 DIFFERENT ON PURPOSE. The Espryt half above strips the sub-lane tails `F1.` and `Ct.` because
 they name neither the case nor the arm. The Magma half must NOT: `RunAhead.Credit1.` and
 `RunAhead.Credit3.` are two entries of the same case, differing in the credit the lane pins, and
-a normaliser that dropped the tail would fold them together and then report an equal-sized set
+a normalizer that dropped the tail would fold them together and then report an equal-sized set
 that had silently lost one. So there the arm - and only the arm, the SECOND dotted segment - is
 what comes off.
 """
@@ -58,11 +66,26 @@ FIXTURE_ENTRIES = {"TcpServer.Start", "TcpServer.Stop"}
 #                          the server's own view/attachment identity out of this process.
 # A cross-process hold and a cross-process cache peek are server-side knobs neither exists yet;
 # until they do, naming the two scenarios here keeps the tolerance from widening for anything else.
-MAGMA_INPROC_ONLY = ("MagmaRunAheadScenario.", "MagmaWireCacheScenario.")
+#   DescriptorPoolGrowthScenario (P11 M2, the `.DescPool.` entry): both cases read the renderer's
+#                          pool census (DirectVulkan::GetDescriptorPoolCensus), an in-process read -
+#                          on spawn and tcp the pools live in the server process and the census
+#                          answers unavailable, so a copy there checks pixels under a name claiming
+#                          the pools. The pixels do run on every arm: the Espryt entries and the
+#                          Magma informational and full-suite tiers.
+#   `.Mip3DValidation.` (P8-SV, a TAIL): WireMipShapeScenario's 3D chain under the Khronos validation
+#                          layer, red on a vkCmdBlitImage VUID in the entry's own output and proving the
+#                          layer loaded from /proc/self/maps - both need the server's Vulkan instance
+#                          in this process. The knob-free `.Mip3D.` entries keep all three arms.
+#   `.SyncValidation.` (P14, a TAIL): TextureUploadBetweenDrawsScenario under the Khronos synchronization
+#                          validator, red on a SYNC-HAZARD line in the entry's own output and proving the
+#                          layer loaded from /proc/self/maps - the `.Mip3DValidation.` reason exactly. The
+#                          knob-free `.UploadBetweenDraws.` entries keep all three arms.
+MAGMA_INPROC_ONLY = ("MagmaRunAheadScenario.", "MagmaWireCacheScenario.", "DescriptorPoolGrowthScenario.",
+                     ".Mip3DValidation.", ".SyncValidation.")
 
 # P7 wave 2-B2: THE SANCTIONED ASYMMETRY THAT IS NOT INPROC-ONLY - these exist on split AND
 # spawn and cannot exist on tcp. Every MGITEST_MAGMA_FORCE_* knob is read BY THE SERVER
-# (WireFramebuffer.inc's getenv readers run on the apply thread), and a ctest ENVIRONMENT
+# (WireFramebuffer.cpp's getenv readers run on the apply thread), and a ctest ENVIRONMENT
 # property only reaches the process ctest starts, the CLIENT. Under inproc the server is a
 # thread of that process and under spawn ServerSpawn.cpp copies ::environ into the child, so
 # both see it; under tcp the server is the LANE-WIDE TcpServer.Start fixture, started once from
@@ -72,7 +95,7 @@ MAGMA_INPROC_ONLY = ("MagmaRunAheadScenario.", "MagmaWireCacheScenario.")
 # MEASURED (a temporary fatal in each of the three readers): all five knob=1 entries died on
 # split and on spawn and ALL FIVE PASSED on tcp.
 #
-# These are TAILS, not scenarios - the normaliser above keeps the sub-lane tail for the Magma
+# These are TAILS, not scenarios - the normalizer above keeps the sub-lane tail for the Magma
 # tier on purpose, so `.MsResolve1.` names the knob entry and `.MsResolve0.` (the default, which
 # does keep its tcp entry) is untouched.
 #
@@ -97,6 +120,30 @@ MAGMA_INPROC_ONLY = ("MagmaRunAheadScenario.", "MagmaWireCacheScenario.")
 # unit-private placeholder for an invalid image unit instead of a null descriptor - the
 # knob-free `.ImageUnitWindow.` copies of the same two cases keep their tcp entries. Two cases, so two
 # tails (one case each), as for `.Reclaim.`.
+# P10 B: the `.PrimGenReroute.` entries set MOBILEGL_MAGMA_PRIMGEN_QUERY_REROUTE=1, which the
+# SERVER's VulkanRenderer reads to pin the GL_PRIMITIVES_GENERATED reroute on - the knob-free
+# `.PrimGen.` copies (the bring-up probe's Auto verdict) keep their tcp entries. Eight cases, eight
+# tails.
+# P11 M2: the `.SplitRecording64.` entries set MOBILEGL_MAGMA_MAX_DRAWS_PER_COMMAND_BUFFER=64, which
+# the SERVER's VulkanRenderer reads (SplitOversizedRecording), and assert the line it latches - the
+# knob-free `.Oversized.` copies (the default budget, dev's control) keep their tcp entries. Eight
+# cases, eight tails.
+SPLIT_RECORDING_CASES = ("EveryDrawOfTheFrameLandsAcrossCommandBufferSplits",
+                         "ADepthOccluderDrawnBeforeTheSplitHidesADrawAfterIt",
+                         "AStencilMarkMadeBeforeTheSplitGatesADrawAfterIt",
+                         "BlendingAccumulatesOntoPixelsWrittenBeforeTheSplit",
+                         "AMultisampleTargetKeepsItsSamplesAcrossTheSplit",
+                         "OcclusionQueriesOpenAcrossTheSplitCountBothSides",
+                         "APrimitivesGeneratedQueryOpenAcrossTheSplitCountsBothSides",
+                         "ATransformFeedbackCaptureActiveAcrossTheSplitAppendsEveryDraw")
+PRIMGEN_REROUTE_CASES = ("CountsADrawMadeWithNoCaptureSpan",
+                         "CountsUnderRasterizerDiscardWithNoCaptureSpan",
+                         "CountsATessellatedPatchWithNoCaptureSpan",
+                         "ASpanMixingActiveAndInactiveDrawsAccumulatesBoth",
+                         "APausedSpanCountsACpuPricedDrawExactlyOnce",
+                         "APausedSpanCountsATessellatedPatchExactlyOnce",
+                         "APausedSpanCountsAnInstancedDrawExactlyOnce",
+                         "TheRerouteIsActuallyArmedWhenTheEnvironmentPinsItOn")
 MAGMA_SERVER_ENV_KNOB_NO_TCP = (".ShaderMip1.", ".ShaderMip2.", ".DepthMip.",
                                 ".DefaultBlitShape1.", ".MsResolve1.", ".StaleSerial.", ".MsFlip1.",
                                 ".MsResolveBug.", ".MsFlipBug.", ".MsResolveElide.",
@@ -106,7 +153,22 @@ MAGMA_SERVER_ENV_KNOB_NO_TCP = (".ShaderMip1.", ".ShaderMip2.", ".DepthMip.",
                                 ".Reclaim.MagmaWireReclaimScenario.RespecifyAndDrawEachStoreInOneFrameStaysWithinTheDeferredBudget",
                                 ".Reclaim.MagmaWireReclaimScenario.ManySmallRespecifyAndDrawRoundsStayUnderTheStoreCountCeiling",
                                 ".Reclaim.MagmaWireReclaimScenario.ADrawAfterTheEarlyReclaimFollowsTheNewStoreNotTheMemoizedHandle",
-                                ".Reclaim.MagmaWireReclaimScenario.DescriptorSetsRewindInsideOneLongFrameAfterTheirSubmitRetires")
+                                ".Reclaim.MagmaWireReclaimScenario.DescriptorSetsRewindInsideOneLongFrameAfterTheirSubmitRetires") + tuple(
+    f".PrimGenReroute.PrimitivesGeneratedNoXfbScenario.{case}" for case in PRIMGEN_REROUTE_CASES) + tuple(
+    f".SplitRecording64.OversizedRecordingSplitScenario.{case}" for case in SPLIT_RECORDING_CASES) + (
+    # P8-F: the mip shader-shape decline, forced by MGITEST_MAGMA_FORCE_SHADER_MIPMAP (server-read).
+    ".ShaderMipDecline.",
+    # P8-SV: the 1D depth chain's decline, forced by the same server-read knob.
+    ".ShaderMipDepth1D.",)
+
+
+# The stream-refusal assertion is TCP-only. The shared-segment fallback assertion
+# is required on split/spawn and listed in no_tcp above. Neither transport should
+# register the other assertion merely to skip it.
+MAGMA_TCP_ONLY = (".AdoptTier0.LargeArenaAdoptionScenario.AStreamSessionRefusesTheAdoptTierOnceByName",)
+# The shared-segment fallback assertion is spawn-only on Magma: the split arm is one process and
+# grants T0 in process (745f59bc), so it has no fallback to read.
+MAGMA_SPAWN_ONLY = (".AdoptTier0.LargeArenaAdoptionScenario.ASessionThatCannotRunT0FallsBackToT2OnceByName",)
 
 
 def lane_names(build_dir, label):
@@ -156,7 +218,7 @@ def tcp_lock_check(build_dir):
     return False
 
 
-def compare_arms(build_dir, tier, labels, inproc_only=(), no_tcp=()):
+def compare_arms(build_dir, tier, labels, inproc_only=(), no_tcp=(), only_on=None):
     """The three arms of one tier must name the same set after the arm segment comes off.
 
     `inproc_only` drops a key from the comparison for EVERY non-split arm; `no_tcp` drops it for
@@ -171,7 +233,7 @@ def compare_arms(build_dir, tier, labels, inproc_only=(), no_tcp=()):
         names = lane_names(build_dir, label) - FIXTURE_ENTRIES
         sets[arm] = arm_keys(names)
         print(f"{tier}: {label} has {len(names)} case entrie(s), "
-              f"{len(sets[arm])} after normalisation")
+              f"{len(sets[arm])} after normalization")
         if len(names) != len(sets[arm]):
             print(f"::error::{label}: {len(names) - len(sets[arm])} entry name(s) do not parse "
                   f"as <Backend>.<Arm>.<case>, so this comparison silently drops them: "
@@ -182,6 +244,24 @@ def compare_arms(build_dir, tier, labels, inproc_only=(), no_tcp=()):
         return False
     failed = False
     reference = "split"
+    # `only_on` maps an arm to the tails registered on that arm alone. Each tail must name
+    # something on its arm and nothing on any other; then it comes off the comparison.
+    for only_arm, tails in (only_on or {}).items():
+        if only_arm not in sets:
+            continue
+        for tail in tails:
+            hits = sorted(k for k in sets[only_arm] if tail in k)
+            if not hits:
+                print(f"::error::{tier}: the {only_arm}-only tail {tail!r} matches no {only_arm} entry - "
+                      f"an exception about nothing.", file=sys.stderr)
+                return True
+            elsewhere = sorted(k for arm, keys in sets.items() if arm != only_arm for k in keys if tail in k)
+            if elsewhere:
+                print(f"::error::{tier}: the {only_arm}-only tail {tail!r} also names non-{only_arm} "
+                      f"entries {elsewhere}.", file=sys.stderr)
+                return True
+            print(f"{tier}: {len(hits)} {only_arm}-only entrie(s) excluded from the comparison ({tail})")
+        sets[only_arm] = {k for k in sets[only_arm] if not any(only in k for only in tails)}
     comparable = {k for k in sets[reference]
                   if not any(only in k for only in inproc_only)}
     if len(comparable) != len(sets[reference]):
@@ -281,7 +361,8 @@ def main():
                             "spawn": "integration-magma-spawn",
                             "tcp": "integration-magma-tcp"},
                            inproc_only=MAGMA_INPROC_ONLY,
-                           no_tcp=MAGMA_SERVER_ENV_KNOB_NO_TCP)
+                           no_tcp=MAGMA_SERVER_ENV_KNOB_NO_TCP,
+                           only_on={"tcp": MAGMA_TCP_ONLY, "spawn": MAGMA_SPAWN_ONLY})
     failed |= compare_arms(args.build_dir, "magma informational tier",
                            {"split": "integration-magma-all-split",
                             "spawn": "integration-magma-all-spawn",

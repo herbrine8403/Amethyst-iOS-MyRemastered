@@ -17,7 +17,6 @@
 #include "Includes.h"
 #include <MG_Pipe/MGPipe.h>
 
-#if MOBILEGL_PIPE_PUSH
 #include <Config.h>
 // P5e (sb): the binding-point shutter cases drive the REAL glBindBufferBase entry point,
 // because the claim they make is about what a frontend mutator publishes.
@@ -28,90 +27,51 @@
 #include <MG_Impl/Pipe/Tracker.h>
 #include <MG_Impl/Pipe/VertexInputEmit.h>
 #include <MG_Pipe/MGPipeRenderStateSpans.h>
+#include <MG_Backend/MGPipe/PipeInputs.h>
 #include <MG_Pipe/PipeApply.h>
 #include <MG_Pipe/PipeMutation.h>
 #include <MG_State/GLState/Core.h>
 #include <MG_Util/Metrics/PipeStats.h>
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <string>
-#endif
 
 using namespace MobileGL;
 using namespace MobileGL::MG_Pipe;
 
 namespace {
     // The subsystem bitmask the tracker dispatches on is allocated in every build.
-    TEST(Tracker, SubsystemBitsDoNotOverlapTheBehaviourBit) {
-        EXPECT_EQ(kMGPipeSubsystemsMigratedAtP2 & kMGPipeBehaviourNoCsoContentAddressing, 0ull);
+    TEST(Tracker, SubsystemBitsDoNotOverlapTheBehaviorBit) {
+        EXPECT_EQ(kMGPipeSubsystemsMigratedAtP2 & kMGPipeBehaviorNoCsoContentAddressing, 0ull);
     }
 
-#if !MOBILEGL_PIPE_PUSH
-    // G2 REQUIRES THE PULL AND PUSH CTEST NAME SETS TO BE IDENTICAL, name for name. A
-    // push-only case therefore cannot be ABSENT from a pull build; it has to be there and
-    // SKIP, which is the shape PipeInputsTest.cpp established for the same reason. This list
-    // declares exactly the suite.name pairs the push build gets from the real cases below, so
-    // a case added on one side and forgotten on the other shows up as a ctest-name diff
-    // rather than as a test that silently is not there.
-#define MGL_TRACKER_TEST_LIST(X) \
-    X(TrackerAggregates, EveryAggregateStartsAtZero) \
-    X(TrackerAggregates, AVertexArrayAttributeMovesOnlyTheVaoAggregate) \
-    X(TrackerAggregates, AFramebufferObjectWriteMovesOnlyTheFramebufferAggregate) \
-    X(TrackerAggregates, AFramebufferDefaultSetterMovesOnlyTheFramebufferAggregate) \
-    X(TrackerAggregates, ATextureContentWriteMovesOnlyTheContentAggregate) \
-    X(TrackerAggregates, ATextureParameterMovesOnlyTheParamsAggregate) \
-    X(TrackerAggregates, ASamplerParameterMovesOnlyTheParamsAggregate) \
-    X(TrackerAggregates, ABufferRespecifyMovesOnlyTheBufferAggregate) \
-    X(TrackerAggregates, AVertexAttribDefaultMovesOnlyItsOwnAggregate) \
-    X(TrackerAggregates, ANoteWithoutALiveContextIsANoOp) \
-    X(TrackerWalk, EveryBitHasAName) \
-    X(TrackerWalk, OnlyTheFiveEmittedBitsNameASubsystem) \
-    X(TrackerWalk, TheFirstWalkOnAFreshContextPublishesEverything) \
-    X(TrackerWalk, SteadyStateEmitsNothing) \
-    X(TrackerWalk, BlendToggleReusesTwoCsos) \
-    X(TrackerWalk, ViewportDoesNotMintACso) \
-    X(TrackerWalk, WrapAroundRePushesButNeverMisses) \
-    X(TrackerWalk, AggregateGenerationCatchesABoundTextureMoving) \
-    X(TrackerWalk, ANaNPatchLevelEqualsItselfAndDoesNotFireForever) \
-    X(TrackerWalk, ThePixelPackShutterIsAByteCompareOfThePackHalfOnly) \
-    X(TrackerWalk, TheFireTalliesOnlyRunWhilePipeStatsIsOn) \
-    X(TrackerWalk, TheIndexBufferBitDoesNotFireOnAnUnrelatedBufferWrite) \
-    X(TrackerWalk, TheIndexBufferBitFiresWhenTheSlotVersionWrapsOntoADifferentBuffer) \
-    X(TrackerWalk, ABaseInstanceSurvivesTheFirstWalkOnAFreshContext) \
-    X(TrackerWalk, ASamplerBindAloneFiresTheSamplerStateBit) \
-    X(TrackerWalk, ARedundantDefaultBindStillPublishesAGrowingSamplerWindow) \
-    X(TrackerWalk, ARestagedProgramPipelineFiresTheProgramBits) \
-    X(TrackerWalk, ARelinkOfAStageProgramFiresTheProgramBits) \
-    X(TrackerWalk, UseProgramZeroLeavesTheBoundPipelineDrivingTheProgramBits) \
-    X(TrackerAggregates, ATextureStorageDefinitionMovesTheFramebufferAggregateToo) \
-    X(TrackerAggregates, ARenderbufferStorageDefinitionMovesTheFramebufferAggregate) \
-    X(TrackerWalk, AProgramSwitchAloneFiresTheSamplerViewBit) \
-    X(TrackerWalk, ATextureParameterAloneFiresTheSamplerViewBit) \
-    X(TrackerWalk, AProgramSwitchBetweenEqualImageUnitCountersFiresTheShaderImageBit) \
-    X(TrackerWalk, ARebindOfOneUniformPointToADifferentBufferFiresTheConstBufferBit) \
-    X(TrackerWalk, TheBindingPointBitsDoNotFireOnAnUnrelatedBufferWrite) \
-    X(TrackerAttribPayload, AFloatWriteCarriesTheFloatBitsAndNamesItsClass) \
-    X(TrackerAttribPayload, AnIntWriteCarriesTheIntWordsAndNamesItsClass) \
-    X(TrackerAttribPayload, AUintWriteCarriesTheUintWordsAndNamesItsClass) \
-    X(TrackerAttribPayload, TheSameNumbersWrittenThroughADifferentClassAreADifferentValue) \
-    X(TrackerShippedEmitter, ABlendToggleThroughTheValidatePointMintsTwoCsos) \
-    X(TrackerShippedEmitter, CollidingVaoShuttersStillPublishTheCurrentElementsAndBufferWindow) \
-    X(TrackerShippedEmitter, TheSteadyStateThroughTheValidatePointEmitsNothing) \
-    X(TrackerShippedEmitter, APushedAttributeDefaultTheApplierCannotReproduceIsRepaired) \
-    X(TrackerShippedEmitter, AViewportThroughTheValidatePointMintsNoCso) \
-    X(TrackerShippedEmitter, AClipDistanceEnableReArmsTheResidualBlock) \
-    X(TrackerShippedEmitter, AFreshContextRepublishesEveryVertexAttributeDefault) \
-    X(TrackerShippedEmitter, AFreshContextResetsTheApplierWithTheRenderStateSubsystemOff) \
-    X(TrackerShippedEmitter, ABaseInstancedDrawAfterAMakeCurrentPublishesItsOwnBaseInstance)
+    // A composite shutter is only as good as its mix: a collision is a missed fire. The pairs
+    // below collided under the hash_combine step the mix used to be - the second one on a
+    // phone, the third is bit 12's (bind generation, program units) pair that left a draw
+    // sampling the previous unit set's texture.
+    TEST(Tracker, ShutterMixSeparatesSmallCounterPairs) {
+        EXPECT_NE(MGPipeMixShutter(1, 64), MGPipeMixShutter(2, 1));
+        EXPECT_NE(MGPipeMixShutter(174, 37), MGPipeMixShutter(48, 8026));
+        const auto bit12 = [](Uint64 content, Uint64 params, Uint64 bind, Uint64 units) {
+            return MGPipeMixShutter(MGPipeMixShutter(MGPipeMixShutter(content, params), bind), units);
+        };
+        Vector<Uint64> seen;
+        for (Uint64 content = 0; content < 4; ++content)
+            for (Uint64 params = 0; params < 40; ++params)
+                for (Uint64 bind = 0; bind < 16; ++bind)
+                    for (Uint64 program = 1; program < 8; ++program)
+                        for (Uint64 version = 0; version < 8; ++version) {
+                            seen.push_back(bit12(content, params, bind, MGPipeMixShutter(program, version)));
+                        }
+        std::sort(seen.begin(), seen.end());
+        EXPECT_EQ(std::adjacent_find(seen.begin(), seen.end()), seen.end())
+            << "two distinct small states share a shutter value";
+    }
 
-#define MGL_DECLARE_PULL_SKIP(Suite, Name)                                                         \
-    TEST(Suite, Name) { GTEST_SKIP() << "compiled only under MOBILEGL_PIPE_PUSH"; }
-    MGL_TRACKER_TEST_LIST(MGL_DECLARE_PULL_SKIP)
-#undef MGL_DECLARE_PULL_SKIP
-#else
     using GLContext = MG_State::GLState::GLContext;
-    
+
     using MG_State::GLState::TextureObjectBase;
     using MobileGL::TextureTarget;
 
@@ -122,7 +82,7 @@ namespace {
     class TrackerAggregates : public ::testing::Test {
     protected:
         void SetUp() override {
-            m_previous = Move(MG_State::pGLContext);
+            m_previous = MG_State::pGLContext.Take();
             MG_State::pGLContext = MakeUnique<GLContext>();
         }
         void TearDown() override { MG_State::pGLContext = Move(m_previous); }
@@ -163,12 +123,13 @@ namespace {
             }
         }
 
-        UniquePtr<GLContext> m_previous;
+        SharedPtr<GLContext> m_previous;
     };
 
     TEST_F(TrackerAggregates, EveryAggregateStartsAtZero) {
         const Snapshot s = Snap();
-        for (SizeT i = 0; i < kAggregateCount; ++i) EXPECT_EQ(s.Values[i], 0ull);
+        for (SizeT i = 0; i < kAggregateCount; ++i)
+            EXPECT_EQ(s.Values[i], 0ull);
     }
 
     TEST_F(TrackerAggregates, AVertexArrayAttributeMovesOnlyTheVaoAggregate) {
@@ -238,7 +199,7 @@ namespace {
     }
 
     TEST_F(TrackerAggregates, ANoteWithoutALiveContextIsANoOp) {
-        UniquePtr<GLContext> held = Move(MG_State::pGLContext);
+        SharedPtr<GLContext> held = MG_State::pGLContext.Take();
         MGP_NOTE_AGGREGATE(BufferChange); // must not dereference a null context
         MG_State::pGLContext = Move(held);
         SUCCEED();
@@ -310,7 +271,7 @@ namespace {
     class TrackerWalk : public ::testing::Test {
     protected:
         void SetUp() override {
-            m_previous = Move(MG_State::pGLContext);
+            m_previous = MG_State::pGLContext.Take();
             MG_State::pGLContext = MakeUnique<GLContext>();
             m_savedPush = MG_Config::Features.PipePush;
             ResetTheServerSideSingletons();
@@ -335,12 +296,10 @@ namespace {
                 ++m_binds;
             }
             if (dirty & MGPipeDirtyBit(MGPipeDirty::NewRenderState)) {
-                m_lastDynamicMask = m_tracker.FreshlyPrimed()
-                                        ? ~0u
-                                        : MGPipeDynamicChunksThatMoved(live, m_tracker.Staged());
+                m_lastDynamicMask =
+                    m_tracker.FreshlyPrimed() ? ~0u : MGPipeDynamicChunksThatMoved(live, m_tracker.Staged());
             }
-            if (dirty & (MGPipeDirtyBit(MGPipeDirty::NewPipelineState) |
-                         MGPipeDirtyBit(MGPipeDirty::NewRenderState))) {
+            if (dirty & (MGPipeDirtyBit(MGPipeDirty::NewPipelineState) | MGPipeDirtyBit(MGPipeDirty::NewRenderState))) {
                 m_tracker.Staged() = live;
             }
             return dirty;
@@ -353,7 +312,7 @@ namespace {
         Uint64 m_payloadBytes = 0;
         Uint64 m_binds = 0;
         Uint64 m_savedPush = 0;
-        UniquePtr<GLContext> m_previous;
+        SharedPtr<GLContext> m_previous;
     };
 
     TEST_F(TrackerWalk, EveryBitHasAName) {
@@ -393,25 +352,20 @@ namespace {
         // the loop above, because "these three, together" is the phase's own scope statement.
         //
         // set_stream_output_targets stays UNEMITTED for the whole of P5e (XFB is lockstep by
-        // escalation, MG_Remote/CONTRACT-P5E.md §5.7) and still names the subsystem, for the
+        // escalation, the contract §5.7) and still names the subsystem, for the
         // same reason: the bit answers "which A/B switch owns this family's legacy arm", not
         // "is there a record on the wire for me today".
-        EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewConstBuffers),
-                  kMGPipeSubsystemBufferBindings);
-        EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewShaderBuffers),
-                  kMGPipeSubsystemBufferBindings);
-        EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewSoTargets),
-                  kMGPipeSubsystemBufferBindings);
+        EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewConstBuffers), kMGPipeSubsystemBufferBindings);
+        EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewShaderBuffers), kMGPipeSubsystemBufferBindings);
+        EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewSoTargets), kMGPipeSubsystemBufferBindings);
         // AND THE PHASE CONSTANT IS NOW THE WHOLE BIT SET: after P5e every dirty bit names a
         // subsystem, so the loop above has no "names none" case left to exercise, and this is
         // what says so rather than leaving the loop looking stronger than it is.
-        EXPECT_EQ(kMGPipeDirtyEmittedAtP5e,
-                  static_cast<Uint32>((Uint64{1} << kMGPipeDirtyCount) - 1u));
+        EXPECT_EQ(kMGPipeDirtyEmittedAtP5e, static_cast<Uint32>((Uint64{1} << kMGPipeDirtyCount) - 1u));
         EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewRenderState), kMGPipeSubsystemRenderState);
         EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewPixelPack), kMGPipeSubsystemPixelPack);
         EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewPatchState), kMGPipeSubsystemPatchState);
-        EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewVertexAttribDefaults),
-                  kMGPipeSubsystemVertexAttribDefaults);
+        EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewVertexAttribDefaults), kMGPipeSubsystemVertexAttribDefaults);
         // P3a's three, one subsystem: an operator who clears bit 8 gets the whole legacy
         // vertex-input arm rather than two thirds of it.
         EXPECT_EQ(MGPipeSubsystemForDirty(MGPipeDirty::NewVertexElements), kMGPipeSubsystemVertexInput);
@@ -433,8 +387,7 @@ namespace {
         // that started naming it would gate the emission twice and the two gates would
         // disagree the first time one of them was edited.
         for (SizeT i = 0; i < kMGPipeDirtyCount; ++i) {
-            EXPECT_NE(MGPipeSubsystemForDirty(static_cast<MGPipeDirty>(i)),
-                      kMGPipeSubsystemTextureResources)
+            EXPECT_NE(MGPipeSubsystemForDirty(static_cast<MGPipeDirty>(i)), kMGPipeSubsystemTextureResources)
                 << kMGPipeDirtyNames[i];
         }
     }
@@ -454,7 +407,8 @@ namespace {
         Walk();
         const Uint64 mintsAfterFirst = m_cache.GetCounters().Mints;
         const Uint64 bindsAfterFirst = m_binds;
-        for (int i = 0; i < 8; ++i) EXPECT_EQ(Walk(), 0u) << "walk " << i << " fired with nothing moved";
+        for (int i = 0; i < 8; ++i)
+            EXPECT_EQ(Walk(), 0u) << "walk " << i << " fired with nothing moved";
         EXPECT_EQ(m_cache.GetCounters().Mints, mintsAfterFirst);
         EXPECT_EQ(m_binds, bindsAfterFirst);
     }
@@ -506,7 +460,7 @@ namespace {
     // RenderState's two shutters are Uint16 and the tracker widens them in its OWN state,
     // never in MG_State. A wrap must cost an extra re-push at worst and never a missed one.
     TEST_F(TrackerWalk, WrapAroundRePushesButNeverMisses) {
-        Walk(); // prime
+        Walk();                       // prime
         constexpr int kMoves = 70000; // past 65535 with room to spare
         Uint64 fired = 0;
         for (int i = 0; i < kMoves; ++i) {
@@ -515,8 +469,7 @@ namespace {
             Ctx().SetLineWidth((i & 1) ? 2.0f : 3.0f);
             if (Walk() & MGPipeDirtyBit(MGPipeDirty::NewRenderState)) ++fired;
         }
-        EXPECT_EQ(fired, static_cast<Uint64>(kMoves))
-            << "a Uint16 wrap swallowed a render-state change";
+        EXPECT_EQ(fired, static_cast<Uint64>(kMoves)) << "a Uint16 wrap swallowed a render-state change";
         m_cache.Reset();
     }
 
@@ -542,8 +495,7 @@ namespace {
     // itself, which float equality does not do and a byte compare does.
     TEST_F(TrackerWalk, ANaNPatchLevelEqualsItselfAndDoesNotFireForever) {
         Walk(); // prime
-        Ctx().SetPatchDefaultOuterLevel(
-            FloatVec4(std::numeric_limits<Float>::quiet_NaN(), 1.0f, 1.0f, 1.0f));
+        Ctx().SetPatchDefaultOuterLevel(FloatVec4(std::numeric_limits<Float>::quiet_NaN(), 1.0f, 1.0f, 1.0f));
         EXPECT_NE(Walk() & MGPipeDirtyBit(MGPipeDirty::NewPatchState), 0u);
         EXPECT_EQ(Walk() & MGPipeDirtyBit(MGPipeDirty::NewPatchState), 0u)
             << "a NaN patch level re-fired against itself";
@@ -558,8 +510,7 @@ namespace {
         EXPECT_EQ(Walk() & MGPipeDirtyBit(MGPipeDirty::NewPixelPack), 0u);
         // The UNPACK half has no carrier at all, so it must not move the pack shutter.
         Ctx().SetPixelStoreParam(PixelStoreParam::UnpackAlignment, 8);
-        EXPECT_EQ(Walk() & MGPipeDirtyBit(MGPipeDirty::NewPixelPack), 0u)
-            << "an unpack write moved the PACK shutter";
+        EXPECT_EQ(Walk() & MGPipeDirtyBit(MGPipeDirty::NewPixelPack), 0u) << "an unpack write moved the PACK shutter";
         m_cache.Reset();
     }
 
@@ -640,8 +591,7 @@ namespace {
         Walk();
         Walk();
         const Uint32 family = MGPipeDirtyBit(MGPipeDirty::NewConstBuffers) |
-                              MGPipeDirtyBit(MGPipeDirty::NewShaderBuffers) |
-                              MGPipeDirtyBit(MGPipeDirty::NewSoTargets);
+                              MGPipeDirtyBit(MGPipeDirty::NewShaderBuffers) | MGPipeDirtyBit(MGPipeDirty::NewSoTargets);
         ASSERT_EQ(m_tracker.LastDirty() & family, 0u)
             << "the steady state must be quiet before the interesting half of this case";
 
@@ -696,7 +646,8 @@ namespace {
     TEST_F(TrackerWalk, TheIndexBufferBitFiresWhenTheSlotVersionWrapsOntoADifferentBuffer) {
         const SharedPtr<MG_State::GLState::BufferObject> objects[3] = {
             Ctx().CreateBufferObject(1), Ctx().CreateBufferObject(2), Ctx().CreateBufferObject(3)};
-        for (const auto& object : objects) object->Respecify(64, nullptr);
+        for (const auto& object : objects)
+            object->Respecify(64, nullptr);
         auto& slot = Ctx().GetBoundVertexArray()->GetIndexBufferBindingSlot();
 
         slot.Bind(objects[0]);
@@ -713,7 +664,8 @@ namespace {
         // the version and the bound object share a parity - 65536 changes always land back on
         // the object they started from, and the wrap is unobservable. Cycling three lands on
         // objects[65536 % 3] == objects[1] at exactly the same raw version.
-        for (Uint32 i = 1; i <= 65536u; ++i) slot.Bind(objects[i % 3]);
+        for (Uint32 i = 1; i <= 65536u; ++i)
+            slot.Bind(objects[i % 3]);
         ASSERT_EQ(slot.GetVersion(), versionAtStart) << "the version did not come back round";
         ASSERT_EQ(slot.GetBoundObject(), objects[1]) << "the binding did not land on a different buffer";
 
@@ -968,7 +920,7 @@ namespace {
     class TrackerAttribPayload : public ::testing::Test {
     protected:
         void SetUp() override {
-            m_previous = Move(MG_State::pGLContext);
+            m_previous = MG_State::pGLContext.Take();
             MG_State::pGLContext = MakeUnique<GLContext>();
         }
         void TearDown() override { MG_State::pGLContext = Move(m_previous); }
@@ -988,7 +940,7 @@ namespace {
             return bits;
         }
 
-        UniquePtr<GLContext> m_previous;
+        SharedPtr<GLContext> m_previous;
     };
 
     TEST_F(TrackerAttribPayload, AFloatWriteCarriesTheFloatBitsAndNamesItsClass) {
@@ -1002,8 +954,7 @@ namespace {
         // frontend's converted int view travels too - 1.5f's int VIEW is 1, and the carrier
         // that used to send the float bits into all three views would be sending 0x3FC00000
         // where the frontend holds 1.
-        EXPECT_EQ(value.IntView[0],
-                  static_cast<Uint32>(Ctx().GetCurrentVertexAttribute(3).intValue[0]));
+        EXPECT_EQ(value.IntView[0], static_cast<Uint32>(Ctx().GetCurrentVertexAttribute(3).intValue[0]));
         EXPECT_NE(value.FloatView[0], value.IntView[0]);
     }
 
@@ -1057,7 +1008,7 @@ namespace {
     class TrackerShippedEmitter : public ::testing::Test {
     protected:
         void SetUp() override {
-            m_previous = Move(MG_State::pGLContext);
+            m_previous = MG_State::pGLContext.Take();
             MG_State::pGLContext = MakeUnique<GLContext>();
             m_savedPush = MG_Config::Features.PipePush;
             MG_Config::Features.PipePush = kMGPipeSubsystemsMigratedAtP2;
@@ -1075,20 +1026,20 @@ namespace {
         static const MGPipeCsoCache::Counters& Cso() { return MGPipeCsoCacheInstance().GetCounters(); }
 
         Uint64 m_savedPush = 0;
-        UniquePtr<GLContext> m_previous;
+        SharedPtr<GLContext> m_previous;
     };
 
     TEST_F(TrackerShippedEmitter, CollidingVaoShuttersStillPublishTheCurrentElementsAndBufferWindow) {
-        MG_Config::Features.PipePush = kMGPipeSubsystemsMigratedAtP2 | kMGPipeSubsystemResources |
-                                       kMGPipeSubsystemVertexInput;
+        MG_Config::Features.PipePush =
+            kMGPipeSubsystemsMigratedAtP2 | kMGPipeSubsystemResources | kMGPipeSubsystemVertexInput;
         using MG_State::GLState::VertexArrayObject;
         const SharedPtr<VertexArrayObject> a = Ctx().CreateVertexArrayObject(1);
         const SharedPtr<VertexArrayObject> b = Ctx().CreateVertexArrayObject(2);
         const auto buffer = Ctx().CreateBufferObject(1);
         buffer->Respecify(256, nullptr);
         for (Uint location : {0u, 1u}) {
-            a->SetAttributeFormat(location, location == 0 ? 3 : 2, DataType::Float32, false, 20,
-                                  location == 0 ? 0 : 12, false);
+            a->SetAttributeFormat(location, location == 0 ? 3 : 2, DataType::Float32, false, 20, location == 0 ? 0 : 12,
+                                  false);
             a->BindAttributeBuffer(location, buffer);
             a->EnableAttribute(location);
         }
@@ -1110,8 +1061,8 @@ namespace {
         const Uint32 firstB = b->GetConfigVersion() + 1;
         for (Uint32 candidate = firstA; candidate < firstA + 4096; ++candidate) {
             const Uint64 hash = oldMix(a->GetLifetimeId(), candidate);
-            const Uint64 other = (hash ^ b->GetLifetimeId()) - kCombine -
-                                  (b->GetLifetimeId() << 6) - (b->GetLifetimeId() >> 2);
+            const Uint64 other =
+                (hash ^ b->GetLifetimeId()) - kCombine - (b->GetLifetimeId() << 6) - (b->GetLifetimeId() >> 2);
             if (other < firstB || other >= firstB + 4096) continue;
             versionA = candidate;
             versionB = static_cast<Uint32>(other);
@@ -1122,8 +1073,7 @@ namespace {
             // Change a disabled attribute, leaving the enabled 0/1 versus 0
             // windows intact. No private lifetime/version field is overwritten.
             while (vao.GetConfigVersion() < version) {
-                vao.SetAttributeFormat(31, 4, DataType::Float32, !vao.GetAttribute(31).Normalized,
-                                       16, 0, false);
+                vao.SetAttributeFormat(31, 4, DataType::Float32, !vao.GetAttribute(31).Normalized, 16, 0, false);
             }
         };
         advanceConfig(*a, versionA);
@@ -1139,8 +1089,7 @@ namespace {
         // shutter leaves A bound with attribute 1 still enabled: the phone's
         // exact "buffer-window location=1 window=0+1" mismatch.
         advanceConfig(*b, versionB);
-        ASSERT_EQ(oldMix(a->GetLifetimeId(), a->GetConfigVersion()),
-                  oldMix(b->GetLifetimeId(), b->GetConfigVersion()));
+        ASSERT_EQ(oldMix(a->GetLifetimeId(), a->GetConfigVersion()), oldMix(b->GetLifetimeId(), b->GetConfigVersion()));
         Ctx().BindVertexArray(2);
         Draw();
         const MGPipeHandle handleB = MGPipeApplier().BoundVertexElements;
@@ -1226,12 +1175,12 @@ namespace {
     // that reads the PIPELINE version - which is what this emitter used - never re-arms for
     // those eight, and nothing can see it downstream: a block that is not emitted cannot
     // diverge, so the trip wire is simply disarmed.
+    // P13 W3c: the residual block is gone, so the case now asserts what the re-arm stood in for -
+    // that the capability itself reaches the applier's assembled block on the next draw.
     TEST_F(TrackerShippedEmitter, AClipDistanceEnableReArmsTheResidualBlock) {
         Draw();
-        ASSERT_TRUE(MGPipeApplier().HasResidual) << "the priming draw sent no residual block";
-        // Poison the server's copy so a re-emission is the only thing that can restore it.
-        MGPipeApplier().Residual = ResidualValueBlock{};
-        MGPipeApplier().HasResidual = false;
+        ASSERT_FALSE(MobileGL::MG_Pipe::gPipeInputs->IsCapabilityEnabled(CapabilityInput::ClipDistance0))
+            << "the premise is gone: a fresh context already has clip distance 0 enabled";
 
         Ctx().SetCapability(CapabilityInput::ClipDistance0, true);
         // The premise: this moved the render-state counter and NOT the pipeline one.
@@ -1241,11 +1190,8 @@ namespace {
             << "the premise is gone: a clip-distance enable now moves the pipeline version";
         EXPECT_EQ(static_cast<Uint16>(Ctx().GetPipelineStateVersion()), pipelineBefore);
 
-        ASSERT_TRUE(MGPipeApplier().HasResidual)
-            << "a capability change that moves only m_version never re-armed the residual block";
-        const Uint64 bit = Uint64{1} << static_cast<SizeT>(CapabilityInput::ClipDistance0);
-        EXPECT_NE(MGPipeApplier().Residual.CapabilityBits & bit, 0ull)
-            << "the re-emitted block does not carry the capability that moved";
+        EXPECT_TRUE(MobileGL::MG_Pipe::gPipeInputs->IsCapabilityEnabled(CapabilityInput::ClipDistance0))
+            << "a capability change that moves only m_version never reached the applier's block";
     }
 
     // MAJOR 3 of round 2's review, pinned. A fresh context resets the tracker's staging
@@ -1263,14 +1209,13 @@ namespace {
         ASSERT_EQ(MGPipeVertexAttribDefaultsLastHeader().Count, 1u)
             << "a steady context published more than the one attribute that moved";
 
-        // A different context, whose 32 defaults are the value-initialised {0,0,0,1} the
+        // A different context, whose 32 defaults are the value-initialized {0,0,0,1} the
         // tracker's own reset produces - so a diff against the staging mirror finds nothing.
         MG_State::pGLContext = MakeUnique<GLContext>();
         Draw();
         const MGPVertexAttribDefaults header = MGPipeVertexAttribDefaultsLastHeader();
-        EXPECT_EQ(header.Count, 32u)
-            << "a fresh context published " << header.Count
-            << " attribute defaults; the server's mirror still holds the previous context's";
+        EXPECT_EQ(header.Count, 32u) << "a fresh context published " << header.Count
+                                     << " attribute defaults; the server's mirror still holds the previous context's";
         EXPECT_EQ(header.Mask, 0xFFFFFFFFu);
     }
 
@@ -1316,8 +1261,8 @@ namespace {
     // BaseInstance in, or the SECOND draw at a different base instance over the same buffer
     // set would be suppressed as unchanged and the server would keep the first one's shift.
     TEST_F(TrackerShippedEmitter, ABaseInstancedDrawAfterAMakeCurrentPublishesItsOwnBaseInstance) {
-        MG_Config::Features.PipePush = kMGPipeSubsystemsMigratedAtP2 | kMGPipeSubsystemResources |
-                                       kMGPipeSubsystemVertexInput;
+        MG_Config::Features.PipePush =
+            kMGPipeSubsystemsMigratedAtP2 | kMGPipeSubsystemResources | kMGPipeSubsystemVertexInput;
         Draw(); // prime this context, so the switch below is a real make-current
         ASSERT_EQ(MGPipeApplier().VertexFetchBaseInstance, 0u);
 
@@ -1339,8 +1284,7 @@ namespace {
         EXPECT_EQ(MGPipeApplier().VertexBufferCount, 1u);
         const Uint64 hashAtSeven = MGPipeVertexInputEmitterInstance().LastVertexBuffers().ContentHash;
         EXPECT_EQ(hashAtSeven,
-                  MGPipeVertexBufferSetContentHash(MGPipeVertexInputEmitterInstance().LastEntries().data(), 0,
-                                                   1, 7))
+                  MGPipeVertexBufferSetContentHash(MGPipeVertexInputEmitterInstance().LastEntries().data(), 0, 1, 7))
             << "the emitted set's ContentHash does not include the base instance it went out with";
 
         // CONSUMED by the verb that carried it: the next plain draw sees 0 again, and the
@@ -1362,12 +1306,172 @@ namespace {
         // stand into the next verb. A draw with no context is a no-op; its argument must not
         // outlive it.
         MGPipeSetPendingBaseInstance(11);
-        UniquePtr<GLContext> parked = Move(MG_State::pGLContext);
+        SharedPtr<GLContext> parked = MG_State::pGLContext.Take();
         Draw();
         EXPECT_EQ(MGPipePendingBaseInstance(), 0u)
             << "the no-live-context exit left the draw's base instance standing for the next verb";
         MG_State::pGLContext = Move(parked);
     }
 
-#endif // MOBILEGL_PIPE_PUSH
+    // ===================================================================================
+    // Bits 11-14 across the contexts of one share group (C8)
+    // ===================================================================================
+    //
+    // Textures, renderbuffers and samplers belong to the share group, but the aggregates
+    // bits 11-14 read are bumped on the context a change is made THROUGH. These change an
+    // object through context B and then walk context A with B never walking in between -
+    // what a second thread drawing into its own context does, and on one thread the shape
+    // that leaves the monolith's one tracker latched on A (no context switch reaches it).
+    class TrackerShareGroup : public ::testing::Test {
+    protected:
+        void SetUp() override {
+            m_previous = MG_State::pGLContext.Take();
+            const auto group = MakeShared<MG_State::GLState::ShareGroupState>();
+            m_a = MakeShared<GLContext>(group);
+            m_b = MakeShared<GLContext>(group);
+            MakeLive(m_a);
+        }
+        void TearDown() override { MG_State::pGLContext = Move(m_previous); }
+
+        // The live context is the one MGP_NOTE_AGGREGATE lands on.
+        static void MakeLive(const SharedPtr<GLContext>& ctx) { MG_State::pGLContext = ctx; }
+
+        Uint32 WalkA() {
+            MakeLive(m_a);
+            return m_tracker.Update(*m_a, MGPipeVerbClass::kDraw);
+        }
+        // Prime A and prove the steady state, so whatever fires next is the change's.
+        void PrimeA() {
+            WalkA();
+            ASSERT_EQ(WalkA(), 0u) << "the fixture did not reach a steady state";
+        }
+
+        static void ExpectFired(Uint32 dirty, MGPipeDirty bit, const char* why) {
+            EXPECT_NE(dirty & MGPipeDirtyBit(bit), 0u)
+                << kMGPipeDirtyNames[static_cast<SizeT>(bit)] << " did not fire on A: " << why;
+        }
+
+        MGPipeTracker m_tracker;
+        SharedPtr<GLContext> m_a;
+        SharedPtr<GLContext> m_b;
+        SharedPtr<GLContext> m_previous;
+    };
+
+    TEST_F(TrackerShareGroup, OnlyASecondContextMakesTheWalkReadTheShareClocks) {
+        EXPECT_TRUE(m_a->GetShareGroup()->HasSeveralContexts());
+        const GLContext solo;
+        EXPECT_FALSE(solo.GetShareGroup()->HasSeveralContexts());
+    }
+
+    // glTexParameteri through B on a texture A samples: completeness (bit 12's null view),
+    // the effective sampler (bit 13) and the image window (bit 14) all moved.
+    TEST_F(TrackerShareGroup, ATextureParameterThroughASiblingFiresTheUnitSetBits) {
+        const auto& tex = m_a->CreateTextureObject(1, TextureTarget::Texture2D);
+        ASSERT_TRUE(tex != nullptr);
+        ASSERT_EQ(m_b->GetTextureObject(1), tex) << "the premise is ONE texture seen by both contexts";
+        PrimeA();
+
+        MakeLive(m_b);
+        tex->SetMaxLevel(4);
+        const Uint32 dirty = WalkA();
+        ExpectFired(dirty, MGPipeDirty::NewSamplerViews, "a sibling's glTexParameteri moved completeness");
+        ExpectFired(dirty, MGPipeDirty::NewSamplers, "a sibling's glTexParameteri moved the sampler state");
+        ExpectFired(dirty, MGPipeDirty::NewShaderImages, "a sibling's glTexParameteri moved the image window");
+        EXPECT_EQ(WalkA(), 0u) << "the share clocks fire forever";
+    }
+
+    TEST_F(TrackerShareGroup, ATextureUploadThroughASiblingFiresTheViewAndImageBits) {
+        const auto& tex = m_a->CreateTextureObject(1, TextureTarget::Texture2D);
+        ASSERT_TRUE(tex != nullptr);
+        PrimeA();
+
+        MakeLive(m_b);
+        static_cast<TextureObjectBase*>(tex.get())->BumpContentVersion();
+        const Uint32 dirty = WalkA();
+        ExpectFired(dirty, MGPipeDirty::NewSamplerViews, "a sibling's upload can define the level a view needs");
+        ExpectFired(dirty, MGPipeDirty::NewShaderImages, "a sibling's upload moved the image window's input");
+        EXPECT_EQ(WalkA(), 0u);
+    }
+
+    // F-3 across contexts: set_framebuffer_state inlines an attachment's format and extent, so
+    // B redefining the storage of a texture attached to A's framebuffer has to re-emit A's.
+    TEST_F(TrackerShareGroup, ATextureStorageDefinitionThroughASiblingFiresTheFramebufferBit) {
+        const auto& tex = m_a->CreateTextureObject(1, TextureTarget::Texture2D);
+        ASSERT_TRUE(tex != nullptr);
+        const auto& fbo = m_a->CreateFramebufferObject(1);
+        ASSERT_TRUE(fbo != nullptr);
+        fbo->AttachTexture(FramebufferAttachmentType::Color0, tex, TextureUploadTarget::Texture2D);
+        m_a->GetFramebufferBindingSlot(FramebufferTarget::Draw).Bind(fbo);
+        PrimeA();
+
+        MakeLive(m_b);
+        tex->SetInternalFormat(MobileGL::TextureInternalFormat::RGBA8);
+        const Uint32 dirty = WalkA();
+        ExpectFired(dirty, MGPipeDirty::NewFramebuffer, "A's attachment was redefined through B (F-3)");
+        ExpectFired(dirty, MGPipeDirty::NewSamplerViews, "the definition moved the params aggregate too");
+        EXPECT_EQ(WalkA(), 0u);
+    }
+
+    TEST_F(TrackerShareGroup, ARenderbufferStorageThroughASiblingFiresTheFramebufferBit) {
+        const auto& rbo = m_a->CreateRenderbufferObject(1);
+        ASSERT_TRUE(rbo != nullptr);
+        rbo->AllocateStorage(IntVec2{4, 4});
+        const auto& fbo = m_a->CreateFramebufferObject(1);
+        ASSERT_TRUE(fbo != nullptr);
+        fbo->AttachRenderbuffer(FramebufferAttachmentType::Color0, rbo);
+        m_a->GetFramebufferBindingSlot(FramebufferTarget::Draw).Bind(fbo);
+        PrimeA();
+
+        MakeLive(m_b);
+        rbo->AllocateStorage(IntVec2{8, 8});
+        const Uint32 dirty = WalkA();
+        ExpectFired(dirty, MGPipeDirty::NewFramebuffer, "A's attached renderbuffer was resized through B");
+        EXPECT_EQ(WalkA(), 0u);
+    }
+
+    TEST_F(TrackerShareGroup, ASamplerParameterThroughASiblingFiresTheSamplerBit) {
+        const auto& sampler = m_a->CreateSamplerObject(1);
+        ASSERT_TRUE(sampler != nullptr);
+        PrimeA();
+
+        MakeLive(m_b);
+        sampler->SetWrapS(MobileGL::SamplerWrapMode::ClampToEdge);
+        const Uint32 dirty = WalkA();
+        ExpectFired(dirty, MGPipeDirty::NewSamplers, "a sibling's glSamplerParameteri moved the CSO");
+        EXPECT_EQ(WalkA(), 0u);
+    }
+
+    // The split shape: one tracker per context, and B walks as well. B's own walk sees its own
+    // aggregate; A's sees the clock.
+    TEST_F(TrackerShareGroup, EachContextsOwnTrackerSeesTheSiblingsChange) {
+        const auto& tex = m_a->CreateTextureObject(1, TextureTarget::Texture2D);
+        ASSERT_TRUE(tex != nullptr);
+        MGPipeTracker trackerB;
+        PrimeA();
+        MakeLive(m_b);
+        trackerB.Update(*m_b, MGPipeVerbClass::kDraw);
+        ASSERT_EQ(trackerB.Update(*m_b, MGPipeVerbClass::kDraw), 0u);
+
+        tex->SetMaxLevel(4);
+        EXPECT_NE(trackerB.Update(*m_b, MGPipeVerbClass::kDraw) & MGPipeDirtyBit(MGPipeDirty::NewSamplers), 0u);
+        ExpectFired(WalkA(), MGPipeDirty::NewSamplers, "B's tracker saw the change and A's did not");
+        EXPECT_EQ(WalkA(), 0u);
+        MakeLive(m_b);
+        EXPECT_EQ(trackerB.Update(*m_b, MGPipeVerbClass::kDraw), 0u)
+            << "B fired again with nothing moved: its own change reached it twice";
+    }
+
+    // The claim the share clocks rest on for the program bits: a program is a group object too,
+    // but bits 6-8 read its versions off the object itself, so a change through B already
+    // reaches A's walk with no clock at all.
+    TEST_F(TrackerShareGroup, AProgramChangeThroughASiblingNeedsNoShareClock) {
+        const Uint program = m_a->CreateProgram();
+        m_a->UseProgram(program);
+        PrimeA();
+
+        MakeLive(m_b);
+        m_b->GetProgramObject(program)->MarkUBOContentDirty();
+        ExpectFired(WalkA(), MGPipeDirty::NewGlobalConstants, "a sibling's glUniform* on the program in use");
+    }
+
 } // namespace

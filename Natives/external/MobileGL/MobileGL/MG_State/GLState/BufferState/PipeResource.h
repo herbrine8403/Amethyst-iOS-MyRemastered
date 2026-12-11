@@ -9,8 +9,10 @@
 #pragma once
 #include <Includes.h>
 #include <MG_Util/Types.h>
+#include <atomic>
 #include <bit>
 #include <new>
+#include <utility>
 #include <vector>
 
 namespace MobileGL::MG_State::GLState {
@@ -31,7 +33,7 @@ namespace MobileGL::MG_State::GLState {
     // page-aligned shadow (page-granular in SIZE as well, in a split build - see
     // ShadowAllocationBytesFor) owns every byte of every page it occupies, which is what
     // lets the persistent-map mprotect tracker write-protect the mapped range's containing
-    // pages without ever covering a neighbour allocation's byte (a foreign thread with
+    // pages without ever covering a neighbor allocation's byte (a foreign thread with
     // signals blocked faulting on a shared page is a process kill).
     // GL_MIN_MAP_BUFFER_ALIGNMENT keeps answering 64 - over-aligning an allocation is
     // invisible to the application, and a glMapBufferRange base that is page-aligned is
@@ -53,11 +55,9 @@ namespace MobileGL::MG_State::GLState {
     // never exceed what was allocated. The pull build keeps the exact count and does not
     // see this function at all: it has no tracker to spend the rounding on, and G1 holds
     // its symbol set and .text byte-identical only if allocate()'s own text does not move.
-#if MOBILEGL_BUILD_DISAGGREGATED
     inline constexpr SizeT ShadowAllocationBytesFor(SizeT count) {
         return (count + SHADOW_ALLOCATION_ALIGNMENT - 1) & ~(SHADOW_ALLOCATION_ALIGNMENT - 1);
     }
-#endif
 
     // Allocator that gives every allocation SHADOW_ALLOCATION_ALIGNMENT (and, in a split
     // build, a page-granular size - see ShadowAllocationBytesFor). Deliberately minimal: the
@@ -73,13 +73,8 @@ namespace MobileGL::MG_State::GLState {
 
         T* allocate(SizeT count) {
             if (count == 0) return nullptr;
-#if MOBILEGL_BUILD_DISAGGREGATED
             return static_cast<T*>(::operator new(ShadowAllocationBytesFor(count * sizeof(T)),
                                                   std::align_val_t{SHADOW_ALLOCATION_ALIGNMENT}));
-#else
-            return static_cast<T*>(
-                ::operator new(count * sizeof(T), std::align_val_t{SHADOW_ALLOCATION_ALIGNMENT}));
-#endif
         }
         void deallocate(T* pointer, SizeT) noexcept {
             ::operator delete(pointer, std::align_val_t{SHADOW_ALLOCATION_ALIGNMENT});
@@ -98,15 +93,38 @@ namespace MobileGL::MG_State::GLState {
     // Byte store for anything the application may end up holding a mapped pointer into.
     using MapAlignedData = std::vector<Uint8, MapAlignedAllocator<Uint8>>;
 
+    // MapAlignedAllocator whose resize leaves new bytes uninitialized: for stores whose bytes
+    // are all written before they are read, where zero-filling would be pure cost.
+    template <typename T>
+    struct MapAlignedUninitAllocator : MapAlignedAllocator<T> {
+        MapAlignedUninitAllocator() noexcept = default;
+        template <typename U>
+        MapAlignedUninitAllocator(const MapAlignedUninitAllocator<U>&) noexcept {}
+
+        template <typename U>
+        void construct(U* pointer) noexcept {
+            ::new (static_cast<void*>(pointer)) U;
+        }
+        template <typename U, typename... Args>
+        void construct(U* pointer, Args&&... args) {
+            ::new (static_cast<void*>(pointer)) U(std::forward<Args>(args)...);
+        }
+    };
+
+    // The write-map staging store: an invalidating map leaves its contents undefined, and
+    // every other map copies the current contents over the whole mapped range first.
+    using MapStagingData = std::vector<Uint8, MapAlignedUninitAllocator<Uint8>>;
+
     // Opaque, refcounted handle to the backend's GPU storage for one buffer
     // (the driver-side resource). The active backend derives from it and attaches
-    // its own payload (VkBufferResource / GLESBufferResource). Held by PipeResource.
+    // its own payload (GLESBufferResource); since P13 it is held by the backend's own
+    // handle-keyed table, never by the frontend object.
     class BackendBufferResource {
     public:
         virtual ~BackendBufferResource() = default;
     };
 
-    // Mesa pipe_resource analogue for a GL buffer's storage. It owns the buffer's
+    // The storage resource behind a GL buffer object. It owns the buffer's
     // bytes and its backend GPU resource, and abstracts WHERE the authoritative
     // bytes live so no caller has to branch on the mode:
     //
@@ -126,22 +144,24 @@ namespace MobileGL::MG_State::GLState {
     // alias Data = Vector<Uint8> used for the shadow.)
     class PipeResource {
     public:
-        Uint8* Bytes() { return m_gpuMapped != nullptr ? static_cast<Uint8*>(m_gpuMapped) : m_shadow->data(); }
+        Uint8* Bytes() { return const_cast<Uint8*>(std::as_const(*this).Bytes()); }
         const Uint8* Bytes() const {
-            return m_gpuMapped != nullptr ? static_cast<const Uint8*>(m_gpuMapped) : m_shadow->data();
+            if (IsGpuResident()) return static_cast<const Uint8*>(m_gpuMapped);
+            if (m_shadow->size() != m_shadowSize) ResizeShadow(m_shadowSize);
+            return m_shadow->data();
         }
 
-        // True once the buffer's bytes have been adopted into backend GPU memory.
-        Bool IsGpuResident() const { return m_gpuMapped != nullptr; }
+        Bool IsGpuResident() const { return m_gpuMapped != nullptr && !IsResidentMapRevoked(); }
+        Bool IsResidentMapRevoked() const { return m_mapLifetime && !m_mapLifetime->load(std::memory_order_acquire); }
 
         // Shadow (re)allocation for non-persistent storage (glBufferData /
         // glBufferStorage before any persistent map). Mirrors the previous
         // power-of-two reserve + exact resize of the old m_dataPtr.
-        void ResizeShadow(SizeT size) {
+        void ResizeShadow(SizeT size) const {
             const SizeT reserved = std::bit_ceil(size == 0 ? SizeT{1} : size);
             m_shadow->reserve(reserved);
             m_shadow->resize(size);
-#if MOBILEGL_BUILD_DISAGGREGATED
+            m_shadowSize = size;
             // RECORDED HERE, NOT INFERRED FROM capacity(). `reserved` is the count this
             // call asked the allocator for, so ShadowAllocationBytesFor(reserved) is the
             // block the allocator handed back whenever this reserve reallocated - and when
@@ -155,14 +175,12 @@ namespace MobileGL::MG_State::GLState {
             // under-report costs nothing: the tracker still needs rangeEnd <= extent, and
             // size <= reserved always.
             m_shadowExtent = ShadowAllocationBytesFor(reserved);
-#endif
         }
         // Direct shadow access, used only by the backend's upload-from-shadow path,
         // which never runs for a GPU-resident (persistent) buffer.
         MapAlignedData& Shadow() { return *m_shadow; }
         const MapAlignedData& Shadow() const { return *m_shadow; }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
         // The extent of the shadow's heap allocation in bytes, as ResizeShadow asked for
         // it: every byte of [Bytes(), Bytes() + this) belongs to this shadow and to
         // nothing else, and the extent is a whole number of SHADOW_ALLOCATION_ALIGNMENT
@@ -172,20 +190,18 @@ namespace MobileGL::MG_State::GLState {
         // kill). Zero for an adopted (GPU-resident) store, whose shadow was released, and
         // for a shadow that was never sized; the tracker excludes both.
         SizeT ShadowAllocationBytes() const { return m_gpuMapped != nullptr ? 0 : m_shadowExtent; }
-#endif
 
         // Transition to persistent GPU residency: adopt the backend's coherent
         // mapped base as the source of truth and drop the CPU shadow. The caller
         // must have already seeded the GPU memory from the shadow (via the backend
         // AcquirePersistentMap op) before calling this.
-        void AdoptPersistentMap(void* mappedBase) {
+        void AdoptPersistentMap(void* mappedBase, SharedPtr<const std::atomic<Bool>> lifetime) {
             m_gpuMapped = mappedBase;
+            m_mapLifetime = std::move(lifetime);
             m_shadow->clear();
             m_shadow->shrink_to_fit();
-#if MOBILEGL_BUILD_DISAGGREGATED
             // The block is gone with the shrink; the next ResizeShadow records the next one.
             m_shadowExtent = 0;
-#endif
         }
 
         // Give the adoption back: the bytes resolve against the shadow again (which
@@ -195,12 +211,10 @@ namespace MobileGL::MG_State::GLState {
         // "unmap": a persistent map the application holds outlives every unmap by
         // definition, and the calls that could redefine such a buffer's store are
         // errors the frontend refuses before reaching here.
-        void ReleasePersistentMap() { m_gpuMapped = nullptr; }
-
-        // Backend GPU resource, owned here in both modes.
-        const SharedPtr<BackendBufferResource>& Backend() const { return m_backend; }
-        void SetBackend(SharedPtr<BackendBufferResource> backend) { m_backend = std::move(backend); }
-        SharedPtr<BackendBufferResource> ReleaseBackend() { return std::move(m_backend); }
+        void ReleasePersistentMap() {
+            m_gpuMapped = nullptr;
+            m_mapLifetime.reset();
+        }
 
     private:
         // MapAlignedData, not Data: a read-only glMapBuffer hands the application this very
@@ -208,10 +222,9 @@ namespace MobileGL::MG_State::GLState {
         // GL_MIN_MAP_BUFFER_ALIGNMENT grid for either to satisfy ARB_map_buffer_alignment.
         SharedPtr<MapAlignedData> m_shadow = MakeShared<MapAlignedData>();
         void* m_gpuMapped = nullptr;
-        SharedPtr<BackendBufferResource> m_backend;
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // See ShadowAllocationBytes. Split-only so the pull build's layout does not move (G1).
-        SizeT m_shadowExtent = 0;
-#endif
+        SharedPtr<const std::atomic<Bool>> m_mapLifetime;
+        // Kept separately from the shadow vector, which is empty while the store is borrowed.
+        mutable SizeT m_shadowExtent = 0;
+        mutable SizeT m_shadowSize = 0;
     };
 } // namespace MobileGL::MG_State::GLState

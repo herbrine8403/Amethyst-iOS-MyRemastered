@@ -15,6 +15,11 @@
 #include "TextureUnit.h"
 
 namespace MobileGL::MG_State::GLState {
+    // The one place a texture object's concrete type is chosen for a target. Shared because the
+    // share group's texture table and the context's per-target default texture objects both
+    // build through it.
+    SharedPtr<ITextureObject> MakeTextureObjectForTarget(Uint index, TextureTarget target);
+
     struct ImageTextureBinding {
         SharedPtr<ITextureObject> Texture;
         GLint Level = 0;
@@ -33,18 +38,20 @@ namespace MobileGL::MG_State::GLState {
             Access = access;
             Format = format;
             ++Version;
-#if MOBILEGL_PIPE_PUSH
             // P4a D-A4 / final review M-A: the EARLIEST producer of kMGPipeBindShaderImage. The
-            // ImageBindableHint the bit feeds is the prevention half of the texture-remint stall
-            // class (a texture the server knows may be image-bound is allocated image-bindable
-            // up front), so it has to reach the applier before the texture's first sync - at
+            // ImageBindableHint the bit feeds prevents the texture re-mint (a texture the server
+            // knows may be image-bound is allocated image-bindable up front, P9 W2), so it has
+            // to reach the applier before the texture's first sync - at
             // the bind, not at the next validate point's image walk. Push-only through the
             // contract's door, like every other hook in this directory (G1).
             if (Texture) MG_Pipe::MGPipeNoteTextureImageBound(*Texture);
-#endif
         }
     };
 
+    // The per-context half of the texture state: the texture units (and their per-target
+    // bindings), the image unit bindings, the active unit, and the default texture objects
+    // (name 0), which GL scopes to the context rather than the share group. The named texture
+    // objects and their name space belong to the share group (ShareGroupState).
     class TextureState {
     public:
         // Capacity of the combined texture-unit state arrays (indexed by glActiveTexture unit).
@@ -56,30 +63,20 @@ namespace MobileGL::MG_State::GLState {
         static constexpr int MAX_PER_STAGE_TEXTURE_IMAGE_UNITS = 32;
 
         TextureState();
-        void GenerateNames(Uint number, Vector<Uint>& textures);
-        const SharedPtr<ITextureObject>& CreateTextureObject(Uint index, TextureTarget target);
-        // glTextureView (GL 4.6 core 8.18). `storageOwner` must already be a texture with
-        // immutable storage and must NOT itself be a view - the caller composes a view-of-a-view
-        // onto the root first, and passes the composed (root-relative) level/layer range here.
-        const SharedPtr<ITextureObject>& CreateTextureViewObject(Uint index, TextureTarget target,
-                                                                 const SharedPtr<ITextureObject>& storageOwner,
-                                                                 Uint minLevel, Uint numLevels, Uint minLayer,
-                                                                 Uint numLayers);
-        const SharedPtr<ITextureObject>& GetTextureObject(Uint index);
         // The context's default texture object (name 0) for `target`. GL 3.3 core 3.8: texture
         // zero names a real, per-target texture object shared by every texture unit; binding 0
         // binds it, and image/parameter calls on it must work like on any texture. It is not a
-        // GenTextures name: it lives outside m_textureObjects (so glIsTexture(0) stays GL_FALSE
-        // and by-name lookups keep failing for 0) and can never be deleted.
+        // GenTextures name: it lives outside the share group's table (so glIsTexture(0) stays
+        // GL_FALSE and by-name lookups keep failing for 0) and can never be deleted.
         const SharedPtr<ITextureObject>& GetDefaultTextureObject(TextureTarget target) const;
         TextureUnit& GetUnitObject(Int unit);
         ImageTextureBinding& GetImageTextureBinding(Int unit);
         const ImageTextureBinding& GetImageTextureBinding(Int unit) const;
         Int GetActiveTextureUnit() const;
         void SetActiveTextureUnit(Int unit);
-        void MarkTextureObjectForDeletion(Uint index, Bool keepUnboundReservation);
-        Bool ValidateName(Uint index) const;
-        Bool ValidateTextureObject(Uint index) const;
+        // Rebinds every unit and image unit that names `textureObject` back to the target's
+        // default texture object; this context's half of a texture delete (GL 4.6 core 8.1).
+        void UnbindTextureFromUnits(const SharedPtr<ITextureObject>& textureObject);
 
         // High-water mark of texture units ever touched by a texture or sampler bind.
         // Units above it have provably-empty binding slots, so per-draw backend scans
@@ -87,6 +84,7 @@ namespace MobileGL::MG_State::GLState {
         void NoteUnitTouched(Int unit, Bool bindingChanged = true) {
             if (unit > m_maxTouchedUnit && unit < MAX_TEXTURE_IMAGE_UNITS) {
                 m_maxTouchedUnit = unit;
+                ++m_contextValuesGeneration;
                 // Push-on-mutation (MG_Pipe/PipeMutation.h): the high-water mark is a pushed
                 // PipeInputs field, and a bind reached from inside a verb - a backend binding
                 // its own synthesised fallback texture - would otherwise leave the block
@@ -108,7 +106,9 @@ namespace MobileGL::MG_State::GLState {
             }
         }
         Int GetMaxTouchedUnit() const { return m_maxTouchedUnit; }
-#if MOBILEGL_PIPE_PUSH
+        // Moves whenever the active unit or the touched high-water mark does: the texture half of
+        // GLContext::GetContextValuesGeneration.
+        Uint64 GetContextValuesGeneration() const { return m_contextValuesGeneration; }
         // High-water mark of IMAGE units ever bound by glBindImageTexture, and it is a SECOND
         // mark rather than a widening of the one above because the two index different
         // namespaces: GL 4.6 core 8.22's image units are their own array, and folding them
@@ -140,7 +140,6 @@ namespace MobileGL::MG_State::GLState {
         }
         // -1 until an image unit is bound for the first time, i.e. "there is nothing to sweep".
         Int GetMaxTouchedImageUnit() const { return m_maxTouchedImageUnit; }
-#endif
         Uint64 GetTextureBindGeneration() const { return m_textureBindGeneration; }
         // Both counters below are pushed PipeInputs fields AND are moved by writes the
         // backends make into frontend objects during their own verb - a synthesised fallback
@@ -182,7 +181,6 @@ namespace MobileGL::MG_State::GLState {
         // again (the unit tests do exactly that between cases).
         Uint64 GetContextId() const { return m_contextId; }
 
-#if MOBILEGL_PIPE_PUSH
         // P2 brief D4, the two texture aggregates. CONTENT is an upload or a dirty region;
         // PARAMS is a glTexParameter or a glSamplerParameter. They are separate because
         // NEW_SAMPLER_VIEWS and NEW_SAMPLERS are separate dirty bits and a Minecraft frame
@@ -191,15 +189,12 @@ namespace MobileGL::MG_State::GLState {
         Uint64 GetAnyTextureContentGeneration() const { return m_anyTextureContentGeneration; }
         void NoteTextureParamsChanged() { ++m_anyTextureParamsGeneration; }
         Uint64 GetAnyTextureParamsGeneration() const { return m_anyTextureParamsGeneration; }
-#endif
 
     private:
-#if MOBILEGL_PIPE_PUSH
         Uint64 m_anyTextureContentGeneration = 0;
         Uint64 m_anyTextureParamsGeneration = 0;
         // See NoteImageUnitTouched: the image-unit twin of m_maxTouchedUnit, push builds only.
         Int m_maxTouchedImageUnit = -1;
-#endif
         static Uint64 AllocateContextId();
 
         const Uint64 m_contextId;
@@ -207,10 +202,9 @@ namespace MobileGL::MG_State::GLState {
         Uint64 m_samplingResolutionGeneration = 0;
         Int m_maxTouchedUnit = -1;
         Int m_activeTextureUnit = 0;
+        Uint64 m_contextValuesGeneration = 0;
         Array<TextureUnit, MAX_TEXTURE_IMAGE_UNITS> m_textureUnits;
         Array<ImageTextureBinding, MAX_TEXTURE_IMAGE_UNITS> m_imageTextureBindings;
-        IndexGenerator<Uint> m_indexGenerator;
-        UnorderedMap<GLuint, SharedPtr<ITextureObject>> m_textureObjects;
         // One default texture object (external name 0) per target, created with the context and
         // immortal for its lifetime; the initial binding of every unit/target slot.
         Array<SharedPtr<ITextureObject>, (int)TextureTarget::TextureTargetCount> m_defaultTextureObjects;

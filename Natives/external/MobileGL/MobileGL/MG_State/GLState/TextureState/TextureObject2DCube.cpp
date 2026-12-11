@@ -31,21 +31,17 @@ namespace MobileGL {
                                                       MipmapInput input) {
                 BumpShapeVersion();
                 m_textureStorage.AllocateLevel(GetIndexOfTextureUploadTarget(uploadTarget), mipmapLevel, input);
-#if MOBILEGL_PIPE_PUSH
                 // AFTER the allocation, for TextureObjectWithOneMipmap's reason: BumpShapeVersion
                 // runs first and a descriptor built there would describe the level set this call
                 // is about to change. The FACE rides in `uploadTarget`, so the key the emitter
                 // drops is that face's level and no other face's (final review C-1).
                 PipePublishLevelDescriptor(uploadTarget, mipmapLevel);
-#endif
             }
 
             void TextureObject2DCube::TruncateMipmapLevels(TextureUploadTarget uploadTarget, Uint levelCount) {
                 BumpShapeVersion();
                 m_textureStorage.TruncateToLevelCount(GetIndexOfTextureUploadTarget(uploadTarget), levelCount);
-#if MOBILEGL_PIPE_PUSH
                 PipePublishTruncatedDescriptor(uploadTarget, levelCount);
-#endif
             }
 
             void TextureObject2DCube::UpdateMipmapSubData(TextureUploadTarget uploadTarget, Uint mipmapLevel,
@@ -63,11 +59,9 @@ namespace MobileGL {
                     MGP_NOTE_AGGREGATE(TextureContent);
                 }
                 m_textureStorage.MarkDirty(GetIndexOfTextureUploadTarget(uploadTarget), mipmapLevel, dirty);
-#if MOBILEGL_PIPE_PUSH
                 // SIX FACES, SIX BLOBS, SIX DRAIN KEYS: the upload target is the face, and it is
                 // what the sub-data record's Target byte carries beside the resource target.
                 if (dirty) PipeNoteLevelDirty(uploadTarget, mipmapLevel);
-#endif
             }
 
             bool TextureObject2DCube::IsStorageDirty(TextureUploadTarget uploadTarget, Uint mipmapLevel) const {
@@ -80,9 +74,7 @@ namespace MobileGL {
                 MGP_NOTE_AGGREGATE(TextureContent);
                 m_textureStorage.MarkDirtyRegion(GetIndexOfTextureUploadTarget(uploadTarget), mipmapLevel, offset,
                                                  size);
-#if MOBILEGL_PIPE_PUSH
                 PipeNoteLevelDirty(uploadTarget, mipmapLevel);
-#endif
             }
 
             MipmapDirtyRegion TextureObject2DCube::GetStorageDirtyRegion(TextureUploadTarget uploadTarget,
@@ -96,8 +88,13 @@ namespace MobileGL {
                                                       outRects, maxRects);
             }
 
+            void TextureObject2DCube::GetStorageDirtyFootprint(TextureUploadTarget uploadTarget, Uint mipmapLevel,
+                                                               Vector<MipmapDirtyRegion>& outRects) const {
+                m_textureStorage.GetDirtyFootprint(GetIndexOfTextureUploadTarget(uploadTarget), mipmapLevel, outRects);
+            }
+
             void TextureObject2DCube::SetMipmapCompressedImage(TextureUploadTarget uploadTarget, Uint mipmapLevel,
-                                                              GLenum internalFormat, const void* data, SizeT size) {
+                                                               GLenum internalFormat, const void* data, SizeT size) {
                 m_textureStorage.SetCompressedImage(GetIndexOfTextureUploadTarget(uploadTarget), mipmapLevel,
                                                     internalFormat, data, size);
             }
@@ -108,17 +105,17 @@ namespace MobileGL {
             }
 
             SizeT TextureObject2DCube::GetMipmapCompressedByteSize(TextureUploadTarget uploadTarget,
-                                                                    Uint mipmapLevel) const {
+                                                                   Uint mipmapLevel) const {
                 return m_textureStorage.GetCompressedByteSize(GetIndexOfTextureUploadTarget(uploadTarget), mipmapLevel);
             }
 
             const void* TextureObject2DCube::MapMipmapCompressedImage(TextureUploadTarget uploadTarget,
-                                                                       Uint mipmapLevel) const {
+                                                                      Uint mipmapLevel) const {
                 return m_textureStorage.MapCompressedData(GetIndexOfTextureUploadTarget(uploadTarget), mipmapLevel);
             }
 
             void TextureObject2DCube::SetMipmapRequestedCompressedFormat(TextureUploadTarget uploadTarget,
-                                                                       Uint mipmapLevel, GLenum internalFormat) {
+                                                                         Uint mipmapLevel, GLenum internalFormat) {
                 m_textureStorage.SetRequestedCompressedFormat(GetIndexOfTextureUploadTarget(uploadTarget), mipmapLevel,
                                                               internalFormat);
             }

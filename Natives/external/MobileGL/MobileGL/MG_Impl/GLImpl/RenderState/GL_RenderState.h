@@ -39,9 +39,16 @@ namespace MobileGL::MG_Impl::GLImpl {
     void Scissor(GLint x, GLint y, GLsizei width, GLsizei height);
     void SampleCoverage(GLfloat value, GLboolean invert);
     void MinSampleShading(GLfloat value);
+    // ES 3.2 core. No advanced blend equation is accepted, so there is never a blend to order.
+    void BlendBarrier();
+    void PrimitiveBoundingBox(GLfloat minX, GLfloat minY, GLfloat minZ, GLfloat minW, GLfloat maxX, GLfloat maxY,
+                              GLfloat maxZ, GLfloat maxW);
     void PolygonOffset(GLfloat factor, GLfloat units);
     void PolygonOffsetClamp(GLfloat factor, GLfloat units, GLfloat clamp);
     void ClipControl(GLenum origin, GLenum depth);
+    // GL_EXT_fragment_shading_rate
+    void ShadingRateEXT(GLenum rate);
+    void ShadingRateCombinerOpsEXT(GLenum combinerOp0, GLenum combinerOp1);
     void PolygonMode(GLenum face, GLenum mode);
     void PointSize(GLfloat size);
     void PointParameterf(GLenum pname, GLfloat param);

@@ -9,36 +9,14 @@
 #pragma once
 #include <Includes.h>
 
-// The render-state CSO cache (ARCHITECTURE.md 4.5.2 / 5.3, P2 brief D7).
-//
-// THE LOOKUP, and the first step is the whole point:
-//   1. m_pipelineStateVersion (widened) did not move -> reuse the last handle. ZERO hashing,
-//      zero probing, and nothing is emitted unless m_version also moved. That is the steady
-//      state of every frame, and it is why the tracker asks the cache at all only when the
-//      dirty walk says the pipeline version moved.
-//   2. moved -> hash the 396 pipeline bytes, probe, and on a hit CONFIRM WITH A MEMCMP
-//      before reusing the handle. ARCHITECTURE.md 4.1 says content addressing on an
-//      xxHash; a bare 64-bit equality would let a collision alias two different render
-//      states onto one CSO, which is silent wrong pixels with no gate that can see it.
-//      Mesa's cso_cache memcmps for the same reason. The memcmp only ever runs on a
-//      pipeline-version change, i.e. never in the steady state.
-//   3. miss -> mint a slot, emit create_render_state with every pipeline chunk, then bind.
-//
-// CAPACITY 64 (ROADMAP.md P2). 64 x (8 + 8 + 396 + 8) = about 26 KB per context. ROADMAP.md
-// open question 4 says 64 is provisional and the counters retune it at P13; this ships 64
-// and publishes the mint / bind / evict counters that retune reads.
-//
-// THE NEGATIVE CONTROL. kMGPipeBehaviourNoCsoContentAddressing (bit 63 of the runtime
-// MOBILEGL_PIPE_PUSH bitmask) turns off the PROBE and the handle reuse, not the records:
-// every pipeline-version change then mints a fresh CSO, binds it and evicts, which is
-// precisely "whole-block content addressing" and reproduces the regression
-// RenderState.h records. It is what separates "push is slower" from "the CSO design is
-// slower", and CsoContentAddressingScenario (package E) is the always-on ctest that stops
-// the switch from rotting.
-//
-// Header-only for the same ownership reason as Tracker.h: the root CMakeLists.txt that
-// would name a new .cpp is package A's and is frozen behind the p2/contract tag.
-#if MOBILEGL_PIPE_PUSH
+// The render-state CSO cache (ARCHITECTURE.md §2.3, §5.3). EmitRenderState calls Acquire only
+// when the pipeline-state version moved, so the steady state does no hashing. Acquire hashes the
+// 396 pipeline bytes, probes, and confirms a hit with a memcmp: a bare 64-bit match could alias
+// two render states onto one CSO, which is silently wrong pixels. A miss mints a slot and emits
+// create_render_state with every pipeline chunk. 64 entries, LRU, about 26 KB per context; the
+// counters give the hit rate. kMGPipeBehaviorNoCsoContentAddressing (bit 63 of
+// MOBILEGL_PIPE_PUSH) disables reuse as a negative control, which CsoContentAddressingScenario
+// keeps exercised.
 #include <Config.h>
 #include <MG_Impl/Pipe/SlotAllocator.h>
 #include <MG_Pipe/MGPipe.h>
@@ -56,7 +34,7 @@ namespace MobileGL::MG_Pipe {
     class MGPipeCsoCache {
     public:
         struct Counters {
-            Uint64 Mints = 0;     // create_render_state emissions
+            Uint64 Mints = 0; // create_render_state emissions
             // bind_render_state emissions, mint or reuse. Counted in Acquire because Acquire
             // has exactly ONE caller (PipeFill.cpp's EmitRenderState) and that caller binds
             // immediately after every call - so "acquisitions" and "binds" are the same
@@ -64,9 +42,9 @@ namespace MobileGL::MG_Pipe {
             // remembering to tick it. mints/binds is the cache's hit rate and it is the
             // number the CSO content-addressing negative control moves.
             Uint64 Binds = 0;
-            Uint64 Hits = 0;      // a probe that found a live entry and passed the memcmp
+            Uint64 Hits = 0;       // a probe that found a live entry and passed the memcmp
             Uint64 Collisions = 0; // a hash hit the memcmp REJECTED - the reason it exists
-            Uint64 Evictions = 0; // LRU evictions, each one a delete_render_state
+            Uint64 Evictions = 0;  // LRU evictions, each one a delete_render_state
         };
 
         // The handle for `params`' pipeline subset. Mints and emits create_render_state on a
@@ -77,11 +55,10 @@ namespace MobileGL::MG_Pipe {
             MGPipeGatherPipelineBytes(params, bytes.data());
             ++m_counters.Binds;
 
-            const Bool contentAddressed =
-                (MG_Config::Features.PipePush & kMGPipeBehaviourNoCsoContentAddressing) == 0;
+            const Bool contentAddressed = (MG_Config::Features.PipePush & kMGPipeBehaviorNoCsoContentAddressing) == 0;
             if (contentAddressed) {
-                const Uint64 hash = s_hashForTest != nullptr ? s_hashForTest(bytes.data())
-                                                             : MGPipeHashPipelineBytes(bytes.data());
+                const Uint64 hash =
+                    s_hashForTest != nullptr ? s_hashForTest(bytes.data()) : MGPipeHashPipelineBytes(bytes.data());
                 for (SizeT i = 0; i < m_entries.size(); ++i) {
                     if (m_entries[i].Hash != hash) continue;
                     if (std::memcmp(m_entries[i].Bytes.data(), bytes.data(), bytes.size()) != 0) {
@@ -109,7 +86,8 @@ namespace MobileGL::MG_Pipe {
         // is reset alongside, and a delete for a record that is about to be dropped anyway
         // would be a wire message with no reader.
         void Reset() {
-            for (auto& entry : m_entries) MGPipeSlots().Free(MGPipeKind::RenderStateCso, entry.Cso);
+            for (auto& entry : m_entries)
+                MGPipeSlots().Free(MGPipeKind::RenderStateCso, entry.Cso);
             m_entries.clear();
             m_clock = 0;
         }
@@ -136,8 +114,7 @@ namespace MobileGL::MG_Pipe {
             Array<Uint8, kMGPipePipelineChunkBytes> Bytes{};
         };
 
-        MGPipeHandle Mint(Uint64 hash, const Array<Uint8, kMGPipePipelineChunkBytes>& bytes,
-                          Uint64& payloadBytes) {
+        MGPipeHandle Mint(Uint64 hash, const Array<Uint8, kMGPipePipelineChunkBytes>& bytes, Uint64& payloadBytes) {
             if (m_entries.size() >= kMGPipeCsoCacheCapacity) {
                 SizeT victim = 0;
                 for (SizeT i = 1; i < m_entries.size(); ++i) {
@@ -152,7 +129,7 @@ namespace MobileGL::MG_Pipe {
             desc.BaseCso = kMGPipeNullHandle;
             // A brand-new CSO names every pipeline chunk; the incremental form against a
             // BaseCso is what the applier's assertion allows and P3 will use once a CSO is
-            // minted from a neighbour rather than from nothing.
+            // minted from a neighbor rather than from nothing.
             desc.ChunkMask = kAllPipelineChunks;
             desc.Blob.Size = kMGPipePipelineChunkBytes;
             MGPipeRouteCreateRenderState(desc, bytes.data());
@@ -183,8 +160,7 @@ namespace MobileGL::MG_Pipe {
             ++m_counters.Evictions;
         }
 
-        static constexpr Uint32 kAllPipelineChunks =
-            static_cast<Uint32>((Uint64{1} << kMGPipePipelineChunkCount) - 1);
+        static constexpr Uint32 kAllPipelineChunks = static_cast<Uint32>((Uint64{1} << kMGPipePipelineChunkCount) - 1);
 
         Vector<Entry> m_entries;
         Uint64 m_clock = 0;
@@ -203,4 +179,3 @@ namespace MobileGL::MG_Pipe {
         return *cache;
     }
 } // namespace MobileGL::MG_Pipe
-#endif // MOBILEGL_PIPE_PUSH

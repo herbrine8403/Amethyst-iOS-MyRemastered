@@ -47,7 +47,12 @@ namespace MobileGL::MG_State::GLState {
         virtual void SetSwizzleParam(TextureSwizzleParam param, TextureSwizzleParam value) = 0;
         virtual void SetSwizzleParamRGBA(const Vec4<TextureSwizzleParam>& values) = 0;
         virtual const Vec4<TextureSwizzleParam>& GetAllSwizzleParams() const = 0;
+        // The EFFECTIVE [base, max] level range every consumer of the level range samples,
+        // allocates and completes against: on an immutable texture both ends are clamped into
+        // the stored levels (GL 4.6 core 8.17). GetSpecifiedLevelRange() is what the
+        // application set, which is what glGetTexParameter reports.
         virtual const UintVec2& GetLevelRange() const = 0;
+        virtual const UintVec2& GetSpecifiedLevelRange() const = 0;
         virtual void SetBaseLevel(Uint baseLevel) = 0;
         virtual void SetMaxLevel(Uint maxLevel) = 0;
         virtual Bool IsImmutable() const = 0;
@@ -82,10 +87,21 @@ namespace MobileGL::MG_State::GLState {
         virtual Bool HasFixedSampleLocations() const = 0;
         virtual void SetFixedSampleLocations(Bool fixedSampleLocations) = 0;
         virtual Uint64 GetLifetimeId() const = 0;
+        // P15: the pipe client's last handles for this texture, one per kind it is looked up under
+        // (MGPipeSlotAllocator::AcquireHinted). Only hints: checked against the allocator on use.
+        enum class PipeHintKind : Uint8 {
+            Texture = 0,
+            SamplerView = 1,
+            Count = 2
+        };
+        virtual Uint64& PipeHandleHint(PipeHintKind kind) const = 0;
         // Which aspect of a packed depth/stencil texture a sampler reads (GL 4.6 core 8.10).
         // DEPTH_COMPONENT until set, and meaningless for every other format.
         virtual GLenum GetDepthStencilTextureMode() const = 0;
         virtual void SetDepthStencilTextureMode(GLenum mode) = 0;
+        // GENERATE_MIPMAP: level 0 uploads regenerate the chain. Frontend-only, so no version moves.
+        virtual Bool GetAutoGenerateMipmap() const = 0;
+        virtual void SetAutoGenerateMipmap(Bool enabled) = 0;
 
         // ---- Texture views (ARB_texture_view / GL 4.6 core 8.18) ----
         // The texture object whose immutable storage this one's texels actually live in, or
@@ -117,15 +133,11 @@ namespace MobileGL::MG_State::GLState {
     class TextureObjectBase : public ITextureObject {
     public:
         TextureObjectBase(TextureTarget target, Uint externalIndex);
-#if MOBILEGL_PIPE_PUSH
         // P2 step e2. Out of line, and declared only where there is a notice to raise: in a
         // pull build this stays the implicit `= default` the pre-P2 tree had, which is what
         // keeps the pull build's symbol set byte-for-byte the pre-P2 one (G1). Declared on the
         // BASE, so every concrete texture class - 2D, 3D, cube, buffer, view - announces once.
         virtual ~TextureObjectBase();
-#else
-        virtual ~TextureObjectBase() = default;
-#endif
 
         TextureInternalFormat GetFormat() const override;
         TextureTarget GetTarget() const override;
@@ -146,6 +158,7 @@ namespace MobileGL::MG_State::GLState {
         void SetSwizzleParam(TextureSwizzleParam param, TextureSwizzleParam value) override;
         void SetSwizzleParamRGBA(const Vec4<TextureSwizzleParam>& values) override;
         const UintVec2& GetLevelRange() const override;
+        const UintVec2& GetSpecifiedLevelRange() const override;
         void SetBaseLevel(Uint baseLevel) override;
         void SetMaxLevel(Uint maxLevel) override;
         Bool IsImmutable() const override;
@@ -168,6 +181,7 @@ namespace MobileGL::MG_State::GLState {
         Bool HasFixedSampleLocations() const override;
         void SetFixedSampleLocations(Bool fixedSampleLocations) override;
         Uint64 GetLifetimeId() const override;
+        Uint64& PipeHandleHint(PipeHintKind kind) const override { return m_pipeHandleHints[static_cast<SizeT>(kind)]; }
         // A plain texture owns its storage; TextureObjectView overrides this.
         const SharedPtr<ITextureObject>& GetViewStorageOwner() const override;
         Uint GetViewMinLevel() const override { return m_viewMinLevel; }
@@ -190,13 +204,13 @@ namespace MobileGL::MG_State::GLState {
             m_depthStencilTextureMode = mode;
             ++m_textureParamsVersion;
             MGP_NOTE_AGGREGATE(TextureParams);
-#if MOBILEGL_PIPE_PUSH
             // D-E3's whole point, at the one site that proves it: the depth-stencil mode of a
             // texture that is ONLY the READ framebuffer's attachment reaches the driver, because
             // set_texture_params is addressed by resource and is independent of every binding.
             PipePublishParams();
-#endif
         }
+        Bool GetAutoGenerateMipmap() const override { return m_autoGenerateMipmap; }
+        void SetAutoGenerateMipmap(Bool enabled) override { m_autoGenerateMipmap = enabled; }
 
     protected:
         static Uint64 AllocateLifetimeId();
@@ -207,7 +221,6 @@ namespace MobileGL::MG_State::GLState {
         // otherwise invisible to such a memo (no bind moved).
         void BumpShapeVersion();
 
-#if MOBILEGL_PIPE_PUSH
         // ---- P4a's client emission points (brief D-D1, D-D3, D-E1, D-I1) ----
         //
         // NON-VIRTUAL AND PUSH-ONLY, both deliberately: a virtual would grow the vtable and a
@@ -227,6 +240,8 @@ namespace MobileGL::MG_State::GLState {
         // this form on the built descriptor, so an over-call costs one 88-byte compare and
         // never an extra record.
         void PipePublishDescriptor();
+        // Re-derives m_levelRange from the specified range; true when the effective range moved.
+        Bool UpdateEffectiveLevelRange();
         // The PER-LEVEL and the CHAIN-CUT forms of the same call (P4a final review C-1). The
         // applier keeps a pending-upload set per (uploadTarget, level) and drops the entries
         // against the storage a respecify REPLACES - and the descriptor cannot tell it which:
@@ -245,15 +260,18 @@ namespace MobileGL::MG_State::GLState {
         // level that goes clean is collected at the next drain, where !IsStorageDirty is the
         // first test EmitOneLevel makes.
         void PipeNoteLevelDirty(TextureUploadTarget uploadTarget, Uint mipmapLevel);
-#endif
 
         const Uint m_externalIndex;
         const Uint64 m_lifetimeId;
+        mutable Uint64 m_pipeHandleHints[static_cast<SizeT>(PipeHintKind::Count)] = {};
         const TextureTarget m_target = TextureTarget::Unknown;
         TextureInternalFormat m_internalFormat = TextureInternalFormat::Unknown;
         SharedPtr<SamplerObject> m_sampler = nullptr;
         Vec4<TextureSwizzleParam> m_swizzleParams = {TextureSwizzleParam::Red, TextureSwizzleParam::Green,
                                                      TextureSwizzleParam::Blue, TextureSwizzleParam::Alpha};
+        // m_specifiedLevelRange is stored as set; m_levelRange is derived from it and the
+        // immutable level count by UpdateEffectiveLevelRange().
+        UintVec2 m_specifiedLevelRange = {0, 1000};
         UintVec2 m_levelRange = {0, 1000};
         Uint m_immutableLevels = 0;
         Uint16 m_textureParamsVersion = 0;
@@ -277,6 +295,7 @@ namespace MobileGL::MG_State::GLState {
         Uint m_viewNumLayers = 0;
         Int m_samples = 0;
         Bool m_fixedSampleLocations = true;
+        Bool m_autoGenerateMipmap = false;
     };
 
     class TextureObjectMipmap : public TextureObjectBase {
@@ -325,14 +344,26 @@ namespace MobileGL::MG_State::GLState {
             (void)maxRects;
             return 0;
         }
+        // Exactly the texels written since the level was last clean, as disjoint boxes - not a
+        // cover of them like the rects above, and never withheld. See MipmapStorage::
+        // GetDirtyFootprint for why a backend whose copy of the level may hold GPU-written texels
+        // uploads these and nothing else. The base fallback answers the whole-level box its
+        // MarkStorageDirtyRegion recorded.
+        virtual void GetStorageDirtyFootprint(TextureUploadTarget uploadTarget, Uint mipmapLevel,
+                                              Vector<MipmapDirtyRegion>& outRects) const {
+            outRects.clear();
+            if (IsStorageDirty(uploadTarget, mipmapLevel)) {
+                outRects.push_back(GetStorageDirtyRegion(uploadTarget, mipmapLevel));
+            }
+        }
 
         // The compressed image a glCompressedTexImage* call shadowed for this level, kept verbatim
         // next to the texel data rather than instead of it - see MipmapStorage. The texel shadow
         // stays uncompressed and correctly sized, so nothing in the backend upload path has to know
         // these exist; only glGetCompressedTexImage, glGetCompressedTextureImage and the
         // GL_TEXTURE_COMPRESSED* level queries read them.
-        virtual void SetMipmapCompressedImage(TextureUploadTarget uploadTarget, Uint mipmapLevel,
-                                              GLenum internalFormat, const void* data, SizeT size) = 0;
+        virtual void SetMipmapCompressedImage(TextureUploadTarget uploadTarget, Uint mipmapLevel, GLenum internalFormat,
+                                              const void* data, SizeT size) = 0;
         // GL_NONE when this level is not stored compressed.
         virtual GLenum GetMipmapCompressedFormat(TextureUploadTarget uploadTarget, Uint mipmapLevel) const = 0;
         virtual SizeT GetMipmapCompressedByteSize(TextureUploadTarget uploadTarget, Uint mipmapLevel) const = 0;
@@ -344,8 +375,7 @@ namespace MobileGL::MG_State::GLState {
         virtual void SetMipmapRequestedCompressedFormat(TextureUploadTarget uploadTarget, Uint mipmapLevel,
                                                         GLenum internalFormat) = 0;
         // GL_NONE when the level was not requested with a compressed internalformat.
-        virtual GLenum GetMipmapRequestedCompressedFormat(TextureUploadTarget uploadTarget,
-                                                          Uint mipmapLevel) const = 0;
+        virtual GLenum GetMipmapRequestedCompressedFormat(TextureUploadTarget uploadTarget, Uint mipmapLevel) const = 0;
     };
 
     // Cheap replacement for dynamic_cast on the hot path: TextureObjectMipmap is the
@@ -407,6 +437,8 @@ namespace MobileGL::MG_State::GLState {
         MipmapDirtyRegion GetStorageDirtyRegion(TextureUploadTarget uploadTarget, Uint mipmapLevel) const override;
         SizeT GetStorageDirtyRects(TextureUploadTarget uploadTarget, Uint mipmapLevel, MipmapDirtyRegion* outRects,
                                    SizeT maxRects) const override;
+        void GetStorageDirtyFootprint(TextureUploadTarget uploadTarget, Uint mipmapLevel,
+                                      Vector<MipmapDirtyRegion>& outRects) const override;
         void SetMipmapCompressedImage(TextureUploadTarget uploadTarget, Uint mipmapLevel, GLenum internalFormat,
                                       const void* data, SizeT size) override;
         GLenum GetMipmapCompressedFormat(TextureUploadTarget uploadTarget, Uint mipmapLevel) const override;

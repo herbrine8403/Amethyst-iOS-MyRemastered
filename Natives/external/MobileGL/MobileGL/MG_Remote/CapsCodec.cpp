@@ -6,31 +6,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
-// P5 package w1: MGPCaps's two blob serializers, the pair MGPipeTypes.h:134-136 defers to
-// this phase by name ("Their serializers land with the transport (P5)").
-//
-// THE FORMAT, and every part of it is a refusal rather than a guess. It is
-// ProgramArtifactsCodec's shape on purpose - that codec is the tree's one worked example of a
-// wire format that has survived a real transport, so copying it is cheaper than being
-// original and much cheaper than being wrong:
-//
-//   * a VERSION word first, and the two TABLE DIMENSIONS second, so a peer whose
-//     TextureInternalFormat enum grew is a mismatch AT READ TIME rather than a silent shear
-//     that reads one format's capabilities as another's;
-//   * length-prefixed everything, with the count checked against the bytes that REMAIN before
-//     a single element is reserved, so a corrupt count cannot become a four-billion-element
-//     resize;
-//   * SPARSE for all three capability tables. The dense form is
-//     2 * targets * formats * 8 bytes plus the sample-count lists - with 13 targets and 77
-//     internal formats that is ~16 KiB of mostly zeroes, PER CONTEXT AND PER CAPS
-//     INVALIDATION, because R-12 makes a re-arriving snapshot the invalidation rather than a
-//     once-per-process cost. The tables are overwhelmingly empty, so what crosses is
-//     (index, value) pairs and the decoder Clear()s first;
-//   * little-endian by memcpy of fixed-width scalars, which is what every other MobileGL wire
-//     struct already assumes and what the ABI fingerprint below makes checkable;
-//   * every decoder returns FALSE on truncation, a bad version, a dimension mismatch, an
-//     out-of-range index or TRAILING BYTES THE FORMAT DOES NOT ACCOUNT FOR. These bytes
-//     arrive over a wire and the outputs are left in a defined, default state on a refusal.
+// MGPCaps's two blob serializers: the format capability cache and the renderer info. Each rule
+// of the format refuses rather than guesses. A version word and the two table dimensions come
+// first, so a peer whose format enum grew fails at read time instead of shearing one format's
+// caps onto another. Every count is length-prefixed and checked against the remaining bytes
+// before anything is reserved. The three capability tables cross sparse as (index, value) pairs:
+// dense they are ~16 KiB of mostly zeroes, resent with every snapshot. Scalars are little-endian
+// by memcpy. Decoders return false on truncation, a bad version or dimension, an out-of-range
+// index or trailing bytes, and leave the outputs in a default state.
 
 #include "CapsCodec.h"
 
@@ -161,9 +144,7 @@ namespace MobileGL::MG_Remote {
             }
             // How many elements of `elementBytes` could still possibly be there. The gate a
             // length-prefixed array is held to before it reserves anything.
-            Uint64 RoomFor(Uint64 elementBytes) const {
-                return elementBytes == 0 ? 0 : m_left / elementBytes;
-            }
+            Uint64 RoomFor(Uint64 elementBytes) const { return elementBytes == 0 ? 0 : m_left / elementBytes; }
             Bool Ok() const { return m_ok; }
             Uint64 Left() const { return m_left; }
             // Trailing bytes the format does not account for are a REFUSAL: they mean the
@@ -261,17 +242,16 @@ namespace MobileGL::MG_Remote {
             return false;
         }
         if (version != kFormatCapabilitiesCodecVersion) {
-            MGLOG_E("MG_Remote caps: format-capability blob is version %u, this build reads %u",
-                    version, kFormatCapabilitiesCodecVersion);
+            MGLOG_E("MG_Remote caps: format-capability blob is version %u, this build reads %u", version,
+                    kFormatCapabilitiesCodecVersion);
             return false;
         }
         if (targets != MG_Backend::kFormatCapabilityTargetCount ||
             formats != MG_Backend::kFormatCapabilityFormatCount) {
             // Not a corrupt stream: a peer whose TextureTarget or TextureInternalFormat enum
-            // is a different size. Reading it anyway shears every cell onto a neighbouring
+            // is a different size. Reading it anyway shears every cell onto a neighboring
             // format, which is exactly the failure the ABI fingerprint exists to make loud.
-            MGLOG_E("MG_Remote caps: format-capability blob is %ux%u, this build is %llux%llu",
-                    targets, formats,
+            MGLOG_E("MG_Remote caps: format-capability blob is %ux%u, this build is %llux%llu", targets, formats,
                     static_cast<unsigned long long>(MG_Backend::kFormatCapabilityTargetCount),
                     static_cast<unsigned long long>(MG_Backend::kFormatCapabilityFormatCount));
             return false;
@@ -295,8 +275,7 @@ namespace MobileGL::MG_Remote {
                     return false;
                 }
                 table[index / MG_Backend::kFormatCapabilityFormatCount]
-                     [index % MG_Backend::kFormatCapabilityFormatCount] =
-                         FormatCapabilityFlags(raw);
+                     [index % MG_Backend::kFormatCapabilityFormatCount] = FormatCapabilityFlags(raw);
             }
             return true;
         };
@@ -467,7 +446,7 @@ namespace MobileGL::MG_Remote {
         inputs.DynamicParamsSize = sizeof(MG_Backend::DynamicBackendParameters);
         inputs.CapsSize = sizeof(MG_Pipe::MGPCaps);
         inputs.MemberLayout = MG_Pipe::kMGPipeWireMemberLayoutDigest;
-        inputs.CatalogueLayout = MG_Pipe::kMGPipeWireCatalogueDigest;
+        inputs.CatalogLayout = MG_Pipe::kMGPipeWireCatalogDigest;
         inputs.RenderStateLayout = MG_Pipe::WireRenderStateDigest();
         inputs.FormatCapabilityTargets = MG_Backend::kFormatCapabilityTargetCount;
         inputs.FormatCapabilityFormats = MG_Backend::kFormatCapabilityFormatCount;
@@ -477,9 +456,8 @@ namespace MobileGL::MG_Remote {
         inputs.ProgramArtifactsSchema = MG_State::GLState::ProgramArtifactsSchemaFingerprint();
         inputs.OpCount = static_cast<Uint64>(MG_Pipe::MGPWireOp::kOpCount);
 #if MOBILEGL_BUILD_DISAGGREGATED
-        inputs.ControlSchemaRevision =
-            (static_cast<Uint64>(MOBILEGL_PROTOCOL_CONTROL_REVISION) << 32) |
-            MG_Pipe::kMGPipeResourceRespecifyExtentCarrierRevision;
+        inputs.ControlSchemaRevision = (static_cast<Uint64>(MOBILEGL_PROTOCOL_CONTROL_REVISION) << 32) |
+                                       MG_Pipe::kMGPipeResourceRespecifyExtentCarrierRevision;
 #else
         // The pull build has no respecify extent carrier; preserve its pre-P7 wire fingerprint.
         inputs.ControlSchemaRevision = MOBILEGL_PROTOCOL_CONTROL_REVISION;
@@ -496,8 +474,14 @@ namespace MobileGL::MG_Remote {
         return fingerprint;
     }
     // Compatibility spelling for existing wire tests and helper peers.
-    Uint64 CapsAbiFingerprint() { return WireFingerprint(); }
-    const char* BuildFingerprint() { return MOBILEGL_BUILD_STAMP_VALUE; }
-    Bool BuildFingerprintPresent() { return MOBILEGL_BUILD_STAMP_PRESENT != 0; }
+    Uint64 CapsAbiFingerprint() {
+        return WireFingerprint();
+    }
+    const char* BuildFingerprint() {
+        return MOBILEGL_BUILD_STAMP_VALUE;
+    }
+    Bool BuildFingerprintPresent() {
+        return MOBILEGL_BUILD_STAMP_PRESENT != 0;
+    }
 
 } // namespace MobileGL::MG_Remote

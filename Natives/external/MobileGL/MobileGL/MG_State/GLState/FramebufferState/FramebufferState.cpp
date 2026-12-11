@@ -46,6 +46,14 @@ namespace MobileGL::MG_State::GLState {
         return framebufferObject;
     }
 
+    void FramebufferState::RegisterFramebufferObject(Uint index, SharedPtr<FramebufferObject> object) {
+        if (!object) return;
+        if (index == 0 && !m_indexGenerator.IsValid(0)) {
+            m_indexGenerator.Insert(0);
+        }
+        m_framebufferObjects[index] = Move(object);
+    }
+
     BindingSlot<FramebufferObject>& FramebufferState::GetBindingSlot(FramebufferTarget target) {
         for (auto& bindingSlot : m_bindingSlots) {
             if (bindingSlot.GetTarget() == target) {
@@ -79,7 +87,6 @@ namespace MobileGL::MG_State::GLState {
         return m_framebufferObjects.find(index) != m_framebufferObjects.end();
     }
 
-#if MOBILEGL_BUILD_DISAGGREGATED
     SharedPtr<FramebufferObject> FramebufferState::FindFramebufferObjectByLifetimeId(Uint64 lifetimeId) const {
         for (const auto& [index, framebufferObject] : m_framebufferObjects) {
             if (framebufferObject && framebufferObject->GetLifetimeId() == lifetimeId) {
@@ -88,5 +95,4 @@ namespace MobileGL::MG_State::GLState {
         }
         return nullptr;
     }
-#endif
 } // namespace MobileGL::MG_State::GLState

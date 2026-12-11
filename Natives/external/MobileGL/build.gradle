@@ -22,14 +22,41 @@ def mobileGlAbiFilters = {
 def mobileGlBuildServerSpike = {
     (rootProject.findProperty('mobilegl.buildServerSpike') ?: System.getenv('MOBILEGL_BUILD_SERVER_SPIKE') ?: 'OFF') as String
 }
-
-// Shared native shape for BOTH plugin and trace APKs. Defaults keep existing
-// callers on pull; disaggregated CI explicitly selects all three switches.
-def mobileGlPipePush = {
-    (rootProject.findProperty('mobilegl.pipePush') ?: System.getenv('MOBILEGL_PIPE_PUSH_APK') ?: 'OFF') as String
+// P11 A3 opt-in, same rules as the spike above: -Pmobilegl.buildExtmemProbe=ON packages
+// tools/spikes/extmem_probe as libMobileGLExtmemProbe.so into the trace flavour only.
+def mobileGlBuildExtmemProbe = {
+    (rootProject.findProperty('mobilegl.buildExtmemProbe') ?: System.getenv('MOBILEGL_BUILD_EXTMEM_PROBE') ?: 'OFF') as String
 }
+// P11 B2 step 1, spike only: -Pmobilegl.extmemProbeAsServer=ON also packages the probe AS
+// libMobileGLServer.so (the real server becomes libMobileGLServerReal.so), so the render server's
+// service and B1's broker run the AHB route probe in the server's place. Never for a real APK.
+def mobileGlExtmemProbeAsServer = {
+    (rootProject.findProperty('mobilegl.extmemProbeAsServer') ?: 'OFF') as String
+}
+
+// Shared native shape for BOTH plugin and trace APKs. The render server (libMobileGLServer.so and
+// the display server's JNI) is part of the split shape, and both flavors of a standalone plugin
+// build ship it, so there the split shape is ON unless a build opts out with
+// -Pmobilegl.buildDisaggregated=OFF. The runtime transport is unaffected: the app's
+// MOBILEGL_TRANSPORT env stays opt-in (app/build.gradle.kts), so the monolith path is still the
+// default. The FCL-embedded library is the push monolith without MG_Remote (P13 W2, ID-P13-1):
+// FCL packages neither the server nor its screen. The pipe is always pushed, so there is no
+// pipePush switch any more; disaggregated CI selects the two transport switches.
 def mobileGlBuildDisaggregated = {
-    (rootProject.findProperty('mobilegl.buildDisaggregated') ?: System.getenv('MOBILEGL_BUILD_DISAGGREGATED') ?: 'OFF') as String
+    (rootProject.findProperty('mobilegl.buildDisaggregated') ?: System.getenv('MOBILEGL_BUILD_DISAGGREGATED') ?: (standalonePluginBuild ? 'ON' : 'OFF')) as String
+}
+// ThinLTO plus the release optimization flags (CMakeLists.txt, MOBILEGL_ENABLE_LTO). Passed
+// explicitly so an existing .cxx tree that cached the old OFF default picks it up too;
+// -Pmobilegl.enableLto=OFF builds without it.
+def mobileGlEnableLto = {
+    (rootProject.findProperty('mobilegl.enableLto') ?: System.getenv('MOBILEGL_ENABLE_LTO') ?: 'ON') as String
+}
+// The Android API level the library is built for: minSdk, and with it the NDK's ANDROID_PLATFORM.
+// 26 is the shipped build. 29 is a SEPARATE artifact (its own library, plugin APK and FCL-embedded
+// copy, never selected at load time): at 29 the NDK uses native ELF TLS instead of emulated TLS.
+// -Pmobilegl.androidApi=29 (or MOBILEGL_ANDROID_API=29) selects it; the source is the same.
+def mobileGlAndroidApi = {
+    (rootProject.findProperty('mobilegl.androidApi') ?: System.getenv('MOBILEGL_ANDROID_API') ?: '26') as String
 }
 def mobileGlBuildDisaggregatedInproc = {
     (rootProject.findProperty('mobilegl.buildDisaggregatedInproc') ?: System.getenv('MOBILEGL_BUILD_DISAGGREGATED_INPROC') ?: mobileGlBuildDisaggregated()) as String
@@ -40,7 +67,7 @@ android {
     compileSdk 34
 
     defaultConfig {
-        minSdk 26
+        minSdk Integer.parseInt(mobileGlAndroidApi())
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
 
@@ -59,9 +86,9 @@ android {
             cmake {
                 arguments "-DMOBILEGL_LOG_ACTIVE_LEVEL=${mobileGlLogActiveLevel()}"
                 arguments '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON'
-                arguments "-DMOBILEGL_PIPE_PUSH=${mobileGlPipePush()}"
                 arguments "-DMOBILEGL_BUILD_DISAGGREGATED=${mobileGlBuildDisaggregated()}"
                 arguments "-DMOBILEGL_BUILD_DISAGGREGATED_INPROC=${mobileGlBuildDisaggregatedInproc()}"
+                arguments "-DMOBILEGL_ENABLE_LTO=${mobileGlEnableLto()}"
             }
         }
     }
@@ -105,6 +132,8 @@ android {
                         // grow a binary nothing loads. See mobileGlBuildServerSpike
                         // above for the two ways to enable it.
                         arguments "-DMOBILEGL_BUILD_SERVER_SPIKE=${mobileGlBuildServerSpike()}"
+                        arguments "-DMOBILEGL_BUILD_EXTMEM_PROBE=${mobileGlBuildExtmemProbe()}"
+                        arguments "-DMOBILEGL_EXTMEM_PROBE_AS_SERVER=${mobileGlExtmemProbeAsServer()}"
                     }
                 }
             }

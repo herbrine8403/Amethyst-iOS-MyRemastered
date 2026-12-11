@@ -23,6 +23,14 @@ The bundled fixtures cover:
   campaign's benchmark scene: benchmark mode replays the whole window and the tail frames measure steady-state
   in-world frame time. The golden is still the final frame, so it works as an ordinary correctness case too.
   ![Minecraft 1.21.4 render distance 12 in-world golden](fixtures/minecraft-1.21.4-rd12-odinlite-in-world.0004660351.png)
+- minecraft-1.21.5-vanilla-fcl-in-world: captured on an Android device through FCL (MobileGL Magma, 854x480) from
+  vanilla Minecraft 1.21.5 in the world and view distance of the FCL performance bench (a night-time forest), so the
+  trace matrix covers the per-frame clear, blit and sub-data pattern FCL's MC 1.21.5 runs, which the 1.21.4 traces do
+  not. A 252-frame window (gltrim `-f 6701-6951`) for benchmarking, golden on the final frame. FCL captures bind
+  `EGL_OPENGL_ES_API`, so a desktop glretrace cannot make the golden; it is a DirectGLES replay of dev, matched exactly
+  by DirectVulkan within 8 pixels. The archive is 22.7 MB, over the 20 MiB budget: the floor is the setup state
+  (textures and chunk buffers), and a 151-frame window measured the same size. `ci: false` like rd12.
+  ![Minecraft 1.21.5 FCL vanilla in-world golden](fixtures/minecraft-1.21.5-vanilla-fcl-in-world.0005998912.png)
 - minecraft-1.21.4-fabric-sodium-in-world: captured from Minecraft 1.21.4 Fabric with Sodium after entering a
   singleplayer world with Fancy graphics.
   ![Minecraft 1.21.4 Fabric Sodium in-world golden](fixtures/minecraft-1.21.4-fabric-sodium-in-world.0000923340.png)
@@ -103,6 +111,16 @@ The bundled fixtures cover:
 - minecraft-1.21.4-fabric-iris-iterationt-nodsa-in-world: captured from Minecraft 1.21.4 Fabric with Sodium, Iris, and
   iterationT after entering a singleplayer world, with Iris' DSA path disabled.
   ![Minecraft 1.21.4 Fabric Iris iterationT no-DSA in-world golden](fixtures/minecraft-1.21.4-fabric-iris-iterationt-nodsa-in-world.0000115019.png)
+- minecraft-1.20.1-fabric-iris-iterationt-in-world: captured from Minecraft 1.20.1 Fabric with Sodium 0.5.13, Iris
+  1.7.6 and iterationT 3.2.0, in daylight with a block outlined. Iris 1.7 declares Sodium 0.5's lightmap input as
+  `ivec4` while Sodium feeds it `GL_UNSIGNED_BYTE`, a pairing the 1.21.4 fixtures never reach: sign-extending that
+  data turns all terrain black. The trace is a single-frame trim of a capture with a masked GL vendor; its ~64 MiB
+  archive is mostly the pack's own textures (two 33 MiB RGBA32F atmosphere volumes and an 8 MiB noise volume).
+  The golden is the Mesa picture and the NVIDIA capture is the alternate. The pack's outline shader compares the
+  outline alpha with `== 0.4f` and scales its width by `sign(lineOffset.x)`. NVIDIA rounds UNORM8 102/255 exactly and
+  fuses `ndc2.y - ndc1.y` into an FMA, so it draws a full gray box. Mesa is one ulp off and does not fuse, so the
+  outline is black and its screen-horizontal edges have zero width. Both are within GL's precision rules.
+  ![Minecraft 1.20.1 Fabric Iris iterationT in-world golden](fixtures/minecraft-1.20.1-fabric-iris-iterationt-in-world.0000375557-linux-mesa.png)
 - minecraft-1.21.4-fabric-iris-iterationrp-in-world: captured from Minecraft 1.21.4 Fabric with Sodium, Iris, and
   iterationRP after entering a singleplayer world, framing the iterationRP name overlay over a lake with far-shore
   tree reflections. iterationRP's temporal auto-exposure makes a single-frame trim overexpose and drop the overlay,
@@ -124,10 +142,18 @@ The bundled fixtures cover:
 - minecraft-1.21.4-fabric-iris-sundial-lite-in-world: captured from Minecraft 1.21.4 Fabric with Sodium, Iris, and
   Sundial Lite after entering a singleplayer world.
   ![Minecraft 1.21.4 Fabric Iris Sundial Lite in-world golden](fixtures/minecraft-1.21.4-fabric-iris-sundial-lite-in-world.0000150023.png)
-- minecraft-1.21.1-neoforge-create-indirect-in-world: captured from Minecraft 1.21.1 NeoForge with Create, Sodium,
-  and Iris (no shader pack) in a world facing Create water wheels and a large cogwheel, with Flywheel's
-  `flywheel:indirect` backend (compute-shader culling, glMultiDrawElementsIndirect, persistent-mapped staging).
-  ![Minecraft 1.21.1 NeoForge Create indirect in-world golden](fixtures/minecraft-1.21.1-neoforge-create-indirect-in-world.0000504631.png)
+- minecraft-1.21.1-neoforge-create-indirect-in-world-align1024: **not an original capture** - derived from the retired
+  `minecraft-1.21.1-neoforge-create-indirect-in-world` capture (Minecraft 1.21.1 NeoForge with Create, Sodium, and
+  Iris (no shader pack) in a world facing Create water wheels and a large cogwheel, with Flywheel's
+  `flywheel:indirect` backend: compute-shader culling, glMultiDrawElementsIndirect, persistent-mapped staging). That
+  capture came from a desktop driver whose `GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT` is 16, so Flywheel bound its
+  scatter lists at 16-byte offsets, and a driver that requires more (Adreno 830: 64) rejects every one of those binds
+  with `GL_INVALID_VALUE`. [`fixture_tools/realign_buffer_ranges.cpp`](fixture_tools/realign_buffer_ranges.cpp)
+  `--align 1024` rewrote it: each of the 1,270 range binds off a 1024-byte boundary now binds a 1024-aligned slot of
+  an added buffer that is filled with the same bytes right before the dispatch that reads them. The 3,812 inserted
+  calls renumber the trace (target call 504631 -> 508443); the golden is the original one (the same frame), and the
+  host replay matches it with the original's SSIM to 9 digits on both backends.
+  ![Minecraft 1.21.1 NeoForge Create indirect (align 1024) in-world golden](fixtures/minecraft-1.21.1-neoforge-create-indirect-in-world-align1024.0000508443.png)
 - minecraft-1.21.1-neoforge-create-instancing-in-world: same world and camera as the indirect case, with Flywheel's
   `flywheel:instancing` backend (texture-buffer instance data, glDrawElementsInstancedBaseVertex).
   ![Minecraft 1.21.1 NeoForge Create instancing in-world golden](fixtures/minecraft-1.21.1-neoforge-create-instancing-in-world.0000530333.png)
@@ -181,7 +207,7 @@ build-test/tools/trace_replay/mobilegl_trace_replay \
 ```
 
 At each call boundary it walks every live framebuffer object (or only the named
-ones), reads back every colour attachment and the depth attachment, and writes
+ones), reads back every color attachment and the depth attachment, and writes
 `fbo<N>-att<M>.png` / `fbo<N>-depth.png` plus a `manifest.txt` line per
 attachment recording the attached object, size, internal format, component type
 and per-channel min/max/mean and a content hash. Attachments are read as floats
@@ -294,13 +320,13 @@ case pass" but "which cases diverge, and is the divergence reproducible":
 
 | option | what it does |
 | --- | --- |
-| `--matrix` | run the **CI split subset** (the set `retrace-split` runs; 39 cases today) instead of the whole manifest. `--all` additionally includes the non-CI workloads such as rd12, which ID-P7-4 excludes from the exit-gate-3 denominator. Each case runs only the backends its own `ci_backends` names - and a case NAMED with `--case` that does not run the requested backend is an error, not a silent skip. |
+| `--matrix` | run the **CI split subset** (the set `retrace-split` runs; 40 cases today) instead of the whole manifest. `--all` additionally includes the non-CI workloads such as rd12, which ID-P7-4 excludes from the exit-gate-3 denominator. Each case runs only the backends its own `ci_backends` names - and a case NAMED with `--case` that does not run the requested backend is an error, not a silent skip. |
 | `--repeat N` | replay each case/backend N times. Repeats after the first pass `--reuse-fixture`, so they measure the replay and not the push. |
 | `--archive-dir DIR` | copy each repeat's `result.json`, actual PNG, both role logs, `transport-proof.json` and `logcat.txt` to `DIR/<case>-<backend>/repeat-NN/` **before the next run overwrites them**, plus `DIR/run.json` recording the APK SHA-256, the arm and the environment. |
 
 The archive exists because `.trace-work/android-retrace-result/<case>-<backend>/` is
 keyed by case and backend and by nothing else: without `--archive-dir` the only
-artefact that survives a three-repeat run is the last one, and "were the three
+artifact that survives a three-repeat run is the last one, and "were the three
 repeats the same picture?" becomes unanswerable after the fact.
 
 ```sh
@@ -444,11 +470,11 @@ stacks before treating a local result as a statement about CI.
 
 `run_tcp_matrix.py` uses a CTest JSON catalog plus the **current** `trace_cases.json`.
 It does not build, install an APK, or launch the remote server. For the formal
-P6.5 run-ahead matrix, use `--require-run-ahead`. It forces `MOBILEGL_IPC_RUN_AHEAD=1`
-and `MOBILEGL_IPC_VERB_BARRIER=1`, then requires `run-ahead ARMED` in each private
-client log and rejects any `running lockstep` / `DISARMED` marker. The checkpoint
-records `requested_arm` and `actual_arm`; strict resume cannot reuse an earlier
-lockstep image pass. Start the intended server first, then run serially:
+P6.5 run-ahead matrix, use `--require-run-ahead`. It forces `MOBILEGL_IPC_RUN_AHEAD=1`,
+then requires `run-ahead ARMED` in each private client log and rejects any
+`running lockstep` / `DISARMED` marker. The checkpoint records `requested_arm` and
+`actual_arm`; strict resume cannot reuse an earlier lockstep image pass. Start the intended
+server first, then run serially:
 
 ```bash
 ctest --test-dir /path/to/retrace-build --show-only=json-v1 > /tmp/trace-catalog.json
@@ -469,7 +495,7 @@ python3 tools/trace_replay/run_tcp_matrix.py \
 `--runner` overrides the catalog runner; fixture paths default to the catalog's
 fixture directory and can be overridden with `--fixtures`. Repeat `--case` or
 `--backend` to select a subset. The default is the manifest's CI split subset
-(currently 39 cases), honoring each case's backend list. Explicit `--case
+(currently 40 cases), honoring each case's backend list. Explicit `--case
 minecraft-1.21.4-rd12-odinlite-in-world` permits that non-CI workload separately;
 an explicit `split:false` always remains excluded.
 
@@ -481,7 +507,7 @@ per backend and the rest is deliberately shared:
 
 - **selection** - a case is planned for a backend only if its own `ci_backends`
   names it, so `minecraft-1.21.4-fabric-iris-iterationrp-in-world` appears in a
-  DirectVulkan sweep (39 cases) and not in a DirectGLES one (38). A `--case` named
+  DirectVulkan sweep (40 cases) and not in a DirectGLES one (39). A `--case` named
   explicitly that does not run a requested backend is a refusal that names the
   case, not one plan fewer and no message;
 - **golden and threshold** - from `backend_overrides.<backend>` in
@@ -513,7 +539,7 @@ its old local 180-second budget. A growing log does not bypass the explicit abso
 On timeout the driver terminates and reaps the entire case process group,
 including a child that ignores TERM after CMake exits, and stops the matrix to
 avoid cascading Busy failures. Check the peer before resuming. Ctrl-C/TERM/HUP
-also clean up the group and save a cancelled checkpoint.
+also clean up the group and save a canceled checkpoint.
 
 Each attempt has a new directory. `checkpoint.json` is written atomically, and
 only a zero exit plus current-attempt successful result, matching backend/call/
@@ -562,6 +588,25 @@ it (`stop`, then `start`) to switch. The same knob against the offscreen service
 by name (`NoServerDisplay`) and that service goes on serving.
 
 ## TCP credit and Stage measurements
+
+For a paired frame-time breakdown, enable `MOBILEGL_PIPE_STATS=1` in both roles
+and keep their logs. The following reducer matches client and server present
+serials, drops the first (unpaired) server interval and one warmup frame, and
+reports avg/p50/p99 in milliseconds plus percentages of client present time:
+
+```bash
+python3 tools/trace_replay/frame_stats.py \
+  --client-log mobilegl.client.log --server-log mobilegl.server.log \
+  --warmup-frames 1 --output frame-stats.json
+```
+
+`transport_wait_ms` measures wall time in the client producer's transport park
+(flush, spin and sleep). It includes waiting for replies, present credit and
+ring space; it is not socket latency. Client and server CPU can overlap with
+each other and with a transport wait, so each percentage uses the client
+present interval as its denominator and the three percentages need not sum to
+100%. A missing frame is rejected. Percentiles use nearest rank over per-frame
+samples.
 
 `benchmark_tcp_credits.py` runs the complete OpenRA and rd12 traces at credits
 1, 2, and 3, then selects matching client/server tail frame IDs (100 and 200

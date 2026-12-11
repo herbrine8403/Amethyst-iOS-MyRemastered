@@ -56,7 +56,11 @@ namespace MGITest {
     // QueryEnvQuirkOverride / IsTruthyValue): unset is Auto - device auto-detection or a
     // built-in default, i.e. a value only the implementation knows - a truthy value is
     // On, and anything else that IS set ("0", "false", "") is Off.
-    enum class AmbientQuirk { Auto, On, Off };
+    enum class AmbientQuirk {
+        Auto,
+        On,
+        Off
+    };
 
     inline AmbientQuirk AmbientQuirkFromEnvironment(const char* name) {
         const char* value = std::getenv(name);
@@ -71,7 +75,7 @@ namespace MGITest {
 
     class ScenarioTest : public ::testing::Test {
     protected:
-        // THE BEHAVIOURAL HALF OF THE SPLIT LANE'S CLAIM, and it is in the DESTRUCTOR rather than
+        // THE BEHAVIORAL HALF OF THE SPLIT LANE'S CLAIM, and it is in the DESTRUCTOR rather than
         // in TearDown() on purpose: gtest calls only the MOST DERIVED TearDown, and every scenario
         // that overrides it would have to remember to chain here. The fixture destructor always
         // runs, and it runs before the test result is finalized, so ADD_FAILURE() is recorded.
@@ -127,6 +131,10 @@ namespace MGITest {
                 FAIL() << "MOBILEGL_ITEST_REQUIRE_HARDWARE_GPU is set but the context landed on a software "
                        << "rasterizer: " << gl.RendererString();
             }
+            // One context per process: a case run after another in the same process inherits
+            // whatever that one left bound (ScenarioIsolationScenario). Before the split lane's
+            // baseline below, so these calls are not counted as the case's own records.
+            ResetStateBetweenScenarios();
             // P5's DirectGLES.Split. lanes, in ONE place rather than in each scenario they point
             // at - the Split family also points at ClearThenReadPixelsScenario, which is target A
             // of the reduced path and predates P5, and any later Split lane gets the same
@@ -142,8 +150,7 @@ namespace MGITest {
             // and ImplementedVerbCount(), none of which a message edit can move. Registrations are
             // never deleted (gate G14); they skip, naming exactly which fact is not true.
             if (SplitLane::IsSplitLane()) {
-                if (const std::string splitSkip = SplitLane::SkipReasonForSplitOnlyAssertions();
-                    !splitSkip.empty()) {
+                if (const std::string splitSkip = SplitLane::SkipReasonForSplitOnlyAssertions(); !splitSkip.empty()) {
                     GTEST_SKIP() << splitSkip;
                 }
                 // Armed. Take the wire's baseline, so the destructor can require that this case
@@ -151,11 +158,21 @@ namespace MGITest {
                 // entries had no runtime evidence of anything, and their green meant only "the
                 // same GL workload passed").
                 const SplitRuntimeState state = PeekSplitRuntime();
+                // The transport the registration claims must be the one this process resolved,
+                // served where it says: a thread here for inproc, a process of its own for spawn
+                // and tcp. A lane that ran some other transport fails here, by name.
+                const std::string claimMismatch = SplitLane::TransportClaimMismatch(
+                    SplitLane::MarkerValue("MOBILEGL_TRANSPORT"), SplitLane::MarkerValue("MOBILEGL_IPC_CONTROL"),
+                    state.transportName, state.peerServerPid, state.selfPid);
+                if (!claimMismatch.empty()) {
+                    FAIL() << claimMismatch;
+                }
                 m_splitAssertionsArmed = true;
                 m_emitSeqAtSetUp = state.emitSeq;
                 RecordProperty("split_transport", state.transportName);
                 RecordProperty("split_implemented_verbs", static_cast<int>(state.implementedVerbs));
                 RecordProperty("split_emit_seq_at_setup", static_cast<int>(state.emitSeq));
+                RecordProperty("split_peer_server_pid", std::to_string(state.peerServerPid));
 #if defined(__linux__)
                 if (std::getenv("MGITEST_TCP_LANE")) {
                     // Connect must never silently launch a local server. The

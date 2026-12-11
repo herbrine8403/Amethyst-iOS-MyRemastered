@@ -23,12 +23,11 @@ namespace MobileGL::MG_State::GLState {
         return s_nextFramebufferLifetimeId.fetch_add(1, std::memory_order_relaxed);
     }
 
-#if MOBILEGL_PIPE_PUSH
     FramebufferObject::~FramebufferObject() {
         // P4a D-I2: A FRAMEBUFFER HAS A HANDLE AND NO WIRE LIFETIME. PipeCalls.def carries
         // resource_destroy and five delete_* rows and NO framebuffer delete, because a
         // framebuffer is not a resource and is not a CSO - it is STATE, and
-        // set_framebuffer_state is the only call that names one - and the catalogue is closed,
+        // set_framebuffer_state is the only call that names one - and the catalog is closed,
         // so P4a invents no row. The helper is therefore steps 2 and 3 only: the death notice,
         // raised while the handle still resolves (this is the P2 step-e2 announcement that used
         // to stand here alone - the last SharedPtr to this object dropping, not the glDelete*
@@ -42,14 +41,13 @@ namespace MobileGL::MG_State::GLState {
         // record's ContentHash.
         MG_Pipe::MGPipeEmitFramebufferDestroyAndFree(m_lifetimeId);
     }
-#endif
 
     // FramebufferAttachmentObject
     FramebufferAttachmentObject::FramebufferAttachmentObject(
         const SharedPtr<MG_State::GLState::ITextureObject>& texture, TextureUploadTarget textureUploadTarget, Int level,
-        Int layer, Bool layered)
-        : m_texture(texture), m_textureUploadTarget(textureUploadTarget), m_textureLevel(level),
-          m_textureLayer(layer), m_layered(layered) {}
+        Int layer, Bool layered, Int numViews)
+        : m_texture(texture), m_textureUploadTarget(textureUploadTarget), m_textureLevel(level), m_textureLayer(layer),
+          m_layered(layered), m_numViews(numViews) {}
     FramebufferAttachmentObject::FramebufferAttachmentObject(const SharedPtr<RenderbufferObject>& renderbuffer)
         : m_renderbuffer(renderbuffer) {}
     FramebufferAttachmentObject::FramebufferAttachmentObject(Bool IsValid)
@@ -89,14 +87,43 @@ namespace MobileGL::MG_State::GLState {
         return m_layered;
     }
 
+    Int FramebufferAttachmentObject::GetNumViews() const {
+        return m_numViews;
+    }
+
     TextureUploadTarget FramebufferAttachmentObject::GetTextureUploadTarget() const {
         return m_textureUploadTarget;
     }
 
     Bool FramebufferAttachmentObject::IsComplete() const {
         if (IsTexture()) {
-            Bool complete = m_texture->IsComplete();
-            return complete;
+            if (!m_texture->IsComplete()) return false;
+            // GL 4.6 core 9.4.1: a single layer of a three-dimensional, array or cube map array
+            // texture must exist, i.e. FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER has to be smaller than
+            // the level's depth / layer count. Attaching it is legal up to the implementation's
+            // layer limit (9.2.8), so this is where an out-of-range layer is caught. A cube map
+            // array counts layer-faces, which is the depth it was specified with.
+            if (!m_layered) {
+                const IntVec3 size = GetSize();
+                Int layerCount = -1;
+                switch (m_texture->GetTarget()) {
+                case TextureTarget::Texture1DArray:
+                    layerCount = size.y();
+                    break;
+                case TextureTarget::Texture3D:
+                case TextureTarget::Texture2DArray:
+                case TextureTarget::Texture2DMultisampleArray:
+                case TextureTarget::TextureCubeMapArray:
+                    layerCount = size.z();
+                    break;
+                default:
+                    break;
+                }
+                // GL_OVR_multiview 9.4.1: every view's layer, not only the base one.
+                const Int lastLayer = m_textureLayer + std::max<Int>(m_numViews, 1) - 1;
+                if (layerCount >= 0 && lastLayer >= layerCount) return false;
+            }
+            return true;
         } else if (IsRenderbuffer()) {
             Bool complete = m_renderbuffer->IsAllocated();
             return complete;
@@ -142,9 +169,10 @@ namespace MobileGL::MG_State::GLState {
     }
 
     void FramebufferObject::AttachTexture(FramebufferAttachmentType type, const SharedPtr<ITextureObject>& texture,
-                                          TextureUploadTarget textureUploadTarget, int level, int layer, Bool layered) {
+                                          TextureUploadTarget textureUploadTarget, int level, int layer, Bool layered,
+                                          int numViews) {
         m_attachmentObjects[static_cast<SizeT>(type)] =
-            FramebufferAttachmentObject(texture, textureUploadTarget, level, layer, layered);
+            FramebufferAttachmentObject(texture, textureUploadTarget, level, layer, layered, numViews);
         BumpAttachmentVersion(type);
     }
 
@@ -196,7 +224,75 @@ namespace MobileGL::MG_State::GLState {
         }
 
         if (validAttachmentCount == 0) return false;
-        return true;
+        return !HasLayerTargetMismatch() && !HasViewTargetMismatch();
+    }
+
+    Bool FramebufferObject::HasViewTargetMismatch() const {
+        Bool seen = false;
+        Int numViews = 0;
+        for (const auto& attachment : m_attachmentObjects) {
+            if (!attachment.IsValid() || attachment.IsEmpty()) continue;
+            const Int views = attachment.IsTexture() ? attachment.GetNumViews() : 0;
+            if (seen && views != numViews) return true;
+            seen = true;
+            numViews = views;
+        }
+        return false;
+    }
+
+    Bool FramebufferObject::IsMultiview() const {
+        if (!m_viewInfoValid) ComputeViewInfo();
+        return m_viewInfoMultiview;
+    }
+
+    Int FramebufferObject::GetViewCount() const {
+        if (!m_viewInfoValid) ComputeViewInfo();
+        return m_viewInfoCount;
+    }
+
+    void FramebufferObject::ComputeViewInfo() const {
+        m_viewInfoMultiview = false;
+        for (const auto& attachment : m_attachmentObjects) {
+            if (attachment.IsValid() && attachment.IsTexture() && attachment.IsMultiview()) m_viewInfoMultiview = true;
+        }
+        m_viewInfoCount = [this] {
+            Int numViews = 0;
+            for (const auto& attachment : m_attachmentObjects) {
+                if (!attachment.IsValid() || attachment.IsEmpty()) continue;
+                const Int views = attachment.IsTexture() ? attachment.GetNumViews() : 0;
+                if (views == 0) return 1;
+                if (numViews != 0 && views != numViews) return 1;
+                numViews = views;
+            }
+            return std::max<Int>(numViews, 1);
+        }();
+        m_viewInfoValid = true;
+    }
+
+    Bool FramebufferObject::HasLayerTargetMismatch() const {
+        Bool anyLayered = false;
+        Bool anyNonLayered = false;
+        TextureTarget layeredColorTarget = TextureTarget::Unknown;
+        Bool colorTargetsDiffer = false;
+        for (SizeT index = 0; index < m_attachmentObjects.size(); ++index) {
+            const auto& attachment = m_attachmentObjects[index];
+            if (!attachment.IsValid() || attachment.IsEmpty()) continue;
+            // A renderbuffer is never layered.
+            const Bool layered = attachment.IsTexture() && attachment.IsLayered();
+            (layered ? anyLayered : anyNonLayered) = true;
+
+            const auto type = static_cast<FramebufferAttachmentType>(index);
+            if (!layered || type < FramebufferAttachmentType::Color0 || type > FramebufferAttachmentType::ColorMax) {
+                continue;
+            }
+            const TextureTarget target = attachment.GetTexture()->GetTarget();
+            if (layeredColorTarget == TextureTarget::Unknown) {
+                layeredColorTarget = target;
+            } else if (layeredColorTarget != target) {
+                colorTargetsDiffer = true;
+            }
+        }
+        return anyLayered && (anyNonLayered || colorTargetsDiffer);
     }
 
     void FramebufferObject::SetDrawBuffer(Uint index, FramebufferAttachmentType buffer) {
@@ -220,12 +316,12 @@ namespace MobileGL::MG_State::GLState {
         return m_externalIndex;
     }
 
-#define MOBILEGL_DEFINE_FRAMEBUFFER_DEFAULT_SETTER(name, member, type)                                                \
+#define MOBILEGL_DEFINE_FRAMEBUFFER_DEFAULT_SETTER(name, member, type)                                                 \
     void FramebufferObject::Set##name(type value) {                                                                    \
-        if (member == value) return;                                                                                    \
-        member = value;                                                                                                 \
-        ++m_objectVersion;                                                                                              \
-        MGP_NOTE_AGGREGATE(FramebufferAttachment); \
+        if (member == value) return;                                                                                   \
+        member = value;                                                                                                \
+        ++m_objectVersion;                                                                                             \
+        MGP_NOTE_AGGREGATE(FramebufferAttachment);                                                                     \
     }
 
     MOBILEGL_DEFINE_FRAMEBUFFER_DEFAULT_SETTER(DefaultWidth, m_defaultWidth, Int)
@@ -236,6 +332,7 @@ namespace MobileGL::MG_State::GLState {
 #undef MOBILEGL_DEFINE_FRAMEBUFFER_DEFAULT_SETTER
 
     void FramebufferObject::BumpAttachmentVersion(FramebufferAttachmentType type) {
+        m_viewInfoValid = false;
         ++m_attachmentVersions[static_cast<SizeT>(type)];
         ++m_objectVersion;
         MGP_NOTE_AGGREGATE(FramebufferAttachment);

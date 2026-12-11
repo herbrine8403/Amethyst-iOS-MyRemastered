@@ -6,36 +6,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
-// The server's applier bridge. Owner: package v1, with p1 for the stamp rule. Signatures by c0.
-//
-// IT IS A BRIDGE, NOT AN APPLIER. The applier already exists and is not edited by this phase:
-// MG_Pipe/PipeApply.{h,cpp}, 37 MGPipeApply* free functions. This class owns the three things
-// that only exist once records arrive over a wire rather than by direct call:
-//
-//   1. THE VERB STAMP. This is the phase's prerequisite, and it is not in the ROADMAP row.
-//      MGPipeApplyAccess deliberately does not stamp the poison generations
-//      (PipeInputs.h:612-618): "a stamp says the filler published this for THIS verb, which is
-//      the walk's statement, not the applier's". Under split the filler is in another role, so
-//      NOTHING stamps, every FilledGen[] stays 0, MGPipeInputFieldIsFresh returns false for
-//      everything, and a pure server aborts on the FIRST read inside SyncRenderState with
-//      Fatal{UnmigratedPipeInput, "GetRenderStateParameters@<none>"} - before reaching any
-//      interesting case. So: the server stamps at the verb boundary. p1 defines what is
-//      stamped and for which verb; v1 places the call. Neither half works alone.
-//
-//   2. ACCEPTANCE. Four applier entry points return Bool - ResourceCreate, ResourceRespecify,
-//      ResourceSubData, SetTextureParams - and MapPersistent returns void*. Those returns are
-//      what the CLIENT gates destructive state changes on (clearing per-level dirty flags,
-//      latching parameters, adopting a pointer). They go back through the reply slot, id =
-//      record seq (R-3), and are collected in the barrier's existing wait (R-5). The client
-//      may not recompute any of them.
-//
-//   3. R-11, THE BORROWED-POINTER RULE. A SEG_STAGE run is valid from publish until retiredSeq
-//      passes the record naming it. NO APPLIER ENTRY POINT MAY HOLD A POINTER PAST ITS RETURN.
-//      The tree has exactly one violation and it is named: GLESBufferResource::hostBytes
-//      (Managers.h:839), written by Ops_H_SubData (Managers.cpp:1980-1983) and Ops_H_FlushRange
-//      (:2035), read by six later drains (:2000, :2062, :2080, :2111, :2741, :2843). Under split
-//      those two must copy into server-owned storage. MOBILEGL_IPC_AUDIT=1's 0xDD fill (R-2.5)
-//      is the mechanical control that says whether they did.
+// The server's applier bridge. The appliers are MG_Pipe/PipeApply's MGPipeApply* functions; this
+// class adds what exists only when records arrive over a wire:
+//  - the verb stamp: the server stamps PipeInputs itself at each verb boundary
+//    (StampVerbBoundary); the client's stamps cannot stand in for it (ARCHITECTURE.md §9.2.1);
+//  - acceptance: the Bool appliers and MapPersistent answer through the record's reply slot, and
+//    the client gates destructive state changes on that answer, never on its own guess;
+//  - borrowed pointers: a SEG_STAGE run is valid until retiredSeq passes its record, so no applier
+//    keeps a pointer past its return; MOBILEGL_IPC_AUDIT=1 poisons retired bytes to prove it.
 
 #pragma once
 #include <Includes.h>
@@ -45,6 +23,10 @@
 
 #include "../Transport/Ring.h"
 #include "../Wire/PipeWireCodec.h"
+#include <MG_Backend/Record/RecordVerbSink.h>
+
+#include <deque>
+#include <utility>
 
 namespace MobileGL::MG_Remote::Server {
 
@@ -59,24 +41,13 @@ namespace MobileGL::MG_Remote::Server {
     // action under test is the probe itself).
     Bool MGPipeServerPublishesRunAhead();
 
-    // ---- the barriered stamp, AS A PURE FUNCTION (ID-111) ---------------------------------
-    //
-    // ApplyOne stamps "is the client parked behind this record" before anything can ask
-    // (CONTRACT-P5E §2.1 / §4.4). Until the P5e integration commit the answer is `true` for
-    // every record whatever the wire says, because the client still blocks after each one
-    // (ID-103) - but the day the constant flips, the answer must ALSO ask whether this server
-    // published the run-ahead bit at all. It is `wireSaysBarriered` only when BOTH halves of
-    // the run-ahead arm are true; Magma publishes no bit 10, so a Magma server keeps stamping
-    // `true` and its lockstep client keeps being safe. Without the second conjunct a Magma
-    // server would stamp every draw_vbo / blit / clear / launch_grid UNBARRIERED (they are all
-    // kWaitNone) while its client is still parked, and CountBarrierPull aborts unconditionally
-    // on an unbarriered pull - Magma dies on its first draw, no knob involved.
-    //
-    // IT IS A PURE FUNCTION for MGPipeRunAheadCapBitsFor's reason: "Magma never runs ahead" is
-    // then something a unit case can hold AT THE POST-FLIP VALUE of the constant, rather than a
-    // claim that first becomes testable on the day the integration commit throws the switch.
-    constexpr Bool MGPipeApplierStampsBarriered(Bool clientWaitRuleLanded,
-                                                Bool serverPublishesRunAhead,
+    // The barriered stamp, as a pure function: ApplyOne stamps whether the client is parked
+    // behind this record before anything can ask. The wire's answer is used only when the
+    // client's wait rule is in force and this server publishes kCapRunAheadApply; otherwise every
+    // record is barriered. A server without that bit has a lockstep client, and stamping its
+    // kWaitNone draws unbarriered while that client is parked would make CountBarrierPull abort.
+    // Pure so a unit test can pin "no run-ahead bit, never runs ahead" for any input.
+    constexpr Bool MGPipeApplierStampsBarriered(Bool clientWaitRuleLanded, Bool serverPublishesRunAhead,
                                                 Bool wireSaysBarriered) {
         return (clientWaitRuleLanded && serverPublishesRunAhead) ? wireSaysBarriered : true;
     }
@@ -97,12 +68,25 @@ namespace MobileGL::MG_Remote::Server {
         // chosen from that and an overflow means the two sides disagree about the frame.
         Uint32 SlotBytes() const;
 
+        // P12: DID THE ANSWER ACTUALLY GO OUT? PostedReplies counts the ones the link took,
+        // FailedReplies the ones it refused. THE PAIR EXISTS BECAUSE THE DECODER'S TALLY CANNOT
+        // ANSWER IT: m_answered is incremented BEFORE PostReply, so it counts ATTEMPTS. Without
+        // these two, a client that cannot read an answer has no way to tell "the server never
+        // sent it" from "it was sent and the bounded buffer dropped it" - and those two need
+        // opposite fixes, one in the transport and one in the deferral. (Found the hard way: a
+        // device run had the server report 4,521 answers and the client receive 4,501, and
+        // nothing in the tree could say which twenty were which.)
+        Uint64 PostedReplies() const { return m_posted; }
+        Uint64 FailedReplies() const { return m_failed; }
+
     private:
         Transport::ILink* m_link = nullptr;
         Uint8* m_base = nullptr;
         Uint64 m_size = 0;
         Uint32 m_slots = 0;
         Uint32 m_slotBytes = 0;
+        Uint64 m_posted = 0;
+        Uint64 m_failed = 0;
     };
 
     // ---- MGPClear's two discriminants ---------------------------------------------------
@@ -131,19 +115,31 @@ namespace MobileGL::MG_Remote::Server {
     // a split process is the client's emit table (table 3) - calling THAT here would re-emit
     // the record the server is in the middle of applying, which is an infinite loop that
     // renders nothing and looks like a hang.
-    class ServerVerbSink final : public Wire::WireVerbSink {
+    class ServerVerbSink final : public MG_Record::RecordVerbSink {
     public:
-        // The server's private backend. Null until ServerLoop::CreateBackend has run, and a
-        // verb that arrives before then declines by name rather than dereferencing.
-        void SetBackend(MG_Backend::BackendObject* backend);
-        void SetMaxReplyBytes(Uint64 bytes) { m_maxReplyBytes = bytes; }
+        // P13 W5: the record verbs (clear, blit, readbacks, draws, dispatch, copies, images,
+        // XFB, mipmaps) are MG_Record::RecordVerbSink's - the record arm applies them in a
+        // library without a transport too. What stays here is the session's: fences and
+        // queries, present, the T0 map, the control records and shared images.
 
+        // P11 B2: T0's map_persistent - ServerSession::AdoptStoreT0 (it owns the aux socket).
+        Bool OnMapPersistent(const MG_Pipe::MGPHandleOnly& handle, Uint64 seq, Int32& status,
+                             Uint64& inProcessBase) override;
         Bool OnFenceCreate(const MG_Pipe::MGPHandleOnly&) override;
         Bool OnFenceDestroy(const MG_Pipe::MGPHandleOnly&) override;
         Bool OnFenceStatus(const MG_Pipe::MGPHandleOnly&, Uint32&) override;
         Bool OnFenceWait(const MG_Pipe::MGPFenceWait&, Uint32&) override;
         Bool OnFenceWaitServer(const MG_Pipe::MGPFenceWait&) override;
         void ReleaseFences();
+        // P10 (CONTRACT-P10.md §1): post kEventFenceSignaled for each client fence, in creation
+        // order, that the GPU has finished, up to the first one still pending. `flush` = the
+        // apply thread is going idle: submit what the driver holds first. Apply thread only.
+        Uint32 ReportSignaledFences(Bool flush);
+        // True while a created fence has not been reported: the loop then parks with a deadline
+        // instead of for ever, so a fence that finishes while no record arrives is still seen.
+        Bool HasUnreportedFences() const { return !m_unreportedFences.empty(); }
+        Uint64 FencesReported() const { return m_fencesReported; }
+        Uint64 FenceIdleFlushes() const { return m_fenceIdleFlushes; }
         Bool OnQueryCreate(const MG_Pipe::MGPQueryDesc&) override;
         Bool OnQueryBegin(const MG_Pipe::MGPQueryDesc&) override;
         Bool OnQueryEnd(const MG_Pipe::MGPQueryDesc&) override;
@@ -153,52 +149,9 @@ namespace MobileGL::MG_Remote::Server {
         Bool OnQueryDestroy(const MG_Pipe::MGPHandleOnly&) override;
         Bool OnQueryTimestamp(const MG_Pipe::MGPTimestampRequest&, Int64&) override;
         void ReleaseQueries();
-        Bool OnClear(const MG_Pipe::MGPClear& clear) override;
-        Bool OnBlit(const MG_Pipe::MGPBlit& blit) override;
         Bool OnPresent(const MG_Pipe::MGPPresent& present) override;
-        Bool OnReadPixels(const MG_Pipe::MGPReadbackInfo& info, Uint64 seq,
-                          Wire::ReplySink* replies) override;
-        Bool OnGetTextureImage(const MG_Pipe::MGPReadbackInfo& info, Uint64 seq,
-                               Wire::ReplySink* replies) override;
-        Bool OnDrawVbo(const MG_Pipe::MGPDrawInfo& info, const MG_Pipe::MGPDrawRange* ranges,
-                       const MG_Pipe::MGHostSpan* userIndices,
-                       const MG_Pipe::MGPDrawIndirect* indirect) override;
 
-        // ---- P5b (MG_Remote/CONTRACT-P5B.md): one override per row a migration package owns.
-        // At the contract commit EVERY BODY BELOW IS A STUB that dies
-        // Fatal{UnmigratedVerb, "<GL slot>"} by the slot's own name - the same line the client's
-        // class-C table raises and the census greps - so a client flipped ahead of its server
-        // half aborts by name rather than rendering nothing, and the census on this head is
-        // unchanged (the client refuses first). The owning package replaces the body.
-        //
-        //   i1  OnLaunchGrid ("DispatchCompute"), OnMemoryBarrier, OnResourceCopyRegion
-        //       ("CopyImageSubData"), OnBindShaderImage ("BindImageTexture"),
-        //       OnSetStorageBlockBinding ("ShaderStorageBlockBinding")
-        //   t2  LANDED. OnBeginStreamOutput / OnEndStreamOutput / OnPauseStreamOutput /
-        //       OnResumeStreamOutput / OnBindStreamOutput / OnPatchParameter are real bodies
-        //       now: the backend call the contract names, the null-slot DECLINE, a tally.
-        //   f1  OnGenerateMipmap, OnCopyFramebufferToTexture ("CopyTexImage2D" /
-        //       "CopyTexSubImage2D"), and OnClear's four non-Whole kinds (live already)
-        //   d1  OnDrawVbo above: the indirect tail, the user-index span, NumDraws > 1 and the
-        //       instanced arms - LIVE since d1 v1 (every shape the client's nineteen draw slots
-        //       produce dispatches to the backend slot CONTRACT-P5B.md §2 d1 names)
-        Bool OnLaunchGrid(const MG_Pipe::MGPGridInfo& grid) override;
-        Bool OnMemoryBarrier(const MG_Pipe::MGPMemoryBarrier& barrier) override;
-        Bool OnResourceCopyRegion(const MG_Pipe::MGPCopyRegion& copy) override;
-        Bool OnBindShaderImage(const MG_Pipe::MGPImageBind& bind) override;
-        Bool OnSetStorageBlockBinding(const MG_Pipe::MGPStorageBlockBinding& binding,
-                                      const char* name) override;
-        Bool OnBeginStreamOutput(const MG_Pipe::MGPStreamOutputBegin& begin) override;
-        Bool OnEndStreamOutput(const MG_Pipe::MGPXfbAccounting& accounting) override;
-        Bool OnPauseStreamOutput(const MG_Pipe::MGPStreamOutputControl& control) override;
-        Bool OnResumeStreamOutput(const MG_Pipe::MGPStreamOutputControl& control) override;
-        Bool OnBindStreamOutput(const MG_Pipe::MGPStreamOutputBind& bind) override;
-        Bool OnDeleteStreamOutput(const MG_Pipe::MGPStreamOutputBind& object) override;
-        Bool OnPatchParameter(const MG_Pipe::MGPPatchParameter& patch) override;
-        Bool OnGenerateMipmap(const MG_Pipe::MGPMipPlan& plan) override;
-        Bool OnCopyFramebufferToTexture(const MG_Pipe::MGPCopyFromFramebuffer& copy) override;
-
-        // ---- P5c ct (MG_Remote/CONTRACT-P5C.md §5): the two control records ----------------
+        // ---- P5c ct (§5): the two control records ----------------
         //
         // REAL BODIES FROM THE DAY THE ROWS EXIST, not the P5b stub shape: the rows were
         // appended by the same package that lands these bodies, so there is no window in
@@ -215,71 +168,30 @@ namespace MobileGL::MG_Remote::Server {
         Bool OnApplierReset(const MG_Pipe::MGPApplierReset& reset) override;
         Bool OnObjectDeath(const MG_Pipe::MGPHandleOnly& death) override;
 
-        // P5c ct's tallies, for the same reason every other row's tally exists (R-16: a probe
-        // may not arm against a stub). ApplierResets counts the records ACCEPTED (serial
-        // checked, reset run); ObjectDeaths counts every record the sink dispatched.
-        Uint64 ApplierResets() const { return m_applierResets; }
-        Uint64 ObjectDeaths() const { return m_objectDeaths; }
-        // The ContextSerial the NEXT applier_reset record must carry. Exposed so a case can
-        // assert the sequence rather than only the count.
-        Uint64 ExpectedApplierResetSerial() const { return m_applierResetSerial; }
-
-        // Per-verb tallies. The lane asserts these moved, because "the scenario passed" on a
-        // split build is also what a scenario that ran entirely on the monolith path looks
-        // like (R-16: a probe may not arm against a stub).
-        Uint64 Clears() const { return m_clears; }
-        Uint64 Draws() const { return m_draws; }
-        Uint64 Readbacks() const { return m_readbacks; }
-        Uint64 Blits() const { return m_blits; }
-        Uint64 Presents() const { return m_presents; }
-        Uint64 LastPresentSerial() const { return m_lastPresentSerial; }
-        Uint64 ReadbackBytes() const { return m_readbackBytes; }
-        // ---- P5b package i1's tallies. R-16: a probe may not arm against a stub, and on a
-        // split build "the scenario passed" is also what a scenario that never left the
-        // monolith path looks like - so the lane asserts the number that only this sink can
-        // move. One per wire ROW, not per GL slot: launch_grid carries both dispatch entry
-        // points and memory_barrier both barrier ones, and the sink is where they separate.
-        Uint64 ImageBinds() const { return m_imageBinds; }
-        Uint64 Dispatches() const { return m_dispatches; }
-        Uint64 MemoryBarriers() const { return m_memoryBarriers; }
-        Uint64 ImageCopies() const { return m_imageCopies; }
-        Uint64 StorageBlockBindings() const { return m_storageBlockBindings; }
-        // ID-49's tight-size control reads this: the scratch a read_pixels grew to. It must equal
-        // the tight w*h*bpp extent of the read, never the client's DstSize - a scratch sized from
-        // DstSize is exactly the heap overflow codex 1 found, one field over.
-        Uint64 ReadbackScratchBytes() const { return static_cast<Uint64>(m_readbackScratch.size()); }
-
-        // ---- P5b d1: what the LAST draw_vbo record carried, as the sink saw it ---------------
+        // ---- P14 S1 (docs/Disaggregated/design/11-state-ownership.md): bind_context, opcode 84.
         //
-        // Recorded BEFORE the backend is consulted, so a process with no backend object (every
-        // unit case) can still assert the wire's fields rather than only that a draw "was
-        // declined": the record's head, its first range, its indirect block, and whether a
-        // user-index span rode with it and how many bytes it named. Nothing here outlives the
-        // call except these copies (rule C: the pointers the sink was handed are not kept).
-        struct LastDrawRecord {
-            MG_Pipe::MGPDrawInfo Info{};
-            MG_Pipe::MGPDrawRange FirstRange{};
-            MG_Pipe::MGPDrawIndirect Indirect{};
-            Uint64 UserIndexBytes = 0;
-            Bool HadUserIndices = false;
-            Bool HadIndirect = false;
-        };
-        const LastDrawRecord& LastDraw() const { return m_lastDraw; }
-        // draw_vbo records seen, applied or declined; Draws() above counts only the applied.
-        Uint64 DrawRecords() const { return m_drawRecords; }
-        // P5b t2's tallies, for the same reason the five above exist (R-16): under split "the
-        // scenario passed" is also what a scenario that ran entirely on the monolith path looks
-        // like, so a lane that wants to say the XFB spans CROSSED has to read a counter the
-        // server moved. Spans counts Begin and End together - they are one span and a lane that
-        // saw only one of them has a bug the two-counter version would have hidden behind a
-        // sum; controls counts Pause and Resume; binds and patch parameters count their own.
-        Uint64 StreamOutputSpans() const { return m_streamOutputSpans; }
-        Uint64 StreamOutputControls() const { return m_streamOutputControls; }
-        Uint64 StreamOutputBinds() const { return m_streamOutputBinds; }
-        Uint64 PatchParameters() const { return m_patchParameters; }
+        // The session's current context token becomes the record's, on the apply thread. Unlike
+        // OnApplierReset's serial the token is NOT an assertion about a count the two ends both
+        // hold - the client mints it and the server keeps the table CreateContext built - so the
+        // refusal here is "this session never created that token", a named ProtocolCorruption
+        // rather than a silent bind. Token 0 (the release) is always legal.
+        Bool OnBindContext(const MG_Pipe::MGPBindContext& bind) override;
+
+        // shared_image, opcode 85: the
+        // session's image table (allocate / import / release) and the two GL-ordered operations
+        // (present the default framebuffer into an image, attach an image to a texture).
+        Bool OnSharedImage(const MG_Pipe::MGPSharedImageOp& op, Uint64 seq,
+                           MG_Pipe::MGPSharedImageReply& reply) override;
 
     private:
-        const MG_Backend::GlobalBackendFunctionsTable* Table(const char* verb) const;
+        // A backend change ends every fence and query this sink holds (they are the old
+        // backend's natives).
+        void OnBackendChanged() override;
+        // The wire's user-index span is checked against this session's segments.
+        Bool CheckUserIndices(const MG_Pipe::MGPDrawInfo& info, const MG_Pipe::MGPDrawRange* ranges,
+                              const MG_Pipe::MGHostSpan& span) override {
+            return Wire::CheckDrawUserIndices(info, ranges, span);
+        }
 
         struct FenceEntry {
             Uint32 Gen = 0;
@@ -288,6 +200,10 @@ namespace MobileGL::MG_Remote::Server {
         };
         FenceEntry& FindFence(MG_Pipe::MGPipeHandle handle);
         UnorderedMap<Uint32, FenceEntry> m_fences;
+        // P10: created and not yet reported signaled, oldest first.
+        std::deque<MG_Pipe::MGPipeHandle> m_unreportedFences;
+        Uint64 m_fencesReported = 0;
+        Uint64 m_fenceIdleFlushes = 0;
         struct QueryEntry {
             Uint32 Gen = 0;
             Uint32 Kind = 0;
@@ -300,46 +216,25 @@ namespace MobileGL::MG_Remote::Server {
         void EndNativeQuery(QueryEntry& entry);
         Bool QueryGpuComplete(QueryEntry& entry, Bool wait);
         UnorderedMap<Uint32, QueryEntry> m_queries;
-        MG_Backend::BackendObject* m_backend = nullptr;
-        Uint64 m_clears = 0;
-        Uint64 m_draws = 0;
-        Uint64 m_readbacks = 0;
-        Uint64 m_blits = 0;
         Uint64 m_presents = 0;
-        Uint64 m_lastPresentSerial = 0;
-        Uint64 m_readbackBytes = 0;
-        Uint64 m_imageBinds = 0;
-        Uint64 m_dispatches = 0;
-        Uint64 m_memoryBarriers = 0;
-        Uint64 m_imageCopies = 0;
-        Uint64 m_storageBlockBindings = 0;
-        Uint64 m_streamOutputSpans = 0;
-        Uint64 m_streamOutputControls = 0;
-        Uint64 m_streamOutputBinds = 0;
-        Uint64 m_patchParameters = 0;
-        // P5c ct. m_applierResetSerial is BOTH the expected ContextSerial of the next record
-        // and the count of accepted resets: the two are one number because the serial is the
-        // session's own count of applier_reset records (CONTRACT-P5C.md §1: asserted, never
-        // dispatched on). m_objectDeaths counts records dispatched, released twin or not -
-        // the idempotent second path answering "nothing held it" is a legal record.
+        // m_applierResetSerial is both the expected ContextSerial of the next record and the
+        // count of accepted resets: the serial is the session's own count of applier_reset
+        // records (CONTRACT-P5C.md §1: asserted, never dispatched on).
         Uint64 m_applierResetSerial = 0;
-        Uint64 m_applierResets = 0;
-        Uint64 m_objectDeaths = 0;
-        // ReadPixels' destination. The pixels go into the reply slot, but GLFunctionsTable::
-        // ReadPixels writes into a caller buffer, so one staging vector per session sits
-        // between them. Grown, never shrunk, and never handed out past the call.
-        Vector<Uint8> m_readbackScratch;
-        // Server-declared LinkTerms.maxReplyBytes, copied from the attached server link.
-        Uint64 m_maxReplyBytes = 0;
-        // P5b d1: the multi-draw arrays the glMultiDraw* slots take, rebuilt from the ranges
-        // per record (rule C: bounded by NumDraws, owned here, never handed out past the call),
-        // and the last-record witness above.
-        Vector<GLsizei> m_multiCounts;
-        Vector<GLint> m_multiFirsts;
-        Vector<const void*> m_multiOffsets;
-        Vector<GLint> m_multiBaseVertices;
-        LastDrawRecord m_lastDraw{};
-        Uint64 m_drawRecords = 0;
+        // The newest native fence (shared_image NativeFence) this session handed out, kept so a
+        // later fence with nothing left to export still answers with a descriptor: by then this
+        // one has signaled (the backend waited the work out), and a signaled sync_file stays so.
+        struct OwnedFd {
+            int fd = -1;
+            OwnedFd() = default;
+            OwnedFd(const OwnedFd&) = delete;
+            OwnedFd& operator=(const OwnedFd&) = delete;
+            OwnedFd(OwnedFd&& other) noexcept : fd(std::exchange(other.fd, -1)) {}
+            OwnedFd& operator=(OwnedFd&& other) noexcept;
+            ~OwnedFd();
+            void Reset(int next);
+        };
+        OwnedFd m_lastNativeFence;
     };
 
     class PipeApplier {

@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+# MobileGL - tools/trace_replay/paired_tcp_benchmark.py
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Licensed under the GNU Lesser General Public License v3.0:
+#   https://www.gnu.org/licenses/gpl-3.0.txt
+#   https://www.gnu.org/licenses/lgpl-3.0.txt
+# SPDX-License-Identifier: LGPL-3.0-only
+# End of Source File Header
+
 """Reboot-clean, pinned Redmi TCP credit measurements with original-state restore.
 
 This explicitly mutating session is separate from the ordinary benchmark tool.
@@ -132,7 +140,7 @@ def start_server(args, device):
     command = [sys.executable, str(script), 'start', '--serial', args.serial,
                '--package', args.package, '--listen', args.listen, '--token', args.token,
                '--allow-idle', '--state-file', str(args.server_idle_state), '--env',
-               'MOBILEGL_TEST_SERVER_COUNTERS=1;MOBILEGL_PIPE_STATS=1;MOBILEGL_PIPE_STATS_PERIOD=1;'
+               'MOBILEGL_PIPE_STATS=1;MOBILEGL_PIPE_STATS_PERIOD=1;'
                'MOBILEGL_LOG_FILE_PATH=/data/data/' + args.package + '/files/mgl.log']
     result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=30)
     (args.out / 'server-start.txt').write_text(result.stdout + result.stderr, encoding='utf-8')

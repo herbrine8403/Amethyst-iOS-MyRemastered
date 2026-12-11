@@ -43,12 +43,9 @@
 #endif
 
 #include "Includes.h"
-#if MOBILEGL_PIPE_PUSH
 #include <MG_State/GLState/ProgramState/ProgramArtifactsCodec.h>
-#endif
 
 using namespace MobileGL;
-#if MOBILEGL_PIPE_PUSH
 using namespace MobileGL::MG_State::GLState;
 
 namespace {
@@ -120,25 +117,25 @@ namespace {
 
     LinkArtifacts MakeLinkArtifacts() {
         LinkArtifacts link{};
-        link.uniformReflection = {MakeReflection("uColour", 0), MakeReflection("uMatrix", 1)};
+        link.uniformReflection = {MakeReflection("uColor", 0), MakeReflection("uMatrix", 1)};
         link.blockReflection = {MakeReflection("Block", -1)};
         link.pipeInputReflection = {MakeReflection("inPosition", 0)};
-        link.pipeOutputReflection = {MakeReflection("outColour", 0)};
+        link.pipeOutputReflection = {MakeReflection("outColor", 0)};
         link.lastStageIsFragment = true;
         link.computeLocalSize = {8u, 4u, 2u};
-        link.uniformIndexByName = {{"uColour", 0}, {"uMatrix", 1}};
+        link.uniformIndexByName = {{"uColor", 0}, {"uMatrix", 1}};
         link.attribs = {"inPosition", "inNormal"};
         link.attribTypes = {GL_FLOAT_VEC3, GL_FLOAT_VEC3};
-        link.linkedFragDataLocation = {{"outColour", 0u}};
-        link.linkedFragDataIndex = {{"outColour", 1u}};
+        link.linkedFragDataLocation = {{"outColor", 0u}};
+        link.linkedFragDataIndex = {{"outColor", 1u}};
         link.glUniformIndexToTProgram = {0, 1};
         link.tProgramUniformIndexToGl = {0, 1};
         link.glBlockIndexToTProgram = {0};
         link.tProgramBlockIndexToGl = {-1};
         link.glUniformBlockIndexToBlock = {0};
         link.blockIndexToGlUniformBlock = {0};
-        link.linkedExplicitUniformLocations = {{"uColour", 3}};
-        link.uniformLocations = {{"uColour", 0u}, {"uMatrix", 4u}};
+        link.linkedExplicitUniformLocations = {{"uColor", 3}};
+        link.uniformLocations = {{"uColor", 0u}, {"uMatrix", 4u}};
         link.writtenUniformLocationBits = {0x5ull};
         link.writtenUniformIndexBits = {0x3ull};
         link.writtenUniformIndices = {0u, 1u};
@@ -168,6 +165,7 @@ namespace {
         link.gsOutputPrimitive = GL_TRIANGLE_STRIP;
         link.gsMaxVertices = 12;
         link.gsInvocations = 2;
+        link.vsNumViews = 2;
         link.tessGenMode = GL_QUADS;
         link.tessGenSpacing = GL_FRACTIONAL_ODD;
         link.tessGenVertexOrder = GL_CW;
@@ -181,7 +179,7 @@ namespace {
         // scalars and two vectors. The codec has a hand-written arm for it because
         // ProgramArtifacts.h gives it no VisitFields table.
         glslang::TIntermediate::TUniformInitializer initializer;
-        initializer.name = "uInitialised";
+        initializer.name = "uInitialized";
         initializer.basicType = glslang::EbtInt;
         initializer.vectorSize = 2;
         initializer.matrixCols = 0;
@@ -236,14 +234,12 @@ namespace {
         return spirv;
     }
 } // namespace
-#endif // MOBILEGL_PIPE_PUSH
 
 // The round trip, field by field. A re-encode equality alone would prove the codec is
 // self-consistent and nothing else - a field it skips in BOTH directions round-trips
 // perfectly - so the members are read back explicitly first, and the byte comparison is the
 // catch-all underneath them.
 TEST(ProgramArtifactsCodec, RoundTripsAFullyPopulatedArchive) {
-#if MOBILEGL_PIPE_PUSH
     const LinkArtifacts link = MakeLinkArtifacts();
     const SpirvArtifacts spirv = MakeSpirvArtifacts();
 
@@ -257,7 +253,7 @@ TEST(ProgramArtifactsCodec, RoundTripsAFullyPopulatedArchive) {
 
     // The four reflection vectors, with their TypeFacts.
     ASSERT_EQ(decodedLink.uniformReflection.size(), 2u);
-    EXPECT_EQ(decodedLink.uniformReflection[0].name, "uColour");
+    EXPECT_EQ(decodedLink.uniformReflection[0].name, "uColor");
     EXPECT_EQ(decodedLink.uniformReflection[1].location, 1);
     EXPECT_EQ(decodedLink.uniformReflection[0].arrayStride, 16);
     EXPECT_EQ(decodedLink.uniformReflection[0].stages, 0x3u);
@@ -290,7 +286,7 @@ TEST(ProgramArtifactsCodec, RoundTripsAFullyPopulatedArchive) {
 
     // The glslang-typed aggregate, through the codec's one hand-written arm.
     ASSERT_EQ(decodedLink.uniformInitialValues.size(), 1u);
-    EXPECT_EQ(decodedLink.uniformInitialValues[0].name, "uInitialised");
+    EXPECT_EQ(decodedLink.uniformInitialValues[0].name, "uInitialized");
     EXPECT_EQ(decodedLink.uniformInitialValues[0].basicType, glslang::EbtInt);
     EXPECT_EQ(decodedLink.uniformInitialValues[0].arraySize, 3);
     ASSERT_EQ(decodedLink.uniformInitialValues[0].intValues.size(), 6u);
@@ -324,9 +320,6 @@ TEST(ProgramArtifactsCodec, RoundTripsAFullyPopulatedArchive) {
     Vector<Uint8> reencoded;
     EncodeProgramArtifacts(decodedLink, decodedSpirv, reencoded);
     EXPECT_EQ(reencoded, bytes);
-#else
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: the archive codec is push-only";
-#endif
 }
 
 // A COMPACT archive - one whose wire form is SMALLER than its in-memory form - is still an archive
@@ -339,7 +332,6 @@ TEST(ProgramArtifactsCodec, RoundTripsAFullyPopulatedArchive) {
 // charge put back to sizeof(Element): the decode answers false. Each case's ASSERT_LT is the
 // fixture's own proof that it can go red that way.
 TEST(ProgramArtifactsCodec, ACompactArchiveOfTenShortXfbNamesRoundTrips) {
-#if MOBILEGL_PIPE_PUSH
     {
         LinkArtifacts link{};
         link.xfbInterfaceNames = {"a", "b", "c", "d", "e", "f", "g", "h", "i", "j"};
@@ -364,22 +356,18 @@ TEST(ProgramArtifactsCodec, ACompactArchiveOfTenShortXfbNamesRoundTrips) {
         EncodeProgramArtifacts(decodedLink, decodedSpirv, reencoded);
         EXPECT_EQ(reencoded, bytes);
     }
-#else
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: the archive codec is push-only";
-#endif
 }
 
 // The same compact shape one level down: a Vector<Vector<unsigned>> element (one SPIR-V module) is
 // its u64 count on the wire when empty and a 24-byte object in memory.
 TEST(ProgramArtifactsCodec, ACompactArchiveOfTenEmptySpirvModulesRoundTrips) {
-#if MOBILEGL_PIPE_PUSH
     {
         SpirvArtifacts spirv{};
         spirv.generatedSpirv.resize(10);
         Vector<Uint8> bytes;
         EncodeProgramArtifacts(LinkArtifacts{}, spirv, bytes);
-        const SizeT remaining = BytesAfterTheCount(bytes, spirv.generatedSpirv.size(),
-                                                   Vector<Uint8>(10 * sizeof(Uint64), 0));
+        const SizeT remaining =
+            BytesAfterTheCount(bytes, spirv.generatedSpirv.size(), Vector<Uint8>(10 * sizeof(Uint64), 0));
         ASSERT_LT(remaining, spirv.generatedSpirv.size() * sizeof(Vector<unsigned>))
             << "fixture: a sizeof(value_type) charge would admit this count, so the case could not go red";
 
@@ -388,29 +376,25 @@ TEST(ProgramArtifactsCodec, ACompactArchiveOfTenEmptySpirvModulesRoundTrips) {
         ASSERT_TRUE(DecodeProgramArtifacts(bytes.data(), bytes.size(), decodedLink, decodedSpirv))
             << "a SpirvArtifacts with ten empty modules, which this encoder wrote, was refused";
         ASSERT_EQ(decodedSpirv.generatedSpirv.size(), 10u);
-        for (const auto& module : decodedSpirv.generatedSpirv) EXPECT_TRUE(module.empty());
+        for (const auto& module : decodedSpirv.generatedSpirv)
+            EXPECT_TRUE(module.empty());
         Vector<Uint8> reencoded;
         EncodeProgramArtifacts(decodedLink, decodedSpirv, reencoded);
         EXPECT_EQ(reencoded, bytes);
     }
-#else
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: the archive codec is push-only";
-#endif
 }
 
 // Negative control 1. Every prefix length is checked against the bytes that REMAIN, so a
 // stream cut anywhere has to come back false with both outputs defaulted - never a partially
 // filled archive, and never a resize driven by a count the stream cannot back.
 TEST(ProgramArtifactsCodec, ATruncatedStreamIsRefusedNotGuessed) {
-#if MOBILEGL_PIPE_PUSH
     Vector<Uint8> bytes;
     EncodeProgramArtifacts(MakeLinkArtifacts(), MakeSpirvArtifacts(), bytes);
     ASSERT_GT(bytes.size(), 64u);
 
     // Cut at a spread of points rather than one: the header, a length prefix, the middle of a
     // string and the last byte all fail through different branches.
-    for (const SizeT cut : {SizeT{0}, SizeT{4}, SizeT{9}, bytes.size() / 3, bytes.size() / 2,
-                            bytes.size() - 1}) {
+    for (const SizeT cut : {SizeT{0}, SizeT{4}, SizeT{9}, bytes.size() / 3, bytes.size() / 2, bytes.size() - 1}) {
         LinkArtifacts link;
         SpirvArtifacts spirv;
         link.infoLog = "must be cleared";
@@ -428,9 +412,6 @@ TEST(ProgramArtifactsCodec, ATruncatedStreamIsRefusedNotGuessed) {
     LinkArtifacts link;
     SpirvArtifacts spirv;
     EXPECT_FALSE(DecodeProgramArtifacts(withTail.data(), withTail.size(), link, spirv));
-#else
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: the archive codec is push-only";
-#endif
 }
 
 // A count is not permission to reserve a container larger than the bytes left in the
@@ -441,7 +422,6 @@ TEST(ProgramArtifactsCodec, ATruncatedStreamIsRefusedNotGuessed) {
 // out of bytes, so the decode is false either way. ACountOnlyTheByteBoundAdmitsIsRefusedBeforeItsResize
 // is the case that goes red.)
 TEST(ProgramArtifactsCodec, AVectorCountCannotReservePastTheRemainingArchiveBytes) {
-#if MOBILEGL_PIPE_PUSH
     Vector<Uint8> bytes;
     EncodeProgramArtifacts(LinkArtifacts{}, SpirvArtifacts{}, bytes);
     constexpr SizeT countOffset = sizeof(Uint32) + sizeof(Uint64);
@@ -453,8 +433,7 @@ TEST(ProgramArtifactsCodec, AVectorCountCannotReservePastTheRemainingArchiveByte
     ASSERT_GT(perElement, 1u);
     ASSERT_LT(perElement, sizeof(UniformReflection));
     const Uint64 forgedCount = static_cast<Uint64>(available / perElement) + 1;
-    ASSERT_LT(forgedCount, static_cast<Uint64>(available))
-        << "fixture must pass the old count <= remaining check";
+    ASSERT_LT(forgedCount, static_cast<Uint64>(available)) << "fixture must pass the old count <= remaining check";
     std::memcpy(bytes.data() + countOffset, &forgedCount, sizeof(forgedCount));
 
     LinkArtifacts link;
@@ -462,9 +441,6 @@ TEST(ProgramArtifactsCodec, AVectorCountCannotReservePastTheRemainingArchiveByte
     EXPECT_FALSE(DecodeProgramArtifacts(bytes.data(), bytes.size(), link, spirv));
     EXPECT_TRUE(link.uniformReflection.empty());
     EXPECT_TRUE(spirv.generatedSpirv.empty());
-#else
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: the archive codec is push-only";
-#endif
 }
 
 // PH-5's DISCRIMINATING control (P7 F2 latch). The case above cannot fail on PH-5's account: its
@@ -479,7 +455,7 @@ TEST(ProgramArtifactsCodec, AVectorCountCannotReservePastTheRemainingArchiveByte
 // resizes to Remaining() elements of sizeof(UniformReflection) each, far past the headroom, and
 // the child dies of std::bad_alloc. The same shape crosses the wire in PeerLatchTest's
 // D11ArchiveVectorCount row.
-#if MOBILEGL_PIPE_PUSH && !defined(_WIN32)
+#if !defined(_WIN32)
 namespace {
     [[noreturn]] void DecodeACountOnlyTheByteBoundAdmitsUnderACapAndExit() {
         Vector<Uint8> bytes;
@@ -512,7 +488,7 @@ namespace {
 #endif
 
 TEST(ProgramArtifactsCodec, ACountOnlyTheByteBoundAdmitsIsRefusedBeforeItsResize) {
-#if MOBILEGL_PIPE_PUSH && !defined(_WIN32)
+#if !defined(_WIN32)
     EXPECT_EXIT(DecodeACountOnlyTheByteBoundAdmitsUnderACapAndExit(), ::testing::ExitedWithCode(0), ".*")
         << "std::bad_alloc escaping the child is the resize PH-5 exists to refuse: the vector count was "
            "charged one byte per element instead of its minimum encoded size; exit 3 is a decode that "
@@ -525,7 +501,6 @@ TEST(ProgramArtifactsCodec, ACountOnlyTheByteBoundAdmitsIsRefusedBeforeItsResize
 // Negative control 2: both the version and schema word must refuse mismatches.
 // Monolith v1 retains the old native-size echo in that second word.
 TEST(ProgramArtifactsCodec, AVersionMismatchIsRefused) {
-#if MOBILEGL_PIPE_PUSH
     Vector<Uint8> bytes;
     EncodeProgramArtifacts(MakeLinkArtifacts(), MakeSpirvArtifacts(), bytes);
     ASSERT_GT(bytes.size(), 12u);
@@ -547,9 +522,6 @@ TEST(ProgramArtifactsCodec, AVersionMismatchIsRefused) {
 
     // A null pointer is refused rather than dereferenced.
     EXPECT_FALSE(DecodeProgramArtifacts(nullptr, 0, link, spirv));
-#else
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: the archive codec is push-only";
-#endif
 }
 
 // The codec walks the VisitFields tables and nothing else, so what those tables visit IS the
@@ -557,27 +529,19 @@ TEST(ProgramArtifactsCodec, AVersionMismatchIsRefused) {
 // TProgram, which is null for every archived instance by construction and points into an arena
 // no archive owns. A codec arm for it would be a use-after-free waiting for a cache hit.
 TEST(ProgramArtifactsCodec, TheTablesVisitEveryMemberExceptTheLiveProgram) {
-#if MOBILEGL_PIPE_PUSH
-#if MOBILEGL_BUILD_DISAGGREGATED
     // P7 OQ-8: 59 members, 58 visited. The 59th is still the live TProgram; the 58th is
-    // storageBlocks, which exists only in this build (ProgramArtifacts.h guards it so the pull
-    // build's LinkArtifacts keeps its size, its destructor and its .text).
-    EXPECT_EQ(ProgramArtifactsVisitedFieldCount<LinkArtifacts>(), 58u);
+    // storageBlocks, which follows the record arm's guard (ProgramArtifacts.h). esOrigin and
+    // vsNumViews then made it 61 visited.
+    EXPECT_EQ(ProgramArtifactsVisitedFieldCount<LinkArtifacts>(), 61u);
     EXPECT_EQ(ProgramArtifactsVisitedFieldCount<StorageBlockReflection>(), 3u);
-#else
-    EXPECT_EQ(ProgramArtifactsVisitedFieldCount<LinkArtifacts>(), 57u);
-#endif
-    EXPECT_EQ(ProgramArtifactsVisitedFieldCount<SpirvArtifacts>(), 8u);
+    EXPECT_EQ(ProgramArtifactsVisitedFieldCount<SpirvArtifacts>(), 10u);
     EXPECT_EQ(ProgramArtifactsVisitedFieldCount<ResourceReflection>(), 14u);
     EXPECT_EQ(ProgramArtifactsVisitedFieldCount<XfbVarying>(), 11u);
     EXPECT_EQ(ProgramArtifactsVisitedFieldCount<TypeFacts>(), 20u);
-#else
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: the archive codec is push-only";
-#endif
 }
 
 TEST(ProgramArtifactsCodec, PortableHeaderUsesWireSchemaRatherThanNativeContainerSize) {
-#if MOBILEGL_PIPE_PUSH && MOBILEGL_BUILD_DISAGGREGATED
+#if MOBILEGL_BUILD_DISAGGREGATED
     Vector<Uint8> bytes;
     EncodeProgramArtifacts(MakeLinkArtifacts(), MakeSpirvArtifacts(), bytes);
     ASSERT_GT(bytes.size(), 12u);
@@ -590,7 +554,7 @@ TEST(ProgramArtifactsCodec, PortableHeaderUsesWireSchemaRatherThanNativeContaine
     // too - it is derived from the VisitFields tables - and so did `wireFingerprint`, which is
     // what makes a mixed-version pair refuse at the handshake instead of at the first program.
     EXPECT_EQ(version, kProgramArtifactsCodecVersion);
-    EXPECT_EQ(version, 3u);
+    EXPECT_EQ(version, 4u);
     EXPECT_EQ(schema, ProgramArtifactsSchemaFingerprint());
     EXPECT_NE(schema, 0u);
     EXPECT_NE(schema, sizeof(LinkArtifacts));

@@ -1,4 +1,12 @@
 #!/usr/bin/env python3
+# MobileGL - tools/trace_replay/run_android_retrace_local.py
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Licensed under the GNU Lesser General Public License v3.0:
+#   https://www.gnu.org/licenses/gpl-3.0.txt
+#   https://www.gnu.org/licenses/lgpl-3.0.txt
+# SPDX-License-Identifier: LGPL-3.0-only
+# End of Source File Header
+
 import argparse
 import datetime
 import hashlib
@@ -57,7 +65,7 @@ BACKENDS = {
 # canonical id - signed by whichever key was current when it was made - otherwise has to have that
 # install destroyed before an A/B can run, which is destructive and, on a shared bench, rude.
 #
-# ABSENT MEANS THE CANONICAL ID, so every existing caller keeps the behaviour it had. What the
+# ABSENT MEANS THE CANONICAL ID, so every existing caller keeps the behavior it had. What the
 # override does NOT change: the Activity class, the intent action, the extras, the on-device app dir
 # and the arm-proof markers all stay identical, so the lane under test is the real lane. The one
 # thing that must move with it is `--package` in the same command, because trace-replay-ci.sh drives
@@ -284,7 +292,7 @@ def run_case(case, backend, extra_args=None, timeout_seconds=None, env_overrides
 # P7-7 repeat archiving.
 #
 # WHY IT IS NOT OPTIONAL FOR E0. `.trace-work/android-retrace-result/<case>-<backend>/` is keyed
-# by case and backend and by nothing else, so repeat 2 overwrites repeat 1 and the only artefact
+# by case and backend and by nothing else, so repeat 2 overwrites repeat 1 and the only artifact
 # that survives a three-repeat run is the last one. That makes "is this case's divergence
 # REPRODUCIBLE, and are the three repeats the same picture?" - the first question P7-7 E0 asks -
 # unanswerable after the fact, and the device window is the one place where re-running to find
@@ -438,8 +446,8 @@ def cpu_tail(report):
 
     benchmark.json carries the WHOLE frameCpuTimesMs[] array precisely so that p99 - which the
     device does not compute, and which the paired A/B publishes beside p50 - is a host-side
-    reduction over an artefact that already exists. The window is the same trailing tailFrames the
-    device summarised, so the numbers below sit beside the device's own without being about a
+    reduction over an artifact that already exists. The window is the same trailing tailFrames the
+    device summarized, so the numbers below sit beside the device's own without being about a
     different set of frames; p50 is recomputed here by the device's own median rule, so it agrees
     with medianFrameCpuMs on the same run rather than merely sitting next to it.
     """
@@ -605,9 +613,9 @@ def parse_args():
         "--use-pbuffer",
         action="store_true",
         help="Render into a pbuffer instead of the Activity's window surface. REQUIRED with "
-             "--transport spawn until P12: an ANativeWindow* is a pointer into the CLIENT's "
+             "--transport spawn (a windowed client uses MOBILEGL_IPC_SURFACE=server instead): an ANativeWindow* is a pointer into the CLIENT's "
              "process and means nothing in the server's, so SetWindowHandle is refused by name "
-             "with Fatal{UnmigratedSurface, \"AndroidNativeWindow@P12\"} (Rule H). The desktop "
+             "with Fatal{UnmigratedSurface, \"AndroidNativeWindow:use-MOBILEGL_IPC_SURFACE=server\"} (Rule H). The desktop "
              "retrace has always run pbuffer and matches the same goldens.",
     )
     parser.add_argument(
@@ -642,7 +650,8 @@ def transport_proof_args(args):
     return {"inproc": ["--require-inproc"], "spawn": ["--require-spawn"]}.get(args.transport, [])
 
 
-# The knobs .github/workflows/apk.yml hands BOTH acceptance lanes. They are kept here verbatim so
+# The knobs android-plugin/trace_replay_shard.py (transport_arguments()) hands both acceptance
+# lanes. They are kept here verbatim so
 # a local run is the same run: the arm proof below reads the library's own `Config: IPC` line and
 # requires strict/role-split-state/run-ahead to be 1, so a local invocation that quietly omitted
 # them would fail a gate CI passes - or worse, pass a weaker one.
@@ -692,9 +701,9 @@ def main():
         return 2
     if args.benchmark and args.transport != "monolith":
         # REFUSED RATHER THAN RUN UNDER A NAME THAT LIES. run_benchmark_case passes args.env
-        # alone, so --benchmark --transport spawn has always produced a MONOLITH run labelled
+        # alone, so --benchmark --transport spawn has always produced a MONOLITH run labeled
         # spawn (tools/device_bench/p6/README.md records the same pitfall). The knob the
-        # benchmark path does honour is --env, so say that instead of silently ignoring this.
+        # benchmark path does honor is --env, so say that instead of silently ignoring this.
         print("--benchmark ignores --transport; pass the arm explicitly, e.g. "
               f"--env MOBILEGL_TRANSPORT={args.transport} "
               "--env MOBILEGL_IPC_ROLE_SPLIT_STATE=1 --env MOBILEGL_IPC_STRICT_ERRORS=1 "

@@ -25,7 +25,7 @@
 #include <MG_Util/Debug/Log.h>
 #include <MG_Backend/DirectGLES/Managers.h>
 #include <MG_Pipe/PipeApply.h>
-#include <MG_Remote/Server/StagedTextureStore.h>
+#include <MG_Backend/Record/StagedTextureStore.h>
 #include <MG_State/GLState/TextureState/TextureEnum.h>
 
 #include <csignal>
@@ -45,7 +45,7 @@
 
 using namespace MobileGL;
 
-namespace Server = MobileGL::MG_Remote::Server;
+namespace Server = MobileGL::MG_Record; // P13 W5: the stores moved to MG_Backend/Record
 
 namespace {
 
@@ -105,8 +105,7 @@ TEST(StagedTextureStoreTest, TheSplitArmCopiesAndSurvivesTheSourceBeingPoisoned)
     const IntVec3 extent{4, 4, 1};
     splitStore.NoteLevelDefined(key, kTex2DTarget, 0, extent);
     const Uint8* splitBase = splitStore.Adopt(key, kTex2DTarget, 0, extent, staged.data(), staged.size());
-    const Uint8* monolithBase =
-        monolithStore.Adopt(key, kTex2DTarget, 0, extent, staged.data(), staged.size());
+    const Uint8* monolithBase = monolithStore.Adopt(key, kTex2DTarget, 0, extent, staged.data(), staged.size());
 
     ASSERT_NE(splitBase, nullptr);
     EXPECT_EQ(monolithBase, nullptr)
@@ -165,8 +164,7 @@ TEST(StagedTextureStoreTest, AMutableNoncanonicalLevelKeepsItsExactDeclaredExten
     const Uint64 key = Server::StagedTextureStore::KeyForHandle(TestHandle(41, 1));
     const IntVec3 noncanonical{3, 2, 1};
 
-    store.NoteLevelDefined(key, kTex2DTarget, 2, noncanonical,
-                           static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::Tex2D),
+    store.NoteLevelDefined(key, kTex2DTarget, 2, noncanonical, static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::Tex2D),
                            static_cast<Uint32>(TextureInternalFormat::RGBA8));
     EXPECT_TRUE(store.IsLevelDefined(key, kTex2DTarget, 2));
     EXPECT_EQ(store.LevelExtentOrUndefined(key, kTex2DTarget, 2), noncanonical)
@@ -235,14 +233,13 @@ TEST(StagedTextureStoreTest, AZeroExtentCarrierIsCanonicalAndAHighDepthWordIsNot
 }
 
 TEST(StagedTextureStoreTest, MultisampleAndTextureBufferTargetsCannotAcceptStagedTexelBytes) {
-    EXPECT_FALSE(Server::StagedTextureTargetSupportsSubData(
-        static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::Tex2DMS)));
-    EXPECT_FALSE(Server::StagedTextureTargetSupportsSubData(
-        static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::Tex2DMSArray)));
-    EXPECT_FALSE(Server::StagedTextureTargetSupportsSubData(
-        static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::TexBuffer)));
-    EXPECT_TRUE(Server::StagedTextureTargetSupportsSubData(
-        static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::Tex2D)));
+    EXPECT_FALSE(
+        Server::StagedTextureTargetSupportsSubData(static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::Tex2DMS)));
+    EXPECT_FALSE(
+        Server::StagedTextureTargetSupportsSubData(static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::Tex2DMSArray)));
+    EXPECT_FALSE(
+        Server::StagedTextureTargetSupportsSubData(static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::TexBuffer)));
+    EXPECT_TRUE(Server::StagedTextureTargetSupportsSubData(static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::Tex2D)));
 }
 
 // Keys are independent, ResetLevels drops one resource's whole chain, Drop one key and
@@ -279,6 +276,104 @@ TEST(StagedTextureStoreTest, ResetDropAndDropAllForgetExactlyWhatTheyName) {
     EXPECT_FALSE(store.HasShadow(b));
 }
 
+// P14: the in-process display server serves several sessions from one store. A test-installed
+// bucket probe stands in for SessionRuntime's: a thread "in" a bucket answers it, a thread in
+// none answers false (the process-wide bucket).
+namespace {
+    thread_local Server::StagedBucket t_testBucket;
+    thread_local Bool t_testBucketSet = false;
+
+    Bool TestStagedBucket(Server::StagedBucket* outBucket) {
+        if (!t_testBucketSet) return false;
+        *outBucket = t_testBucket;
+        return true;
+    }
+
+    void EnterBucket(Uint64 session, Uint64 group) {
+        t_testBucket = Server::StagedBucket{session, group};
+        t_testBucketSet = true;
+    }
+
+    struct ScopedTestBucketProbe {
+        Server::StagedBucketResolver Previous;
+        ScopedTestBucketProbe() : Previous(Server::g_stagedBucketResolver.load()) {
+            Server::SetStagedBucketResolver(&TestStagedBucket);
+        }
+        ~ScopedTestBucketProbe() {
+            t_testBucketSet = false;
+            Server::SetStagedBucketResolver(Previous);
+        }
+    };
+} // namespace
+
+// The anland Plasma crash, at unit scope: KWin and another client both hold texture {38, 0};
+// the other client's session ends (DestroyEGLContext -> DropAll), and KWin's next upload into
+// the level it declared long ago used to read "arrived before the server declared texture
+// level" and abort the display process. Each session's {slot, gen} is its own texture, and a
+// session's DropAll takes only its own levels.
+TEST(StagedTextureStoreTest, TwoSessionsHoldTheSameHandleAndOneSessionsDropAllSparesTheOther) {
+    ScopedTestBucketProbe probe;
+    Server::StagedTextureStore store(/*copies=*/true);
+    const Uint64 key = Server::StagedTextureStore::KeyForHandle(TestHandle(38, 0));
+    Vector<Uint8> kwinBytes(64, 0x11);
+    Vector<Uint8> appBytes(16, 0x22);
+
+    EnterBucket(/*session=*/1, /*group=*/10);
+    store.NoteLevelDefined(key, kTex2DTarget, 0, IntVec3{4, 4, 1});
+    store.Adopt(key, kTex2DTarget, 0, IntVec3{4, 4, 1}, kwinBytes.data(), kwinBytes.size());
+
+    EnterBucket(/*session=*/2, /*group=*/20);
+    EXPECT_FALSE(store.IsLevelDefined(key, kTex2DTarget, 0)) << "another session's {slot, gen} answered for this one's";
+    store.NoteLevelDefined(key, kTex2DTarget, 0, IntVec3{2, 2, 1});
+    store.Adopt(key, kTex2DTarget, 0, IntVec3{2, 2, 1}, appBytes.data(), appBytes.size());
+
+    EnterBucket(1, 10);
+    EXPECT_EQ(store.LevelExtentOrUndefined(key, kTex2DTarget, 0), (IntVec3{4, 4, 1}))
+        << "the second session's definition redefined the first's level";
+
+    EnterBucket(2, 20);
+    store.DropAll();
+    EXPECT_FALSE(store.HasShadow(key));
+
+    EnterBucket(1, 10);
+    ASSERT_TRUE(store.IsLevelDefined(key, kTex2DTarget, 0))
+        << "a neighbor session's teardown dropped this session's declared level";
+    EXPECT_TRUE(store.IsCovered(key, kTex2DTarget, 0));
+    EXPECT_NE(store.AdoptRun(key, kTex2DTarget, 0, IntVec3{4, 4, 1}, 0, kwinBytes.data(), kwinBytes.size()), nullptr);
+
+    EnterBucket(1, 11);
+    EXPECT_FALSE(store.HasShadow(key)) << "a non-shared group of the same session is its own name space";
+
+    t_testBucketSet = false;
+    store.DropAll();
+    EnterBucket(1, 10);
+    EXPECT_FALSE(store.HasShadow(key)) << "a thread that is no session's drops the whole store";
+}
+
+// The buffer half: its shadows are keyed by twin address (already unique), but DropAll ran the
+// same process-wide clear on a session's teardown.
+TEST(StagedTextureStoreTest, OneSessionsBufferDropAllSparesTheOthersShadows) {
+    ScopedTestBucketProbe probe;
+    Server::StagedShadowStore store(/*copies=*/true);
+    const int kwinTwin = 0;
+    const int appTwin = 0;
+    Vector<Uint8> bytes(32, 0x33);
+
+    EnterBucket(1, 10);
+    store.Adopt(&kwinTwin, bytes.size(), bytes.data(), 0, bytes.size());
+    EnterBucket(2, 20);
+    store.Adopt(&appTwin, bytes.size(), bytes.data(), 0, bytes.size());
+
+    store.DropAll();
+    EXPECT_FALSE(store.HasShadow(&appTwin));
+    EXPECT_TRUE(store.HasShadow(&kwinTwin)) << "a neighbor session's teardown dropped this session's bytes";
+    EXPECT_TRUE(store.IsCovered(&kwinTwin, 0, bytes.size()));
+
+    t_testBucketSet = false;
+    store.DropAll();
+    EXPECT_FALSE(store.HasShadow(&kwinTwin));
+}
+
 // T5's dirty mark: a GPU-side generation dirties the SERVER's shadow, and the mark - not the
 // client - answers "dirty region, level has no pending upload". It is settable and clearable
 // per (uploadTarget, level), independent of bytes, and inert on a monolith store.
@@ -302,6 +397,258 @@ TEST(StagedTextureStoreTest, TheGpuDirtyMarkIsTheServersOwnDirtyAnswer) {
     EXPECT_EQ(monolithStore.TrackedResources(), 0u);
 }
 
+// ---- P8-E: the store follows glCopyImageSubData -----------
+//
+// Two 4x4 RGBA8 levels (four bytes a texel), each adopted whole with a distinct byte pattern so a
+// mis-addressed row or a swapped endpoint shows as a wrong byte, not a coincidentally right one.
+namespace {
+    const IntVec3 kFollowExtent{4, 4, 1};
+
+    Vector<Uint8> FollowPattern(Uint8 base) {
+        Vector<Uint8> bytes(64);
+        for (SizeT i = 0; i < bytes.size(); ++i)
+            bytes[i] = static_cast<Uint8>(base + i);
+        return bytes;
+    }
+
+    void DefineAndAdopt(Server::StagedTextureStore& store, Uint64 key, const Vector<Uint8>& bytes) {
+        store.NoteLevelDefined(key, kTex2DTarget, 0, kFollowExtent);
+        store.Adopt(key, kTex2DTarget, 0, kFollowExtent, bytes.data(), bytes.size());
+    }
+
+    // The byte (x, y, channel) of a 4x4 RGBA8 level image.
+    SizeT At(Int x, Int y, Int c) {
+        return static_cast<SizeT>((y * 4 + x) * 4 + c);
+    }
+} // namespace
+
+// THE MOVE: the 2x3 window at (1, 1) of the source lands at (2, 0) of the destination, every other
+// destination byte and every source byte stays, and only the destination is flagged as holding a
+// copy the client never saw.
+TEST(StagedTextureStoreTest, AFollowedCopyMovesTheWindowAndLeavesTheSourceAlone) {
+    Server::StagedTextureStore store(/*copies=*/true);
+    const Uint64 src = Server::StagedTextureStore::KeyForHandle(TestHandle(60, 1));
+    const Uint64 dst = Server::StagedTextureStore::KeyForHandle(TestHandle(61, 1));
+    const auto srcBytes = FollowPattern(0x00);
+    const auto dstBytes = FollowPattern(0x80);
+    DefineAndAdopt(store, src, srcBytes);
+    DefineAndAdopt(store, dst, dstBytes);
+
+    ASSERT_TRUE(store.FollowCopy(src, kTex2DTarget, 0, IntVec3{1, 1, 0}, dst, kTex2DTarget, 0, IntVec3{2, 0, 0},
+                                 IntVec3{2, 3, 1}));
+    EXPECT_TRUE(store.LevelHoldsFollowedCopy(dst, kTex2DTarget, 0));
+    EXPECT_FALSE(store.LevelHoldsFollowedCopy(src, kTex2DTarget, 0));
+    const Uint8* got = store.RequireLevelBytes(dst, kTex2DTarget, 0, "unit");
+    const Uint8* source = store.RequireLevelBytes(src, kTex2DTarget, 0, "unit");
+    for (Int y = 0; y < 4; ++y) {
+        for (Int x = 0; x < 4; ++x) {
+            const Bool copied = x >= 2 && y < 3;
+            for (Int c = 0; c < 4; ++c) {
+                const Uint8 want = copied ? srcBytes[At(x - 2 + 1, y + 1, c)] : dstBytes[At(x, y, c)];
+                ASSERT_EQ(got[At(x, y, c)], want) << "destination texel (" << x << ", " << y << ")";
+                ASSERT_EQ(source[At(x, y, c)], srcBytes[At(x, y, c)]) << "the copy moved a SOURCE byte";
+            }
+        }
+    }
+}
+
+// P13 W4b: THE ALIASING STORE FOLLOWS TOO, WITHOUT WRITING FRONTEND MEMORY. On monolith's record
+// arm both levels are the frontend's own level shadows, held by address. The copy takes the
+// destination into a server-owned copy and moves the window there; the frontend bytes it stood for
+// stay exactly as they were, and a later client run lands only its boxes on the copy.
+#if MOBILEGL_BUILD_DISAGGREGATED
+TEST(StagedTextureStoreTest, AnAliasingStoreFollowsACopyIntoAServerOwnedDestination) {
+    const auto savedTransport = MG_Config::Transport;
+    MG_Config::Transport = MG_Config::TransportMode::Monolith;
+    struct Restore {
+        MG_Config::TransportMode transport;
+        ~Restore() { MG_Config::Transport = transport; }
+    } restore{savedTransport};
+    Server::StagedTextureStore store(/*copies=*/false);
+    ASSERT_TRUE(store.Aliases());
+    const Uint64 src = Server::StagedTextureStore::KeyForHandle(TestHandle(66, 1));
+    const Uint64 dst = Server::StagedTextureStore::KeyForHandle(TestHandle(67, 1));
+    const auto srcBytes = FollowPattern(0x00);
+    auto dstFrontend = FollowPattern(0x80);
+    const auto dstBefore = dstFrontend;
+    store.NoteLevelDefined(src, kTex2DTarget, 0, kFollowExtent);
+    store.Adopt(src, kTex2DTarget, 0, kFollowExtent, srcBytes.data(), srcBytes.size(), /*frontendShadow=*/true);
+    store.NoteLevelDefined(dst, kTex2DTarget, 0, kFollowExtent);
+    store.Adopt(dst, kTex2DTarget, 0, kFollowExtent, dstFrontend.data(), dstFrontend.size(), /*frontendShadow=*/true);
+    ASSERT_EQ(store.RequireLevelBytes(dst, kTex2DTarget, 0, "unit"), dstFrontend.data()) << "the level is aliased";
+
+    ASSERT_TRUE(store.FollowCopy(src, kTex2DTarget, 0, IntVec3{1, 1, 0}, dst, kTex2DTarget, 0, IntVec3{2, 0, 0},
+                                 IntVec3{2, 3, 1}));
+    EXPECT_TRUE(store.LevelHoldsFollowedCopy(dst, kTex2DTarget, 0));
+    EXPECT_EQ(dstFrontend, dstBefore) << "the copy wrote the frontend's level shadow";
+    const Uint8* got = store.RequireLevelBytes(dst, kTex2DTarget, 0, "unit");
+    ASSERT_NE(got, dstFrontend.data()) << "the destination is still aliased after a followed copy";
+    for (Int y = 0; y < 4; ++y) {
+        for (Int x = 0; x < 4; ++x) {
+            const Bool copied = x >= 2 && y < 3;
+            for (Int c = 0; c < 4; ++c) {
+                const Uint8 want = copied ? srcBytes[At(x - 2 + 1, y + 1, c)] : dstBefore[At(x, y, c)];
+                ASSERT_EQ(got[At(x, y, c)], want) << "destination texel (" << x << ", " << y << ")";
+            }
+        }
+    }
+
+    // The client then writes texel (0, 3) of its shadow: only that box lands on the copy.
+    dstFrontend[At(0, 3, 0)] = 0x11;
+    const Server::StagedTextureStore::ClientTexelBox box{0, 3, 0, 1, 1, 1};
+    ASSERT_TRUE(store.AdoptClientBoxes(dst, kTex2DTarget, 0, kFollowExtent, 0, dstFrontend.data(), dstFrontend.size(),
+                                       &box, 1));
+    got = store.RequireLevelBytes(dst, kTex2DTarget, 0, "unit");
+    EXPECT_EQ(got[At(0, 3, 0)], 0x11);
+    EXPECT_EQ(got[At(2, 0, 0)], srcBytes[At(1, 1, 0)]) << "the client's box wiped the followed copy";
+}
+#endif
+
+// Every shape the store cannot address, and a source it can no longer vouch for, is REFUSED with
+// the destination untouched - the caller marks it driver-written instead. The monolith store
+// follows nothing at all.
+TEST(StagedTextureStoreTest, ACopyTheStoreCannotVouchForIsNotFollowed) {
+    Server::StagedTextureStore store(/*copies=*/true);
+    const Uint64 src = Server::StagedTextureStore::KeyForHandle(TestHandle(62, 1));
+    const Uint64 dst = Server::StagedTextureStore::KeyForHandle(TestHandle(63, 1));
+    const Uint64 narrow = Server::StagedTextureStore::KeyForHandle(TestHandle(64, 1));
+    const Uint64 bare = Server::StagedTextureStore::KeyForHandle(TestHandle(65, 1));
+    const auto dstBytes = FollowPattern(0x80);
+    DefineAndAdopt(store, src, FollowPattern(0x00));
+    DefineAndAdopt(store, dst, dstBytes);
+    store.NoteLevelDefined(narrow, kTex2DTarget, 0, IntVec3{8, 8, 1},
+                           static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::Tex2D),
+                           static_cast<Uint32>(TextureInternalFormat::R8)); // 64 bytes, one a texel
+    Vector<Uint8> narrowBytes(64, 0x11);
+    store.Adopt(narrow, kTex2DTarget, 0, IntVec3{8, 8, 1}, narrowBytes.data(), narrowBytes.size());
+    store.NoteLevelDefined(bare, kTex2DTarget, 0, kFollowExtent); // defined, no bytes crossed
+
+    const IntVec3 origin{0, 0, 0};
+    EXPECT_FALSE(
+        store.FollowCopy(src, kTex2DTarget, 0, IntVec3{3, 0, 0}, dst, kTex2DTarget, 0, origin, IntVec3{2, 1, 1}))
+        << "the box runs off the source's right edge";
+    EXPECT_FALSE(store.FollowCopy(narrow, kTex2DTarget, 0, origin, dst, kTex2DTarget, 0, origin, IntVec3{1, 1, 1}))
+        << "a one-byte texel moved into a four-byte one";
+    EXPECT_FALSE(store.FollowCopy(src, kTex2DTarget, 0, origin, bare, kTex2DTarget, 0, origin, IntVec3{2, 2, 1}))
+        << "a partial copy into a level none of whose bytes crossed";
+    EXPECT_FALSE(store.FollowCopy(bare, kTex2DTarget, 0, origin, dst, kTex2DTarget, 0, origin, IntVec3{1, 1, 1}))
+        << "a source none of whose bytes crossed";
+    store.MarkDriverWritten(src);
+    EXPECT_FALSE(store.FollowCopy(src, kTex2DTarget, 0, origin, dst, kTex2DTarget, 0, origin, IntVec3{1, 1, 1}))
+        << "the driver wrote the source behind the store's back, so its bytes are not the texels copied";
+    EXPECT_FALSE(store.LevelHoldsFollowedCopy(dst, kTex2DTarget, 0));
+    const Uint8* got = store.RequireLevelBytes(dst, kTex2DTarget, 0, "unit");
+    for (SizeT i = 0; i < dstBytes.size(); ++i)
+        ASSERT_EQ(got[i], dstBytes[i]) << "a refused copy moved byte " << i;
+
+    Server::StagedTextureStore monolithStore(/*copies=*/false);
+    EXPECT_FALSE(
+        monolithStore.FollowCopy(src, kTex2DTarget, 0, origin, dst, kTex2DTarget, 0, origin, IntVec3{1, 1, 1}));
+}
+
+// A copy that covers ALL of a destination level whose bytes never crossed (glTexStorage, no upload)
+// makes that level's content known: the store completes it.
+TEST(StagedTextureStoreTest, AWholeLevelCopyCompletesADestinationThatHadNoBytes) {
+    Server::StagedTextureStore store(/*copies=*/true);
+    const Uint64 src = Server::StagedTextureStore::KeyForHandle(TestHandle(66, 1));
+    const Uint64 dst = Server::StagedTextureStore::KeyForHandle(TestHandle(67, 1));
+    const auto srcBytes = FollowPattern(0x40);
+    DefineAndAdopt(store, src, srcBytes);
+    store.NoteLevelDefined(dst, kTex2DTarget, 0, kFollowExtent);
+    ASSERT_FALSE(store.IsCovered(dst, kTex2DTarget, 0));
+    ASSERT_TRUE(store.FollowCopy(src, kTex2DTarget, 0, IntVec3{0, 0, 0}, dst, kTex2DTarget, 0, IntVec3{0, 0, 0},
+                                 kFollowExtent));
+    ASSERT_TRUE(store.IsCovered(dst, kTex2DTarget, 0));
+    const Uint8* got = store.RequireLevelBytes(dst, kTex2DTarget, 0, "unit");
+    for (SizeT i = 0; i < srcBytes.size(); ++i)
+        ASSERT_EQ(got[i], srcBytes[i]) << "byte " << i;
+}
+
+// The client's next run for a level holding a followed copy is the CLIENT's shadow, which never saw
+// the copy: only the boxes it says it wrote land, the copied window survives, and a box whose rows
+// are not in the run is refused with nothing written.
+TEST(StagedTextureStoreTest, AClientRunOverAFollowedCopyLandsOnlyItsBoxes) {
+    Server::StagedTextureStore store(/*copies=*/true);
+    const Uint64 src = Server::StagedTextureStore::KeyForHandle(TestHandle(68, 1));
+    const Uint64 dst = Server::StagedTextureStore::KeyForHandle(TestHandle(69, 1));
+    const auto srcBytes = FollowPattern(0x00);
+    const auto dstBytes = FollowPattern(0x80);
+    DefineAndAdopt(store, src, srcBytes);
+    DefineAndAdopt(store, dst, dstBytes);
+    ASSERT_TRUE(store.FollowCopy(src, kTex2DTarget, 0, IntVec3{0, 0, 0}, dst, kTex2DTarget, 0, IntVec3{0, 0, 0},
+                                 IntVec3{2, 2, 1}));
+
+    // The client's whole-level shadow: its own old bytes everywhere, 0xEE in the one row it wrote.
+    Vector<Uint8> run = dstBytes;
+    for (Int x = 0; x < 4; ++x) {
+        for (Int c = 0; c < 4; ++c)
+            run[At(x, 3, c)] = 0xEE;
+    }
+    const Server::StagedTextureStore::ClientTexelBox lastRow{0, 3, 0, 4, 1, 1};
+    ASSERT_TRUE(store.AdoptClientBoxes(dst, kTex2DTarget, 0, kFollowExtent, 0, run.data(), run.size(), &lastRow, 1));
+    const Uint8* got = store.RequireLevelBytes(dst, kTex2DTarget, 0, "unit");
+    for (Int y = 0; y < 4; ++y) {
+        for (Int x = 0; x < 4; ++x) {
+            for (Int c = 0; c < 4; ++c) {
+                const Uint8 want = y == 3             ? Uint8{0xEE}
+                                   : (x < 2 && y < 2) ? srcBytes[At(x, y, c)]
+                                                      : dstBytes[At(x, y, c)];
+                ASSERT_EQ(got[At(x, y, c)], want) << "texel (" << x << ", " << y << ")";
+            }
+        }
+    }
+    EXPECT_TRUE(store.LevelHoldsFollowedCopy(dst, kTex2DTarget, 0));
+    EXPECT_FALSE(store.IsDriverWritten(dst));
+
+    // A slab run that holds rows 2..3 only (imageOffset 32): row 0 is not in it.
+    const Server::StagedTextureStore::ClientTexelBox firstRow{0, 0, 0, 4, 1, 1};
+    Vector<Uint8> slab(32, 0x33);
+    EXPECT_FALSE(
+        store.AdoptClientBoxes(dst, kTex2DTarget, 0, kFollowExtent, 32, slab.data(), slab.size(), &firstRow, 1));
+    EXPECT_EQ(got[At(0, 0, 0)], srcBytes[At(0, 0, 0)]) << "a refused run wrote into the level";
+}
+
+// A run adopted WHOLE over a followed copy (any caller that does not take AdoptClientBoxes' route)
+// puts the client's stale texels back over it - so the store stops standing for the texture.
+TEST(StagedTextureStoreTest, AWholeRunOverAFollowedCopyMarksTheTextureDriverWritten) {
+    Server::StagedTextureStore store(/*copies=*/true);
+    const Uint64 src = Server::StagedTextureStore::KeyForHandle(TestHandle(70, 1));
+    const Uint64 dst = Server::StagedTextureStore::KeyForHandle(TestHandle(71, 1));
+    const auto dstBytes = FollowPattern(0x80);
+    DefineAndAdopt(store, src, FollowPattern(0x00));
+    DefineAndAdopt(store, dst, dstBytes);
+    ASSERT_TRUE(store.FollowCopy(src, kTex2DTarget, 0, IntVec3{0, 0, 0}, dst, kTex2DTarget, 0, IntVec3{0, 0, 0},
+                                 IntVec3{1, 1, 1}));
+    store.AdoptRun(dst, kTex2DTarget, 0, kFollowExtent, 0, dstBytes.data(), dstBytes.size());
+    EXPECT_TRUE(store.IsDriverWritten(dst));
+    EXPECT_FALSE(store.LevelHoldsFollowedCopy(dst, kTex2DTarget, 0));
+    EXPECT_FALSE(store.IsDriverWritten(src));
+}
+
+// The driver-written mark is per texture and sticky: a whole-resource respecify does not clear it
+// (an attachment made before it keeps writing after it), only the key's death does. Inert on a
+// monolith store.
+TEST(StagedTextureStoreTest, TheDriverWrittenMarkOutlivesAResetAndDiesWithTheKey) {
+    Server::StagedTextureStore store(/*copies=*/true);
+    const Uint64 a = Server::StagedTextureStore::KeyForHandle(TestHandle(72, 1));
+    const Uint64 b = Server::StagedTextureStore::KeyForHandle(TestHandle(73, 1));
+    EXPECT_FALSE(store.IsDriverWritten(a));
+    store.MarkDriverWritten(a);
+    store.MarkDriverWritten(b);
+    EXPECT_TRUE(store.IsDriverWritten(a));
+    store.ResetLevels(a);
+    EXPECT_TRUE(store.IsDriverWritten(a)) << "a respecify forgot that the driver writes this texture";
+    store.Drop(a);
+    EXPECT_FALSE(store.IsDriverWritten(a)) << "a destroyed texture's mark must not answer for the slot's next owner";
+    EXPECT_TRUE(store.IsDriverWritten(b));
+    store.DropAll();
+    EXPECT_FALSE(store.IsDriverWritten(b));
+
+    Server::StagedTextureStore monolithStore(/*copies=*/false);
+    monolithStore.MarkDriverWritten(a);
+    EXPECT_FALSE(monolithStore.IsDriverWritten(a));
+}
+
 // The two key namespaces share one map, so their disjointness is a property to pin, not to
 // assume: handle keys carry the top bit, twin addresses (user-space, aligned) never do.
 TEST(StagedTextureStoreTest, HandleKeysAndTwinAddressKeysCannotCollide) {
@@ -322,14 +669,16 @@ TEST(StagedTextureStoreTest, TheMipExtentDerivationKeepsArrayLayersFixed) {
               IntVec3(2, 1, 1));
     EXPECT_EQ(Server::StagedTextureMipExtent(static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::Tex3D), 8, 8, 8, 3),
               IntVec3(1, 1, 1));
-    EXPECT_EQ(
-        Server::StagedTextureMipExtent(static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::Tex2DArray), 8, 8, 6, 2),
-        IntVec3(2, 2, 6)) << "the layer count is not a dimension of the image";
+    EXPECT_EQ(Server::StagedTextureMipExtent(static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::Tex2DArray), 8, 8, 6, 2),
+              IntVec3(2, 2, 6))
+        << "the layer count is not a dimension of the image";
     EXPECT_EQ(
         Server::StagedTextureMipExtent(static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::Tex1DArray), 16, 4, 1, 3),
-        IntVec3(2, 4, 1)) << "a 1D array's HEIGHT is the layer count";
+        IntVec3(2, 4, 1))
+        << "a 1D array's HEIGHT is the layer count";
     EXPECT_EQ(Server::StagedTextureMipExtent(static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::TexCube), 7, 7, 1, 3),
-              IntVec3(1, 1, 1)) << "shrinking clamps at 1, never 0";
+              IntVec3(1, 1, 1))
+        << "shrinking clamps at 1, never 0";
 }
 
 // ==================== fix A2: one level, several staged runs ====================
@@ -352,8 +701,7 @@ TEST(StagedTextureStoreTest, StageChunkRunsAssembleTheLevelImageAndAGapIsNotCove
     store.NoteLevelDefined(key, kTex2DTarget, 0, extent);
     // THE SECOND RUN FIRST, deliberately: coverage is a SET and the placement comes from the
     // record, so the order the pieces land in cannot matter.
-    EXPECT_EQ(monolithStore.AdoptRun(key, kTex2DTarget, 0, extent, 32, upper.data(), upper.size()),
-              nullptr);
+    EXPECT_EQ(monolithStore.AdoptRun(key, kTex2DTarget, 0, extent, 32, upper.data(), upper.size()), nullptr);
     EXPECT_EQ(monolithStore.TrackedResources(), 0u);
     store.AdoptRun(key, kTex2DTarget, 0, extent, 32, upper.data(), upper.size());
     EXPECT_TRUE(store.IsLevelDefined(key, kTex2DTarget, 0));
@@ -368,8 +716,10 @@ TEST(StagedTextureStoreTest, StageChunkRunsAssembleTheLevelImageAndAGapIsNotCove
         << "two adjacent runs must merge into one covered range";
     const Uint8* base = store.RequireLevelBytes(key, kTex2DTarget, 0, "unit_stage_chunk_runs");
     ASSERT_NE(base, nullptr);
-    for (SizeT i = 0; i < 32; ++i) EXPECT_EQ(base[i], 0x33) << "byte " << i << " of the lower run";
-    for (SizeT i = 32; i < 64; ++i) EXPECT_EQ(base[i], 0x77) << "byte " << i << " of the upper run";
+    for (SizeT i = 0; i < 32; ++i)
+        EXPECT_EQ(base[i], 0x33) << "byte " << i << " of the lower run";
+    for (SizeT i = 32; i < 64; ++i)
+        EXPECT_EQ(base[i], 0x77) << "byte " << i << " of the upper run";
 
     // w1's retired-stage poison, at the store's own scope: the COPY is what answers the readers.
     std::fill(lower.begin(), lower.end(), Uint8{0xDD});
@@ -384,8 +734,7 @@ TEST(StagedTextureStoreTest, StageChunkRunsAssembleTheLevelImageAndAGapIsNotCove
     Vector<Uint8> part(16, 0x11);
     store.AdoptRun(holed, kTex2DTarget, 0, extent, 0, part.data(), part.size());
     store.AdoptRun(holed, kTex2DTarget, 0, extent, 32, upper.data(), upper.size());
-    EXPECT_EQ(store.LevelCoveredRunCount(holed, kTex2DTarget, 0), 2u)
-        << "two runs with a 16-byte gap merged into one";
+    EXPECT_EQ(store.LevelCoveredRunCount(holed, kTex2DTarget, 0), 2u) << "two runs with a 16-byte gap merged into one";
     EXPECT_FALSE(store.IsCovered(holed, kTex2DTarget, 0)) << "a span across the gap reads covered";
     // A short leading run is not a complete level even if its current high-water mark ends at
     // that run. The store checks coverage against the server-derived byte bound, not its prefix.
@@ -417,8 +766,8 @@ TEST(StagedTextureStoreTest, StageChunkRunsAssembleTheLevelImageAndAGapIsNotCove
 TEST(StagedTextureStoreTest, AdoptRunExtentMoveDoesNotInheritOldCoverage) {
     Server::StagedTextureStore store(/*copies=*/true);
     const Uint64 key = Server::StagedTextureStore::KeyForHandle(TestHandle(15, 1));
-    Vector<Uint8> oldRun(64, 0x44);  // the whole 4x4 RGBA8 level
-    Vector<Uint8> newRun(64, 0x99);  // the upper half of the 8x4 RGBA8 level
+    Vector<Uint8> oldRun(64, 0x44); // the whole 4x4 RGBA8 level
+    Vector<Uint8> newRun(64, 0x99); // the upper half of the 8x4 RGBA8 level
     store.NoteLevelDefined(key, kTex2DTarget, 0, IntVec3{4, 4, 1});
     store.AdoptRun(key, kTex2DTarget, 0, IntVec3{4, 4, 1}, 0, oldRun.data(), oldRun.size());
     ASSERT_TRUE(store.IsCovered(key, kTex2DTarget, 0));
@@ -527,8 +876,8 @@ TEST(StagedTextureStoreTest, AGpuGeneratedLevelHasNoBytesAndItsTexelReadIsFatalB
     ASSERT_TRUE(store.IsLevelDefined(key, kTex2DTarget, 1));
     ASSERT_FALSE(store.IsCovered(key, kTex2DTarget, 1));
 
-    EXPECT_EXIT(store.RequireLevelBytes(key, kTex2DTarget, 1, "unit_gpu_level"),
-                ::testing::KilledBySignal(SIGABRT), ".*");
+    EXPECT_EXIT(store.RequireLevelBytes(key, kTex2DTarget, 1, "unit_gpu_level"), ::testing::KilledBySignal(SIGABRT),
+                ".*");
     const std::string log = ReadLog();
     EXPECT_NE(log.find("Fatal{StageSnapshotTooNarrow, \"unit_gpu_level\"}"), std::string::npos)
         << "the abort happened but not for this rule's reason; the log says: " << log;
@@ -559,8 +908,8 @@ TEST(StagedTextureStoreTest, ALevelWithAPieceMissingIsRefusedAsAWholeLevelReadBy
     store.AdoptRun(key, kTex2DTarget, 1, IntVec3{4, 4, 1}, 0, whole.data(), whole.size());
     ASSERT_NE(store.RequireLevelBytes(key, kTex2DTarget, 1, "unit"), nullptr);
 
-    EXPECT_EXIT(store.RequireLevelBytes(key, kTex2DTarget, 0, "unit_missing_piece"),
-                ::testing::KilledBySignal(SIGABRT), ".*");
+    EXPECT_EXIT(store.RequireLevelBytes(key, kTex2DTarget, 0, "unit_missing_piece"), ::testing::KilledBySignal(SIGABRT),
+                ".*");
     const std::string log = ReadLog();
     EXPECT_NE(log.find("Fatal{StageSnapshotTooNarrow, \"unit_missing_piece\"}"), std::string::npos)
         << "the abort happened but not for this rule's reason; the log says: " << log;
@@ -642,7 +991,7 @@ TEST(StagedTextureProductionTest, TextureSubDataThroughTheRealOpsTableCopiesAndS
     desc.Resource = res;
     desc.Target = static_cast<Uint8>(MG_Pipe::MGPipeResourceTarget::Tex2D);
     // RGBA8: the 64 bytes below are 4x4 texels of four bytes, and PH-4 bounds the run by the
-    // declared level's w*h*d*bpp (a zero-initialised format is R8, one byte a texel).
+    // declared level's w*h*d*bpp (a zero-initialized format is R8, one byte a texel).
     desc.InternalFormat = static_cast<Uint32>(TextureInternalFormat::RGBA8);
     desc.Width = 4;
     desc.Height = 4;
@@ -654,14 +1003,13 @@ TEST(StagedTextureProductionTest, TextureSubDataThroughTheRealOpsTableCopiesAndS
     Vector<Uint8> src(64, 0xAB); // 4x4 texels, 4 bytes each
     MG_Pipe::MGPSubData rec{};
     rec.Res = res;
-    rec.Target = MG_Pipe::MGPipePackSubDataTarget(
-        static_cast<Uint32>(MG_Pipe::MGPipeResourceTarget::Tex2D),
-        static_cast<Uint32>(TextureUploadTarget::Texture2D));
+    rec.Target = MG_Pipe::MGPipePackSubDataTarget(static_cast<Uint32>(MG_Pipe::MGPipeResourceTarget::Tex2D),
+                                                  static_cast<Uint32>(TextureUploadTarget::Texture2D));
     rec.Level = 0;
     rec.UnionBox = {0, 0, 0, 4, 4, 1};
     rec.RegionCount = 0;
     // Under split the codec declares the run's length: "the bytes this record declares ARE
-    // the level shadow" (TextureEmit.h:1285). The adoption reads exactly this field.
+    // the level shadow" (TextureEmit.h's EmitOneLevel). The adoption reads exactly this field.
     rec.Blob.Size = src.size();
 
     // THE PRODUCTION CALL. Not StagedTextureStore::Adopt directly - the whole point of the
@@ -719,8 +1067,8 @@ TEST(StagedTextureProductionTest, HooklessTextureConsumerOwnsBytesAndScopedStora
     desc.Height = 4;
     desc.Depth = 1;
     desc.Levels = 3;
-    MG_Pipe::MGPRespecifiedLevel level = MG_Pipe::MGPipeMakeRespecifiedLevel(
-        MG_Pipe::MGPipePackSubDataTarget(desc.Target, kTex2DTarget), 0, 4, 4, 1);
+    MG_Pipe::MGPRespecifiedLevel level =
+        MG_Pipe::MGPipeMakeRespecifiedLevel(MG_Pipe::MGPipePackSubDataTarget(desc.Target, kTex2DTarget), 0, 4, 4, 1);
     ASSERT_TRUE(MG_Pipe::MGPipeApplyResourceRespecify(desc, nullptr, &level));
     EXPECT_EQ(store.LevelExtentOrUndefined(key, kTex2DTarget, 0), IntVec3(4, 4, 1))
         << "null-data glTexImage defines the level even though no upload follows";
@@ -806,9 +1154,8 @@ TEST(StagedTextureProductionTest, StageChunkRunsThroughTheHooklessApplierLandWhe
     Vector<Uint8> lower(32, 0x33);
     MG_Pipe::MGPSubData upperRecord{};
     upperRecord.Res = res;
-    upperRecord.Target = MG_Pipe::MGPipePackSubDataTarget(
-        static_cast<Uint32>(MG_Pipe::MGPipeResourceTarget::Tex2D),
-        static_cast<Uint32>(TextureUploadTarget::Texture2D));
+    upperRecord.Target = MG_Pipe::MGPipePackSubDataTarget(static_cast<Uint32>(MG_Pipe::MGPipeResourceTarget::Tex2D),
+                                                          static_cast<Uint32>(TextureUploadTarget::Texture2D));
     upperRecord.LevelWidth = 4;
     upperRecord.LevelHeight = 4;
     upperRecord.LevelDepth = 1;
@@ -824,8 +1171,7 @@ TEST(StagedTextureProductionTest, StageChunkRunsThroughTheHooklessApplierLandWhe
     upperRegion.SrcRowStride = 16;
     upperRegion.SrcSliceStride = 64;
     ASSERT_TRUE(MG_Pipe::MGPipeApplyResourceSubData(upperRecord, upper.data(), &upperRegion));
-    EXPECT_EQ(store.LevelByteSize(key, kTex2DTarget, 0), 64u)
-        << "the image did not grow to the second half's end";
+    EXPECT_EQ(store.LevelByteSize(key, kTex2DTarget, 0), 64u) << "the image did not grow to the second half's end";
     EXPECT_EQ(store.LevelCoveredRunCount(key, kTex2DTarget, 0), 1u);
     EXPECT_FALSE(store.IsCovered(key, kTex2DTarget, 0)) << "only half the level has arrived";
 
@@ -840,8 +1186,10 @@ TEST(StagedTextureProductionTest, StageChunkRunsThroughTheHooklessApplierLandWhe
         << "the two halves did not merge into one covered range";
     const Uint8* base = store.RequireLevelBytes(key, kTex2DTarget, 0, "unit_production_runs");
     ASSERT_NE(base, nullptr);
-    for (SizeT i = 0; i < 32; ++i) EXPECT_EQ(base[i], 0x33) << "byte " << i << " of the lower run";
-    for (SizeT i = 32; i < 64; ++i) EXPECT_EQ(base[i], 0x77) << "byte " << i << " of the upper run";
+    for (SizeT i = 0; i < 32; ++i)
+        EXPECT_EQ(base[i], 0x33) << "byte " << i << " of the lower run";
+    for (SizeT i = 32; i < 64; ++i)
+        EXPECT_EQ(base[i], 0x77) << "byte " << i << " of the upper run";
 
     MG_Pipe::MGPHandleOnly death{};
     death.Handle = res;
@@ -878,9 +1226,8 @@ TEST(StagedTextureProductionTest, StageChunkRunsThroughTheRealTextureHookLandWhe
     Vector<Uint8> lower(32, 0x33);
     MG_Pipe::MGPSubData upperRecord{};
     upperRecord.Res = res;
-    upperRecord.Target = MG_Pipe::MGPipePackSubDataTarget(
-        static_cast<Uint32>(MG_Pipe::MGPipeResourceTarget::Tex2D),
-        static_cast<Uint32>(TextureUploadTarget::Texture2D));
+    upperRecord.Target = MG_Pipe::MGPipePackSubDataTarget(static_cast<Uint32>(MG_Pipe::MGPipeResourceTarget::Tex2D),
+                                                          static_cast<Uint32>(TextureUploadTarget::Texture2D));
     upperRecord.LevelWidth = 4;
     upperRecord.LevelHeight = 4;
     upperRecord.LevelDepth = 1;
@@ -909,8 +1256,10 @@ TEST(StagedTextureProductionTest, StageChunkRunsThroughTheRealTextureHookLandWhe
     EXPECT_TRUE(store.IsCovered(key, kTex2DTarget, 0));
     const Uint8* base = store.RequireLevelBytes(key, kTex2DTarget, 0, "unit_hook_runs");
     ASSERT_NE(base, nullptr);
-    for (SizeT i = 0; i < 32; ++i) EXPECT_EQ(base[i], 0x33) << "byte " << i << " of the lower run";
-    for (SizeT i = 32; i < 64; ++i) EXPECT_EQ(base[i], 0x77) << "byte " << i << " of the upper run";
+    for (SizeT i = 0; i < 32; ++i)
+        EXPECT_EQ(base[i], 0x33) << "byte " << i << " of the lower run";
+    for (SizeT i = 32; i < 64; ++i)
+        EXPECT_EQ(base[i], 0x77) << "byte " << i << " of the upper run";
 
     MG_Pipe::MGPHandleOnly death{};
     death.Handle = res;

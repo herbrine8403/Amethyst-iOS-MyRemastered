@@ -9,8 +9,8 @@
 """The link-closure ratchet: which frontend symbols would a server-only image still need?
 
 CONTRACT-P6.md 12.1 records the debt as 184 symbols and says "a ratchet recomputes the 184
-in CI and asserts it only ever falls". This is that ratchet. The measurement is a6's
-(docs/Disaggregated/notes/p6/a6-link-experiment.md), mechanised:
+in CI and asserts it only ever falls". This is that ratchet. The measurement is a6's,
+mechanised here:
 
     (SERVER undefined) - (SERVER defined) - (SHARED defined)  intersect  (FRONTEND defined)
 
@@ -40,9 +40,14 @@ regression this gate exists to catch: new backend code reaching into a frontend 
 symbols that disappeared, with an instruction to re-baseline in the same commit. Progress is
 never a red build; new reach always is.
 
+THE P13 EXIT GATE. A baseline line annotated `# P13` named a debt that only P13's module work
+could clear. P13 cleared every one, so --assert-monotone now also fails on ANY `# P13`
+annotation left in (or put back into) the baseline: that class of debt has no later phase to
+wait for.
+
 GUARD RAILS. The build must be a disaggregated one
-(-DMOBILEGL_BUILD_DISAGGREGATED=ON -DMOBILEGL_BUILD_DISAGGREGATED_INPROC=ON
--DMOBILEGL_PIPE_PUSH=ON): with the option OFF, MG_Remote is not compiled at all, the SERVER set
+(-DMOBILEGL_BUILD_DISAGGREGATED=ON -DMOBILEGL_BUILD_DISAGGREGATED_INPROC=ON; every build pushes
+since P13 W3a, so MOBILEGL_PIPE_PUSH is no longer an option to check): with the option OFF, MG_Remote is not compiled at all, the SERVER set
 is missing its transport half and the script would report a cheerfully small number that means
 nothing. The run reads CMakeCache.txt and refuses such a build by name unless it is given
 --no-require-flags. Two more refusals for the same reason - every way this gate can go green
@@ -176,15 +181,19 @@ A6_TOTAL = 184
 # known object path rather than by splitting the whole line.
 NM_BODY_RE = re.compile(r"^\s*([0-9a-fA-F]*)\s+([A-Za-z?])\s(.+)$")
 
-# A baseline line may carry a trailing ` # note` annotation (ID-P7-7 asks for `# P13` on the
-# symbols that cannot fall before P13). No demangled C++ name contains " #", so splitting on
+# A baseline line may carry a trailing ` # note` annotation (ID-P7-7 asked for `# P13` on the
+# symbols that could not fall before P13). No demangled C++ name contains " #", so splitting on
 # the first occurrence is unambiguous.
 BASELINE_ANNOTATION = " #"
+
+
+def p13_debts(notes):
+    """The baseline symbols still annotated `# P13` - none may remain after P13 (exit gate)."""
+    return sorted(symbol for symbol, note in notes.items() if note.split()[:1] == ["P13"])
 
 REQUIRED_FLAGS = (
     ("MOBILEGL_BUILD_DISAGGREGATED", "ON"),
     ("MOBILEGL_BUILD_DISAGGREGATED_INPROC", "ON"),
-    ("MOBILEGL_PIPE_PUSH", "ON"),
 )
 
 
@@ -212,21 +221,39 @@ def family_of(obj_path, table=FAMILIES):
     return best[1]
 
 
+# Object key (path relative to its target's object directory, e.g. MobileGL/MG_Backend/X.cpp.o)
+# -> the path nm is run on, relative to <build-dir>/CMakeFiles. Since P13 W7 (D12) the library is
+# linked from module OBJECT libraries, so its objects live under CMakeFiles/mg_<module>.dir as well
+# as CMakeFiles/MobileGL.dir (the few sources added to the library target itself); the key keeps the
+# source-relative spelling every PARTITION row is written against.
+OBJECT_PATHS = {}
+
+
 def find_objects(build_dir, target):
-    """Every .o under <build-dir>/CMakeFiles/<target>.dir, keyed by path relative to that dir."""
-    root = os.path.join(build_dir, "CMakeFiles", target + ".dir")
-    if not os.path.isdir(root):
+    """Every .o of <target> (and, for the library, of its mg_* module objects), keyed by path
+    relative to its object directory. Returns (<build-dir>/CMakeFiles, sorted keys)."""
+    cmake_files = os.path.join(build_dir, "CMakeFiles")
+    dirs = [target + ".dir"]
+    if target in ("MobileGL", "MobileGL_s") and os.path.isdir(cmake_files):
+        dirs += sorted(d for d in os.listdir(cmake_files) if d.startswith("mg_") and d.endswith(".dir"))
+    if not os.path.isdir(os.path.join(cmake_files, dirs[0])) and len(dirs) == 1:
         raise SystemExit(PREFIX + "no such object directory: {} (is --build-dir a configured "
                                   "CMake build, and is --target right? the disaggregated build "
                                   "has MobileGL.dir, MobileGL_s.dir and MobileGLServer.dir)"
-                         .format(root))
+                         .format(os.path.join(cmake_files, dirs[0])))
     objects = []
-    for dirpath, _dirnames, filenames in os.walk(root):
-        for name in filenames:
-            if name.endswith(".o"):
-                full = os.path.join(dirpath, name)
-                objects.append(os.path.relpath(full, root).replace(os.sep, "/"))
-    return root, sorted(objects)
+    for sub in dirs:
+        root = os.path.join(cmake_files, sub)
+        if not os.path.isdir(root):
+            continue
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for name in filenames:
+                if name.endswith(".o"):
+                    full = os.path.join(dirpath, name)
+                    key = os.path.relpath(full, root).replace(os.sep, "/")
+                    OBJECT_PATHS[key] = os.path.relpath(full, cmake_files).replace(os.sep, "/")
+                    objects.append(key)
+    return cmake_files, sorted(objects)
 
 
 def check_flags(build_dir):
@@ -256,8 +283,9 @@ def check_flags(build_dir):
 def run_nm(nm_tool, mode, paths, cwd, chunk=150):
     """`nm -C -o --<mode>-only` over paths, returned as raw text. Chunked for argv limits."""
     out = []
+    back = {OBJECT_PATHS.get(p, p): p for p in paths}
     for i in range(0, len(paths), chunk):
-        batch = paths[i:i + chunk]
+        batch = [OBJECT_PATHS.get(p, p) for p in paths[i:i + chunk]]
         completed = subprocess.run([nm_tool, "-C", "-o", "--" + mode + "-only"] + batch,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    text=True, cwd=cwd)
@@ -266,7 +294,14 @@ def run_nm(nm_tool, mode, paths, cwd, chunk=150):
         # silently shrunk SERVER set.
         if completed.returncode != 0 and completed.stderr.strip():
             raise SystemExit(PREFIX + "nm failed: " + completed.stderr.strip())
-        out.append(completed.stdout)
+        text = completed.stdout
+        if any(k != v for k, v in back.items()):
+            lines = []
+            for line in text.splitlines(True):
+                head, sep, rest = line.partition(":")
+                lines.append(back.get(head, head) + sep + rest)
+            text = "".join(lines)
+        out.append(text)
     return "".join(out)
 
 
@@ -603,6 +638,11 @@ def self_test():
             problems.append("baseline annotation not read: {}".format(notes))
         if len(notes) != 2:
             problems.append("baseline annotations: {}".format(notes))
+        if p13_debts(notes) != ["MobileGL::MG_Pipe::MGPipeSlots()",
+                                "MobileGL::Vec4<int>::Vec4(int, int, int, int)"]:
+            problems.append("P13 exit gate did not name both `# P13` lines: {}".format(p13_debts(notes)))
+        if p13_debts({"x": "P13x", "y": "kept for P14"}):
+            problems.append("P13 exit gate matched a note that is not a `# P13` annotation")
     finally:
         os.unlink(tmp)
 
@@ -783,6 +823,14 @@ def main():
                 say("       referred by: " + ", ".join(result["referrers"][symbol]))
         if args.assert_monotone and new:
             exit_code = 1
+        p13 = p13_debts(baseline_notes)
+        if p13:
+            say("{} baseline symbol(s) still carry a `# P13` annotation; P13 closed that class of "
+                "debt, so none may remain:".format(len(p13)))
+            for symbol in p13:
+                say("  P13: " + symbol)
+            if args.assert_monotone:
+                exit_code = 1
         if not new and not gone:
             say("ratchet: unchanged at {} symbol(s)".format(len(result["symbols"])))
 
@@ -825,7 +873,8 @@ def main():
         say("json written to " + args.json)
 
     if exit_code:
-        say("FAIL --assert-monotone: {} new frontend symbol(s) (named above)".format(len(new)))
+        say("FAIL --assert-monotone: {} new frontend symbol(s), {} `# P13` annotation(s) (named "
+            "above)".format(len(new), len(p13_debts(baseline_notes))))
     return exit_code
 
 
@@ -846,8 +895,8 @@ def write_baseline(path, symbols, notes, cache_values, build_dir):
             "# count       : {}\n"
             "#\n"
             "# One demangled symbol per line. A trailing ` # note` is an annotation the parser\n"
-            "# ignores; `# P13` marks a symbol that cannot fall before P13 establishes module\n"
-            "# target boundaries. The LIST is the baseline, not the count: a ratchet that\n"
+            "# ignores. `# P13` (debts only P13's module work could clear) is refused since\n"
+            "# P13 closed them. The LIST is the baseline, not the count: a ratchet that\n"
             "# stored only a number would go green on the day one symbol is cleared and another\n"
             "# added (ID-P7-7).\n".format(
                 head, flags, (cache_values or {}).get("CMAKE_BUILD_TYPE", "?"), build_dir,

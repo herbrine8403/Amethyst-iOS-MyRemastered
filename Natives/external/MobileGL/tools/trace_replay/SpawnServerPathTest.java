@@ -1,3 +1,11 @@
+// MobileGL - tools/trace_replay/SpawnServerPathTest.java
+// Copyright (c) 2025-2026 MobileGL-Dev
+// Licensed under the GNU Lesser General Public License v3.0:
+//   https://www.gnu.org/licenses/gpl-3.0.txt
+//   https://www.gnu.org/licenses/lgpl-3.0.txt
+// SPDX-License-Identifier: LGPL-3.0-only
+// End of Source File Header
+
 package top.mobilegl.plugin.trace;
 
 import java.io.File;
@@ -40,7 +48,8 @@ public final class SpawnServerPathTest {
 
     public static void main(String[] args) {
         // ---- the shapes the lanes really pass -------------------------------------------------
-        // .github/workflows/apk.yml's spawn acceptance lane, verbatim.
+        // The spawn acceptance lane of android-plugin/trace_replay_shard.py (transport_arguments()),
+        // verbatim.
         String spawnLane = "MOBILEGL_TRANSPORT=spawn;MOBILEGL_IPC_ROLE_SPLIT_STATE=1;"
                 + "MOBILEGL_IPC_STRICT_ERRORS=1;MOBILEGL_IPC_RUN_AHEAD=1";
         expect("the spawn acceptance lane still gets its server path appended",
@@ -65,7 +74,7 @@ public final class SpawnServerPathTest {
         // see LaunchServer refuse by name. contains("MOBILEGL_IPC_SERVER_PATH=") did not match
         // it, so a path was appended after the unset and - last entry wins - undid it.
         String unset = "MOBILEGL_TRANSPORT=spawn;MOBILEGL_IPC_SERVER_PATH";
-        expect("the unset spelling is honoured, not overwritten",
+        expect("the unset spelling is honored, not overwritten",
                 SpawnServerPath.resolve(unset, DIR), unset);
         String emptied = "MOBILEGL_TRANSPORT=spawn;MOBILEGL_IPC_SERVER_PATH=";
         expect("an empty value is a value, and is left alone",

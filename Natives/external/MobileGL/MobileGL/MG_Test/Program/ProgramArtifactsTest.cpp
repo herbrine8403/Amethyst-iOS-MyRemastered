@@ -81,16 +81,11 @@ namespace {
         EXPECT_EQ(CountFields<TypeFacts>(), 20u);
         EXPECT_EQ(CountFields<ResourceReflection>(), 14u);
         EXPECT_EQ(CountFields<XfbVarying>(), 11u);
-#if MOBILEGL_BUILD_DISAGGREGATED
-        // P7 OQ-8 added LinkArtifacts::storageBlocks and its own three-field table, in the
-        // disaggregated build only. The pull/monolith number below is the one G1 measures and
-        // it has not moved - which is the whole reason the member is guarded.
+        // P7 OQ-8 added LinkArtifacts::storageBlocks and its own three-field table; since P13 W5
+        // the member follows the record arm (ProgramArtifacts.h), which every library builds.
         EXPECT_EQ(CountFields<StorageBlockReflection>(), 3u);
-        EXPECT_EQ(CountFields<LinkArtifacts>(), 58u);
-#else
-        EXPECT_EQ(CountFields<LinkArtifacts>(), 57u);
-#endif
-        EXPECT_EQ(CountFields<SpirvArtifacts>(), 8u);
+        EXPECT_EQ(CountFields<LinkArtifacts>(), 61u);
+        EXPECT_EQ(CountFields<SpirvArtifacts>(), 10u);
     }
 
     // A const walk hands the visitor const references, a non-const walk mutable ones: the one
@@ -126,9 +121,10 @@ namespace {
         RecordProperty("sizeof_XfbVarying", static_cast<int>(sizeof(XfbVarying)));
         RecordProperty("sizeof_LinkArtifacts", static_cast<int>(sizeof(LinkArtifacts)));
         RecordProperty("sizeof_SpirvArtifacts", static_cast<int>(sizeof(SpirvArtifacts)));
-        std::printf("sizeof: TypeFacts=%zu ResourceReflection=%zu XfbVarying=%zu LinkArtifacts=%zu SpirvArtifacts=%zu\n",
-                    sizeof(TypeFacts), sizeof(ResourceReflection), sizeof(XfbVarying), sizeof(LinkArtifacts),
-                    sizeof(SpirvArtifacts));
+        std::printf(
+            "sizeof: TypeFacts=%zu ResourceReflection=%zu XfbVarying=%zu LinkArtifacts=%zu SpirvArtifacts=%zu\n",
+            sizeof(TypeFacts), sizeof(ResourceReflection), sizeof(XfbVarying), sizeof(LinkArtifacts),
+            sizeof(SpirvArtifacts));
 #ifdef MGL_LINKARTIFACTS_SIZE // whichever STL branch the header pinned, this twin follows it
         EXPECT_EQ(sizeof(ResourceReflection), static_cast<std::size_t>(MGL_RESOURCEREFLECTION_SIZE));
         EXPECT_EQ(sizeof(XfbVarying), static_cast<std::size_t>(MGL_XFBVARYING_SIZE));

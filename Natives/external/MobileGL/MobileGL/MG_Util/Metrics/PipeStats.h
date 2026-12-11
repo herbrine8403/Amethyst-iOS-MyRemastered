@@ -70,10 +70,9 @@ namespace MobileGL::MG_Util::PipeStats {
         StageIndirectCmd,
         // Bytes pushed because a persistently mapped range was published to the backend.
         PersistentMapPush,
-        // PLACEHOLDER (plan section 6.3): the residual value block does not exist yet. The
-        // class is minted now so the counter names never churn; it stays at 0 until P2.
+        // RETIRED (P13 W3c): the residual value block was deleted. The class keeps its slot and
+        // its "resid" short name so the counter names never churn; nothing adds to it.
         ResidualValueBlock,
-#if MOBILEGL_PIPE_PUSH
         // P4a's, and THE PUSH GUARD IS NEW ON THIS ENUM: CallClass has had one since P2 and
         // ByteClass has never had one, so the block is opened here rather than the member
         // simply appended. Without it the pull build's two counter arrays, the name table, the
@@ -100,7 +99,7 @@ namespace MobileGL::MG_Util::PipeStats {
         //
         // COUNTED AT THE ALLOCATOR, WHICH IS THE ONE CHOKE POINT. Every writer that puts bytes
         // into SEG_STAGE reaches them through PipeWireEncoder::StageBytes and that function's
-        // only allocation call is StageAllocate (PipeWireCodec.h:376), so a single site here
+        // only allocation call is PipeWireEncoder::StageAllocate (PipeWireCodec.h), so a single site here
         // covers the buffer content walks, the texture slabs, the CSO archives and the
         // storage-block names alike. Summing at the CALLERS instead would be a hand-kept list of
         // the paths that happen to exist today, and the next producer added would be missing
@@ -113,7 +112,6 @@ namespace MobileGL::MG_Util::PipeStats {
         // is what MOBILEGL_IPC_STAGE_MB has to hold for one record. The per-blob distribution
         // this average hides is the staged-blob histogram below.
         StageSegmentBytes,
-#endif
         Count
     };
 
@@ -139,7 +137,6 @@ namespace MobileGL::MG_Util::PipeStats {
         // Driver upload jobs issued by those emissions: 1 per box emission, N per rect-list
         // emission.
         TextureUploadJobs,
-#if MOBILEGL_PIPE_PUSH
         // P2's two, and they are PUSH-ONLY on purpose: a render-state CSO exists only in a
         // push build, and the pull build has to stay symbol-identical (G1) - growing this
         // enum there would resize the counter arrays, the name table and FormatWindowLine
@@ -182,13 +179,15 @@ namespace MobileGL::MG_Util::PipeStats {
         // hides is ~+6 ms/frame, so an emission-shape divergence has to be a difference of two
         // numbers rather than something only a GPU can see.
         ClientTextureUploadEmissions,
-        // THE TEXTURE-REMINT PULL RATE (ROADMAP open question 2; P4a final review M-A). Counted
-        // by Espryt once per transition in which a texture that ALREADY HAD backend storage is
-        // re-minted image-bindable and its defined levels are replayed from the client's shadow
-        // (RequireImageBindableStorage) - the reach-back a split cannot make (D-M) and the one
-        // ImageBindableHint exists to prevent. A texture whose hint arrived before its first
-        // sync is allocated image-bindable up front and never counts. `trp=` on the summary
-        // line; the number that decides MOBILEGL_PIPE_TEXEL_RETAIN_MB's default.
+        // THE TEXTURE RE-MINT RATE (ROADMAP open question 2; P4a final review M-A). Counted by
+        // Espryt once per transition in which a texture that ALREADY HAD backend storage is
+        // re-minted image-bindable - on the monolith arm by RequireImageBindableStorage (levels
+        // replayed from the client's shadow), under a transport by
+        // RequireImageBindableStorageByHandle (the GPU level read back, the staged store for
+        // pending boxes; an immutable core-format texture it keeps as-is does not count). The
+        // name still says "pull": P9 W2 found no re-mint needs the client, so none is pulled,
+        // and the name stays because it is printed and peeked (`trp=`). A texture whose hint
+        // arrived before its first sync is allocated image-bindable up front and never counts.
         TextureRemintPulls,
         // P7 wave 2 package C, OQ-10 (CONTRACT-P7 §5.4). `rsd=` - THE RESIDENT SUB-DATA
         // EMISSION COUNT: one per `buffer_subdata_resident` record (opcode 49) the CLIENT
@@ -268,11 +267,40 @@ namespace MobileGL::MG_Util::PipeStats {
         // that goes with it (FormatWindowLine prints the run total instead when the window holds
         // no Present).
         WireRecords,
-#endif
+        // P8-D: the Magma wire arm's indirect draws, on the server (`windr[...]` on the line).
+        // `wind` - indirect draw calls issued as vkCmdDraw*Indirect[Count] from the wire store.
+        // `wixp` - indirect draw calls whose words were read on the CPU instead (the count word,
+        //          or every command, through ReadWireBuffer).
+        // `wibar` - the INDIRECT_COMMAND_READ barriers recorded for a store marked GPU-written.
+        // `whw` / `whwus` - WaitForWireBufferHostAccess calls that actually waited, and their
+        //          microseconds, from any caller; `whwi` - the subset an indirect read caused.
+        WireIndirectNativeDraws,
+        WireIndirectCpuExpansions,
+        WireIndirectBarriers,
+        WireHostWaits,
+        WireHostWaitsIndirect,
+        WireHostWaitMicros,
+        // P8-SV: `wdsp` - glDispatchComputeIndirect calls issued as vkCmdDispatchIndirect from the
+        // wire store (VulkanRenderer::DispatchWireComputeIndirect). Their barriers count in `wibar`
+        // with the draws': one barrier per shader write, whichever indirect read consumes it.
+        WireIndirectNativeDispatches,
+        // P13 W4a (ID-P8-14a): one per resource_readback the CLIENT emitted - a whole buffer, or
+        // one slice of it, pulled back into the frontend shadow because a CPU reader needed bytes
+        // a GPU had written. Counted at the emitter (MGPipeEmitResourceReadbackRange), in every
+        // mode. It exists for the regression it was added with: monolith's indirect executors
+        // read the command buffer back once PER COMMAND, PER VIEWPORT PASS, whenever it carried a
+        // GPU write - before even asking whether the draw had a client-memory array to snapshot.
+        // Not on the summary line; read through TotalCalls by the scenario that pins it.
+        ResourceReadbacks,
+        // `ar` / `od` - the two control records, counted where the server applies them
+        // (ServerVerbSink::OnApplierReset after its serial check, ServerVerbSink::OnObjectDeath per
+        // record dispatched). A framebuffer has no other wire delete, so `od` is the only sign on
+        // the server that its death crossed. Server-side counts: a separate client process prints 0.
+        ApplierResets,
+        ObjectDeaths,
         Count
     };
 
-#if MOBILEGL_PIPE_PUSH
     // P5's GAUGES, and they are a THIRD KIND of counter rather than three more CallClass rows.
     //
     // A ByteClass and a CallClass are SUMS this module owns and a call site increments. These
@@ -366,7 +394,6 @@ namespace MobileGL::MG_Util::PipeStats {
     // the call sites are per-frame, not per-record.
     void PublishGauge(Gauge gauge, Uint64 value);
     Uint64 GaugeValue(Gauge gauge);
-#endif
 
     // Memo gates. Each is a place where a backend decides "nothing moved, skip the work".
     // Hit == the gate short-circuited; Miss == it fell through and did the work. The six
@@ -395,15 +422,14 @@ namespace MobileGL::MG_Util::PipeStats {
     // emit records only has to add the one call.
     inline constexpr Uint32 kPayloadHistogramBuckets = 24;
 
-#if MOBILEGL_PIPE_PUSH
     // Per-STAGED-BLOB size histogram, and it is a SECOND histogram rather than a wider
     // kPayloadHistogramBuckets because the two answer different questions about different
     // populations: the one above is the command payload of a draw (plan section 4.5.7, sizing
     // SEG_CMD), this one is how big the blobs a workload stages into SEG_STAGE actually are.
     //
-    // IT EXISTS FOR CONTRACT-P6.md §9 item 8, and MEASUREMENTS.md:342 says in as many words why:
+    // IT EXISTS FOR CONTRACT-P6.md §9 item 8, for this reason:
     // the chunking work landed (1e7c372e buffer walks, 9469d48e texture slabs) and every
-    // `maxrec` number the file carries predates it, so "the per-blob byte distribution after
+    // `maxrec` number then on record predated it, so "the per-blob byte distribution after
     // chunking" had no measurement at all. A per-frame AVERAGE cannot answer it either: an
     // average of 8 MiB is the same number whether one blob of 8 MiB was staged or two of 4 MiB
     // that the budget should have cut to one. The bucket edges are PayloadBucketOf's, shared so
@@ -417,7 +443,6 @@ namespace MobileGL::MG_Util::PipeStats {
     // Sample one staged blob. Called by the wire encoder where a blob is staged, behind the
     // usual Enabled() predicate.
     void RecordStagedBlobBytes(Uint64 bytes);
-#endif
 
     // Frames between two summary lines when MOBILEGL_PIPE_STATS=1.
     inline constexpr Uint64 kDefaultSummaryFramePeriod = 120;
@@ -429,7 +454,9 @@ namespace MobileGL::MG_Util::PipeStats {
     // predicted branch - do not turn this into a function call.
     extern Bool g_pipeStatsEnabled;
 
-    inline Bool Enabled() { return g_pipeStatsEnabled; }
+    inline Bool Enabled() {
+        return g_pipeStatsEnabled;
+    }
 
     // Latches g_pipeStatsEnabled from MG_Config::Features.PipeStats and clears every
     // counter. Called from MobileGL::Initialize() right after the config load.

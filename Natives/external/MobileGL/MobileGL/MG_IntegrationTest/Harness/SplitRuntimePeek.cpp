@@ -20,11 +20,25 @@
 #include <MG_Remote/Client/CapsMirror.h>
 #include <MG_Remote/Client/ClientSession.h>
 #include <MG_Remote/Client/EmitTables.h>
+#include <MG_Remote/Client/GpuWritePending.h>
 #include <MG_Remote/Server/ServerLoop.h>
 #include <chrono>
 #include <atomic>
 #include <thread>
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 #define MGITEST_SPLIT_RUNTIME_PEEK_LIVE 1
+#endif
+// P13 W5: THE RECORD-ARM HALF OF THE PEEK, which needs no transport. A library built with the
+// record arm and without MG_Remote (the FCL shape) still answers dataArmIsRecord, so the scenarios
+// that branch on it assert the arm the process really runs rather than the frontend arm a missing
+// peek would imply.
+#if defined(MGITEST_RECORD_ARM_PEEK) && !defined(__ANDROID__)
+#include <Config.h>
+#define MGITEST_RECORD_ARM_PEEK_LIVE 1
 #endif
 
 namespace MGITest {
@@ -40,7 +54,7 @@ namespace MGITest {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             g_holdActive.store(false, std::memory_order_release);
         }
-    }
+    } // namespace
 #endif
     bool ArmSplitApplyHoldForTesting() {
 #if defined(MGITEST_SPLIT_RUNTIME_PEEK_LIVE)
@@ -102,7 +116,8 @@ namespace MGITest {
         } while (std::chrono::steady_clock::now() < until);
         return control->Progress.appliedSeq.load(std::memory_order_acquire) >= seq;
 #else
-        (void)seq; (void)timeoutMs;
+        (void)seq;
+        (void)timeoutMs;
         return false;
 #endif
     }
@@ -117,36 +132,53 @@ namespace MGITest {
 
     SplitRuntimeState PeekSplitRuntime() {
         SplitRuntimeState state;
+#if defined(MGITEST_RECORD_ARM_PEEK_LIVE)
+        state.dataArmIsRecord = MobileGL::MG_Config::DataArmIsRecord();
+#endif
 #if defined(MGITEST_SPLIT_RUNTIME_PEEK_LIVE)
         using MobileGL::MG_Config::TransportMode;
         state.peekAvailable = true;
         state.totalVerbSlots = MobileGL::MG_Remote::Client::kRemoteEmitSlotCount;
         switch (MobileGL::MG_Config::Transport) {
-            case TransportMode::Monolith: state.transportName = "monolith"; break;
-            case TransportMode::InProcess: state.transportName = "inproc"; break;
-            default: state.transportName = "non-monolith"; break;
+        case TransportMode::Monolith:
+            state.transportName = "monolith";
+            break;
+        case TransportMode::InProcess:
+            state.transportName = "inproc";
+            break;
+        case TransportMode::Spawn:
+            state.transportName = "spawn";
+            break;
+        default:
+            state.transportName = "non-monolith";
+            break;
         }
         state.transportResolved = MobileGL::MG_Config::Transport != TransportMode::Monolith;
+        state.dataArmIsRecord = MobileGL::MG_Config::DataArmIsRecord();
 
         // Active() is c0's one deliberately non-aborting accessor: "does a session exist" has a
         // legitimate no. Everything below it is only reached through a live session, so nothing
         // here can trip one of c0's Fatal stubs.
-        MobileGL::MG_Remote::Client::ClientSession* session =
-            MobileGL::MG_Remote::Client::ClientSession::Active();
+        MobileGL::MG_Remote::Client::ClientSession* session = MobileGL::MG_Remote::Client::ClientSession::Active();
         state.sessionActive = session != nullptr;
         state.implementedVerbs = MobileGL::MG_Remote::Client::ImplementedVerbCount();
+#if defined(_WIN32)
+        state.selfPid = static_cast<unsigned long long>(::_getpid());
+#else
+        state.selfPid = static_cast<unsigned long long>(::getpid());
+#endif
         if (session != nullptr) {
             // Encoder() returns the member; EmitSeq() returns m_emitSeq. Neither is a stub, and
             // neither emits anything - this is a read.
             const MobileGL::MG_Remote::Wire::PipeWireEncoder& encoder = session->Encoder();
             state.emitSeq = encoder.EmitSeq();
+            state.peerServerPid = session->PeerServerPid();
             state.runAheadArmed = session->RunAheadArmed();
             // P7 wave 2 package C, OQ-10: read through the SAME accessor the frontend's own
             // MGPipeResourceOpsHaveSubDataResident reads (MG_Impl/Pipe/PipeFill.cpp), so a
             // green case here and a resident emission there cannot disagree about the bit.
             state.residentSubDataCap =
-                MobileGL::MG_Remote::Client::CapsMirrorInstance().HasCap(
-                    MobileGL::MG_Pipe::kCapResidentSubData);
+                MobileGL::MG_Remote::Client::CapsMirrorInstance().HasCap(MobileGL::MG_Pipe::kCapResidentSubData);
             state.presentCredit = MobileGL::MG_Config::Ipc.PresentCredit;
             state.presentCreditWaits = session->PresentCreditWaits();
             if (const auto* control = session->Control()) {
@@ -164,6 +196,14 @@ namespace MGITest {
             state.cmdWrapPads = encoder.CmdWrapPads();
             state.cmdBytesWritten = encoder.CmdBytesWritten();
             state.stageReclaimWaits = encoder.StageReclaimWaits();
+            state.replyPostings = session->ReplyPostings();
+            state.packBufferReadbackMarks =
+                MobileGL::MG_Record::ProducerMarkCount(MobileGL::MG_Record::GpuWriteProducer::ReadPixelsPackBuffer);
+            const auto fences = MobileGL::MG_Remote::Client::ReadFencePollCounters();
+            state.fenceLocalAnswers = fences.LocalAnswers;
+            state.fenceEscalations = fences.Escalations;
+            state.fenceRoundTrips = fences.RoundTrips;
+            state.fenceServerReports = fences.ServerReports;
         }
 #endif
         return state;
@@ -193,8 +233,7 @@ namespace MGITest {
                    "G14) and skips rather than passing against the monolith path";
         }
         if (state.implementedVerbs == 0) {
-            return "MG_Remote::Client::ImplementedVerbCount() is 0 of " +
-                   std::to_string(state.totalVerbSlots) +
+            return "MG_Remote::Client::ImplementedVerbCount() is 0 of " + std::to_string(state.totalVerbSlots) +
                    ": the emit table has no real emitter, so every verb this scenario issues would "
                    "take the Fatal{UnmigratedVerb} arm or fall through. Package c1 owns it";
         }

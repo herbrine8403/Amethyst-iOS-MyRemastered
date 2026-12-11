@@ -10,7 +10,7 @@
 //
 // P2's render-state CSO is content-addressed: the client hashes the 396 pipeline bytes, probes a
 // 64-entry cache, memcmps a hash hit and reuses the handle. The whole design is measured against
-// a knob that turns that off - kMGPipeBehaviourNoCsoContentAddressing, bit 63 of the runtime
+// a knob that turns that off - kMGPipeBehaviorNoCsoContentAddressing, bit 63 of the runtime
 // MOBILEGL_PIPE_PUSH bitmask - so that "push is slower" can be told apart from "the CSO design is
 // slower" (P2 brief D.4.5). A measurement knob has one characteristic failure mode: it stops
 // steering anything and every later number is quietly taken against a switch that does nothing.
@@ -33,7 +33,7 @@
 //   both arms
 //       The PIXELS must not move. The quad is drawn with alpha 1.0 through
 //       GL_SRC_ALPHA / GL_ONE_MINUS_SRC_ALPHA, so the blended and unblended draws produce the
-//       same colour by construction and the readback is the same image in both arms and after
+//       same color by construction and the readback is the same image in both arms and after
 //       every toggle. "The counters moved and the picture did not" is the whole claim.
 //
 // HOW THE COUNTERS ARE READ. MG_Util::PipeStats is internal to the library and this module cannot
@@ -42,7 +42,7 @@
 // so each lane sets MOBILEGL_PIPE_STATS=1, MOBILEGL_PIPE_STATS_PERIOD=1 - one line per
 // eglSwapBuffers - and a MOBILEGL_LOG_FILE_PATH of its OWN. The log path has to be private: the
 // library opens it fopen(path, "w"), so every process in a lane truncates it, and a whole-file
-// read in a shared lane races a neighbour's bring-up. That is the same rule, and the same
+// read in a shared lane races a neighbor's bring-up. That is the same rule, and the same
 // remedy, as PipeVerifyArmingScenario's arming lane.
 //
 // The window a summary line reports is "since the previous line" (PipeStats::FormatWindowLine), so
@@ -177,8 +177,7 @@ void main() { oColor = vec4(0.0, 1.0, 0.0, 1.0); }
                 m_program = CompileProgram(kVS, kFS, &error);
                 ASSERT_NE(m_program, 0u) << error;
 
-                const float quad[12] = {-1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f,
-                                        -1.0f, -1.0f, 1.0f, 1.0f,  -1.0f, 1.0f};
+                const float quad[12] = {-1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f};
                 glGenVertexArrays(1, &m_vao);
                 glBindVertexArray(m_vao);
                 glGenBuffers(1, &m_vbo);
@@ -303,11 +302,10 @@ void main() { oColor = vec4(0.0, 1.0, 0.0, 1.0); }
                        "reuse them. It reported: "
                     << window.line;
                 EXPECT_LT(window.mints, window.binds)
-                    << "with content addressing on the cache must be answering binds it did not mint. "
-                    << window.line;
+                    << "with content addressing on the cache must be answering binds it did not mint. " << window.line;
             } else if (m_lane == kLaneNoContentAddressing) {
                 EXPECT_EQ(window.mints, window.binds)
-                    << "kMGPipeBehaviourNoCsoContentAddressing (bit 63 of MOBILEGL_PIPE_PUSH) must make every "
+                    << "kMGPipeBehaviorNoCsoContentAddressing (bit 63 of MOBILEGL_PIPE_PUSH) must make every "
                        "bind mint a fresh CSO - the map is never probed and no handle is ever reused. Equal "
                        "counters are the only reading that proves the bit STEERED anything: if it were "
                        "ignored, this arm would report the same bounded mint count as the other one. It "
@@ -319,12 +317,12 @@ void main() { oColor = vec4(0.0, 1.0, 0.0, 1.0); }
 
             // ... and the picture is the same in both arms and after every toggle. The quad is
             // opaque, so the blended and unblended draws agree by construction.
-            EXPECT_TRUE(RegionIsMostly(first, kInset, first.Width() - kInset, kInset, first.Height() - kInset,
-                                       "green", 0.0, "the blend-toggle frame [" + m_lane + "]"));
+            EXPECT_TRUE(RegionIsMostly(first, kInset, first.Width() - kInset, kInset, first.Height() - kInset, "green",
+                                       0.0, "the blend-toggle frame [" + m_lane + "]"));
             const Image second = RunBlendToggleFrame();
-            EXPECT_TRUE(second == first)
-                << "the second toggle frame does not match the first: " << second.ByteDiffCount(first)
-                << " bytes differ. The CSO path must not change what is drawn.";
+            EXPECT_TRUE(second == first) << "the second toggle frame does not match the first: "
+                                         << second.ByteDiffCount(first)
+                                         << " bytes differ. The CSO path must not change what is drawn.";
         }
 
     } // namespace

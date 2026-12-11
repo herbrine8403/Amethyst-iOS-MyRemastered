@@ -1,9 +1,19 @@
+# MobileGL - tools/trace_replay/CMakeLists.txt
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Licensed under the GNU Lesser General Public License v3.0:
+#   https://www.gnu.org/licenses/gpl-3.0.txt
+#   https://www.gnu.org/licenses/lgpl-3.0.txt
+# SPDX-License-Identifier: LGPL-3.0-only
+# End of Source File Header
+
 cmake_minimum_required(VERSION 3.22.1)
 
-if(NOT UNIX OR ANDROID)
-    message(STATUS "MobileGL trace replay runner is only enabled on desktop Unix")
+if(NOT UNIX)
+    message(STATUS "MobileGL trace replay runner is only enabled on Unix (Android included)")
     return()
 endif()
+
+option(MOBILEGL_TRACE_SOFTWARE_RENDERING "Force host software rendering (llvmpipe) for trace tests" ON)
 
 set(MOBILEGL_TRACE_ROOT "${CMAKE_CURRENT_LIST_DIR}")
 set(MOBILEGL_TRACE_SHARED_CPP_DIR "${CMAKE_SOURCE_DIR}/android-plugin/app/src/trace/cpp")
@@ -139,7 +149,9 @@ target_link_libraries(mobilegl_trace_common PUBLIC
 
 add_library(mobilegl_trace_glproc STATIC
         "${APITRACE_GENERATED_DIR}/glproc.cpp"
-        "${MOBILEGL_TRACE_ROOT}/apitrace_glproc_mobilegl.cpp")
+        # Android resolves GL through the same loader glue as the APK runner; desktop
+        # keeps its own.
+        "$<IF:$<BOOL:${ANDROID}>,${MOBILEGL_TRACE_SHARED_CPP_DIR}/apitrace_glproc_android.cpp,${MOBILEGL_TRACE_ROOT}/apitrace_glproc_mobilegl.cpp>")
 if(APPLE)
     target_compile_definitions(mobilegl_trace_glproc PRIVATE GL_SILENCE_DEPRECATION)
 endif()
@@ -225,7 +237,9 @@ add_library(mobilegl_trace_glretrace_common STATIC
         "${APITRACE_ROOT}/retrace/metric_helper.cpp"
         "${APITRACE_ROOT}/retrace/metric_writer.cpp"
         "${MOBILEGL_TRACE_ROOT}/apitrace_fbo_dump.cpp"
-        "${MOBILEGL_TRACE_ROOT}/apitrace_glws_egl.cpp"
+        # Android uses the APK runner's glws/glproc glue (pbuffer, or the server-owned
+        # null-window surface for a headless replay); desktop uses the EGL one.
+        "$<IF:$<BOOL:${ANDROID}>,${MOBILEGL_TRACE_SHARED_CPP_DIR}/apitrace_glws_android.cpp,${MOBILEGL_TRACE_ROOT}/apitrace_glws_egl.cpp>"
         "${MOBILEGL_TRACE_SHARED_CPP_DIR}/trace_benchmark.cpp")
 if(APPLE)
     set(MOBILEGL_TRACE_APPLE_FRAMEWORKS
@@ -241,6 +255,7 @@ target_include_directories(mobilegl_trace_glretrace_common PUBLIC
         "${APITRACE_ROOT}/dispatch"
         "${APITRACE_ROOT}/helpers"
         "${APITRACE_ROOT}/retrace"
+        "${MOBILEGL_TRACE_ROOT}"
         "${MOBILEGL_TRACE_SHARED_CPP_DIR}")
 target_compile_definitions(mobilegl_trace_glretrace_common PRIVATE
         exit=mobilegl_apitrace_exit
@@ -279,6 +294,9 @@ else()
             "-Wl,--start-group"
             ${MOBILEGL_TRACE_REPLAY_LINK_LIBRARIES}
             "-Wl,--end-group")
+endif()
+if(ANDROID)
+    target_link_libraries(mobilegl_trace_replay PRIVATE android log)
 endif()
 
 # The `K=V;K=V` environment passthrough is the only hand-rolled parse between a CI flag
@@ -372,7 +390,7 @@ function(add_trace_replay_test CASE_NAME BACKEND)
 
     # --- P5: the variant suffix, and why the OUTPUT DIRECTORIES have to carry it too ----------
     #
-    # ARCHITECTURE.md:584 asks for the SPLIT suffix because without it the entry collides with
+    # ARCHITECTURE.md §16 asks for the SPLIT suffix because without it the entry collides with
     # the same case+backend and add_test with a duplicate NAME is a hard CMake error.
     #
     # THE DIRECTORIES ARE THE HALF THAT IS EASY TO FORGET AND EXPENSIVE TO GET WRONG. Both arms
@@ -437,15 +455,16 @@ function(add_trace_replay_test CASE_NAME BACKEND)
         set(trace_case_labels "retrace\;retrace-${TRACE_CASE_VARIANT}")
         string(TOLOWER "${trace_case_labels}" trace_case_labels)
     endif()
-    if(BACKEND STREQUAL "DirectGLES")
-        set_tests_properties(${trace_case_name} PROPERTIES
-                ENVIRONMENT "EGL_PLATFORM=surfaceless;LIBGL_ALWAYS_SOFTWARE=1;MESA_GL_VERSION_OVERRIDE=3.3;MESA_GLSL_VERSION_OVERRIDE=330"
-                LABELS "${trace_case_labels}")
-    else()
-        set_tests_properties(${trace_case_name} PROPERTIES
-                ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;MESA_GL_VERSION_OVERRIDE=3.3;MESA_GLSL_VERSION_OVERRIDE=330"
-                LABELS "${trace_case_labels}")
+    set(trace_case_environment "")
+    if(MOBILEGL_TRACE_SOFTWARE_RENDERING)
+        list(APPEND trace_case_environment LIBGL_ALWAYS_SOFTWARE=1
+             MESA_GL_VERSION_OVERRIDE=3.3 MESA_GLSL_VERSION_OVERRIDE=330)
     endif()
+    if(BACKEND STREQUAL "DirectGLES")
+        list(APPEND trace_case_environment EGL_PLATFORM=surfaceless)
+    endif()
+    set_tests_properties(${trace_case_name} PROPERTIES
+        ENVIRONMENT "${trace_case_environment}" LABELS "${trace_case_labels}")
     if(TRACE_CASE_IPC_CONTROL)
         set_tests_properties(${trace_case_name} PROPERTIES RESOURCE_LOCK mobilegl-tcp-trace)
     endif()

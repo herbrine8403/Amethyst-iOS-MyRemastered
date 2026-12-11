@@ -32,22 +32,32 @@ namespace MobileGL::MG_Remote::Server {
 
     const char* ServerWindowAcquireName(ServerWindowAcquire result) {
         switch (result) {
-        case ServerWindowAcquire::Acquired: return "Acquired";
-        case ServerWindowAcquire::NoDisplay: return "NoDisplay";
-        case ServerWindowAcquire::NoWindow: return "NoWindow";
-        case ServerWindowAcquire::Cancelled: return "Cancelled";
-        case ServerWindowAcquire::Interrupted: return "Interrupted";
-        case ServerWindowAcquire::LeasedElsewhere: return "LeasedElsewhere";
+        case ServerWindowAcquire::Acquired:
+            return "Acquired";
+        case ServerWindowAcquire::NoDisplay:
+            return "NoDisplay";
+        case ServerWindowAcquire::NoWindow:
+            return "NoWindow";
+        case ServerWindowAcquire::Canceled:
+            return "Canceled";
+        case ServerWindowAcquire::Interrupted:
+            return "Interrupted";
+        case ServerWindowAcquire::LeasedElsewhere:
+            return "LeasedElsewhere";
         }
         return "<unknown ServerWindowAcquire>";
     }
 
     const char* ServerWindowDetachName(ServerWindowDetach result) {
         switch (result) {
-        case ServerWindowDetach::NoWindow: return "NoWindow";
-        case ServerWindowDetach::Released: return "Released";
-        case ServerWindowDetach::ReleasedBySession: return "ReleasedBySession";
-        case ServerWindowDetach::TimedOut: return "TimedOut";
+        case ServerWindowDetach::NoWindow:
+            return "NoWindow";
+        case ServerWindowDetach::Released:
+            return "Released";
+        case ServerWindowDetach::ReleasedBySession:
+            return "ReleasedBySession";
+        case ServerWindowDetach::TimedOut:
+            return "TimedOut";
         }
         return "<unknown ServerWindowDetach>";
     }
@@ -100,12 +110,18 @@ namespace MobileGL::MG_Remote::Server {
         if (window == m_window) {
             // surfaceChanged: the same window at a new extent. This is also how a geometry request
             // is answered, so a waiting AcquireFor is woken.
+            const Bool resized = width != m_width || height != m_height;
             m_width = width;
             m_height = height;
             NoteExtentReportLocked(width, height);
+            // The session rendering into it publishes the new extent to its client NOW - not at its
+            // next present, which a compositor with nothing to redraw never makes.
+            const Bool told = resized && m_leaseHolder != nullptr && m_onResized != nullptr;
+            if (told) m_onResized(m_leaseHolder);
             lock.unlock();
             m_cv.notify_all();
-            MGLOG_I("MG_Remote server: server window %p is now %ux%u", window, width, height);
+            MGLOG_I("MG_Remote server: server window %p is now %ux%u%s", window, width, height,
+                    told ? "; its session is told" : "");
             return;
         }
         if (m_window != nullptr) {
@@ -125,10 +141,20 @@ namespace MobileGL::MG_Remote::Server {
         NoteExtentReportLocked(width, height);
         ++m_generation;
         const Uint64 generation = m_generation;
+        // A suspended session (screen off, lock) rebuilds its surface on this window.
+        const Uint32 suspended = static_cast<Uint32>(m_suspended.size());
+        NotifySuspendedLocked();
         lock.unlock();
         m_cv.notify_all();
-        MGLOG_I("MG_Remote server: server window %p attached at %ux%u (generation %llu)", window, width, height,
-                static_cast<unsigned long long>(generation));
+        MGLOG_I("MG_Remote server: server window %p attached at %ux%u (generation %llu)%s", window, width, height,
+                static_cast<unsigned long long>(generation),
+                suspended != 0 ? "; a suspended session is told to resume on it" : "");
+    }
+
+    void ServerDisplay::NotifySuspendedLocked() const {
+        for (const SuspendedHolder& entry : m_suspended) {
+            if (entry.onAttached != nullptr) entry.onAttached(entry.holder);
+        }
     }
 
     ServerWindowDetach ServerDisplay::Detach(Uint32 timeoutMs) {
@@ -148,8 +174,8 @@ namespace MobileGL::MG_Remote::Server {
                 m_lostRequested = true;
                 if (m_onLost != nullptr) m_onLost(m_leaseHolder);
             }
-            const Bool released = m_cv.wait_for(lock, std::chrono::milliseconds(timeoutMs),
-                                                [this] { return m_leaseHolder == nullptr; });
+            const Bool released =
+                m_cv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [this] { return m_leaseHolder == nullptr; });
             if (!released) {
                 // NOT RELEASED UNDER IT. The holder may still reference the window (Magma keeps the
                 // raw pointer until the swapchain is built), so the reference stays until it ends
@@ -174,7 +200,8 @@ namespace MobileGL::MG_Remote::Server {
 
     ServerWindowAcquire ServerDisplay::AcquireFor(Uint32 width, Uint32 height, Uint32 timeoutMs, void* holder,
                                                   ServerWindowLostHook onLost, ServerWindowWaitCancel cancel,
-                                                  void* cancelUser, ServerWindowLease* out) {
+                                                  void* cancelUser, ServerWindowLease* out,
+                                                  ServerWindowResizedHook onResized) {
         ServerDisplayHooks hooks{};
         Uint64 interrupts = 0;
         const Bool sizeRequested = width != 0 && height != 0;
@@ -187,7 +214,8 @@ namespace MobileGL::MG_Remote::Server {
         {
             const std::lock_guard<std::mutex> lock(m_mutex);
             if (!m_installed) return ServerWindowAcquire::NoDisplay;
-            if (m_leaseHolder != nullptr && m_leaseHolder != holder) return ServerWindowAcquire::LeasedElsewhere;
+            if (m_leaseHolder != nullptr && m_leaseHolder != holder && !m_leaseEnding)
+                return ServerWindowAcquire::LeasedElsewhere;
             hooks = m_hooks;
             interrupts = m_interrupts;
             previousWidth = m_requestedWidth;
@@ -214,14 +242,27 @@ namespace MobileGL::MG_Remote::Server {
         std::unique_lock<std::mutex> lock(m_mutex);
         const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
         Bool attachedSeen = false;
+        Bool waitedForEndingHolder = false;
         auto geometryDeadline = deadline;
         for (;;) {
             if (!m_installed) return ServerWindowAcquire::NoDisplay;
             if (m_interrupts != interrupts) return ServerWindowAcquire::Interrupted;
-            if (cancel != nullptr && cancel(cancelUser)) return ServerWindowAcquire::Cancelled;
-            if (m_leaseHolder != nullptr && m_leaseHolder != holder) return ServerWindowAcquire::LeasedElsewhere;
+            if (cancel != nullptr && cancel(cancelUser)) return ServerWindowAcquire::Canceled;
+            // ANOTHER HOLDER: refused at once while its session goes on, waited for while it ends
+            // (its EndLease wakes this). The window is judged only once the lease is free.
+            const Bool heldElsewhere = m_leaseHolder != nullptr && m_leaseHolder != holder;
+            if (heldElsewhere && !m_leaseEnding) return ServerWindowAcquire::LeasedElsewhere;
+            if (heldElsewhere && !waitedForEndingHolder) {
+                waitedForEndingHolder = true;
+                MGLOG_I("MG_Remote server: the server window is still leased by a session that is ending; this "
+                        "session waits for that lease to end (at most %u ms)",
+                        timeoutMs);
+            }
             const auto now = Clock::now();
-            if (m_window != nullptr) {
+            if (heldElsewhere) {
+                attachedSeen = false;
+                geometryDeadline = deadline;
+            } else if (m_window != nullptr) {
                 if (!attachedSeen) {
                     attachedSeen = true;
                     geometryDeadline = std::min(deadline, now + std::chrono::milliseconds(kGeometryGraceMs));
@@ -230,7 +271,14 @@ namespace MobileGL::MG_Remote::Server {
                 if (sizeOk || now >= geometryDeadline) {
                     m_leaseHolder = holder;
                     m_onLost = onLost;
+                    m_onResized = onResized;
                     m_lostRequested = false;
+                    m_leaseEnding = false;
+                    // A suspended holder that leased a window again waits for no other.
+                    m_suspended.erase(
+                        std::remove_if(m_suspended.begin(), m_suspended.end(),
+                                       [holder](const SuspendedHolder& entry) { return entry.holder == holder; }),
+                        m_suspended.end());
                     if (out != nullptr) {
                         out->window = m_window;
                         out->width = m_width;
@@ -249,15 +297,41 @@ namespace MobileGL::MG_Remote::Server {
                                 "at that size and the client is told so",
                                 m_width, m_height, kGeometryGraceMs);
                     }
+                    if (waitedForEndingHolder) {
+                        MGLOG_I("MG_Remote server: the ending session's lease ended; the server window is leased to "
+                                "this session");
+                    }
                     return ServerWindowAcquire::Acquired;
                 }
             } else {
                 attachedSeen = false;
                 geometryDeadline = deadline;
             }
-            if (now >= deadline) return ServerWindowAcquire::NoWindow;
+            if (now >= deadline)
+                return heldElsewhere ? ServerWindowAcquire::LeasedElsewhere : ServerWindowAcquire::NoWindow;
             const auto wake = std::min({deadline, geometryDeadline, now + kCancelPollInterval});
             m_cv.wait_until(lock, wake);
+        }
+    }
+
+    Bool ServerDisplay::EndLeaseLocked(void* holder, std::vector<void*>* releases, ServerDisplayHooks* hooks) {
+        if (holder == nullptr || m_leaseHolder != holder) return false;
+        m_leaseHolder = nullptr;
+        m_onLost = nullptr;
+        m_onResized = nullptr;
+        m_lostRequested = false;
+        m_leaseEnding = false;
+        releases->swap(m_releaseAfterLease);
+        *hooks = m_hooks;
+        // An Uninstall that ran while this lease still owed releases kept the hooks for them.
+        if (!m_installed) m_hooks = ServerDisplayHooks{};
+        return true;
+    }
+
+    void ServerDisplay::ReleaseAfterLease(const ServerDisplayHooks& hooks, const std::vector<void*>& releases) const {
+        for (void* window : releases) {
+            ReleaseOutsideLock(hooks, window);
+            MGLOG_I("MG_Remote server: server window %p released after its session let go (a late Detach)", window);
         }
     }
 
@@ -266,21 +340,64 @@ namespace MobileGL::MG_Remote::Server {
         ServerDisplayHooks hooks{};
         {
             const std::lock_guard<std::mutex> lock(m_mutex);
-            if (holder == nullptr || m_leaseHolder != holder) return;
-            m_leaseHolder = nullptr;
-            m_onLost = nullptr;
-            m_lostRequested = false;
-            releases.swap(m_releaseAfterLease);
-            hooks = m_hooks;
-            // An Uninstall that ran while this lease still owed releases kept the hooks for them.
-            if (!m_installed) m_hooks = ServerDisplayHooks{};
+            if (!EndLeaseLocked(holder, &releases, &hooks)) return;
         }
         m_cv.notify_all();
-        for (void* window : releases) {
-            ReleaseOutsideLock(hooks, window);
-            MGLOG_I("MG_Remote server: server window %p released after its session let go (a late Detach)",
-                    window);
+        ReleaseAfterLease(hooks, releases);
+    }
+
+    void ServerDisplay::MarkLeaseEnding(void* holder) {
+        {
+            const std::lock_guard<std::mutex> lock(m_mutex);
+            if (holder == nullptr || m_leaseHolder != holder || m_leaseEnding) return;
+            m_leaseEnding = true;
         }
+        // A request already refused is not waiting; one made from here on waits for the EndLease.
+        m_cv.notify_all();
+    }
+
+    void ServerDisplay::SuspendLease(void* holder, ServerWindowAttachedHook onAttached) {
+        if (holder == nullptr) return;
+        std::vector<void*> releases;
+        ServerDisplayHooks hooks{};
+        {
+            // ONE LOCK HOLD for the lease's end and the registration, so no Attach can fall between
+            // them and go unheard.
+            const std::lock_guard<std::mutex> lock(m_mutex);
+            (void)EndLeaseLocked(holder, &releases, &hooks);
+            Bool registered = false;
+            for (SuspendedHolder& entry : m_suspended) {
+                if (entry.holder != holder) continue;
+                entry.onAttached = onAttached;
+                registered = true;
+            }
+            if (!registered) m_suspended.push_back(SuspendedHolder{holder, onAttached});
+            // A window that is already up (a Detach that raced an Attach) is the one to resume on.
+            if (m_window != nullptr && onAttached != nullptr) onAttached(holder);
+        }
+        m_cv.notify_all();
+        ReleaseAfterLease(hooks, releases);
+    }
+
+    void ServerDisplay::CancelResume(void* holder) {
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        m_suspended.erase(std::remove_if(m_suspended.begin(), m_suspended.end(),
+                                         [holder](const SuspendedHolder& entry) { return entry.holder == holder; }),
+                          m_suspended.end());
+    }
+
+    Bool ServerDisplay::WindowExtent(void* holder, void** window, Uint32* width, Uint32* height) const {
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        if (holder == nullptr || m_leaseHolder != holder || m_window == nullptr) return false;
+        if (window != nullptr) *window = m_window;
+        if (width != nullptr) *width = m_width;
+        if (height != nullptr) *height = m_height;
+        return true;
+    }
+
+    Uint32 ServerDisplay::SuspendedHolders() const {
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        return static_cast<Uint32>(m_suspended.size());
     }
 
     void ServerDisplay::Interrupt() {
@@ -299,6 +416,11 @@ namespace MobileGL::MG_Remote::Server {
     Bool ServerDisplay::Leased() const {
         const std::lock_guard<std::mutex> lock(m_mutex);
         return m_leaseHolder != nullptr;
+    }
+
+    Bool ServerDisplay::LeaseEnding() const {
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        return m_leaseHolder != nullptr && m_leaseEnding;
     }
 
     Uint64 ServerDisplay::Generation() const {

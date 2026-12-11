@@ -11,7 +11,7 @@
 
 #if MOBILEGL_BUILD_DISAGGREGATED
 #include <Config.h>
-#include <MG_Backend/MGPipe/PipeInputs.h>  // D1c: MGPipeServerArm()
+#include <MG_Backend/MGPipe/PipeInputs.h> // D1c: MGPipeServerArm()
 #include <MG_Pipe/PipeApply.h>
 #include <MG_Remote/Server/ServerLoop.h>
 #include <MG_Util/Debug/Log.h>
@@ -21,12 +21,6 @@
 
 namespace MobileGL::MG_Pipe {
 #if MOBILEGL_BUILD_DISAGGREGATED
-    Bool MGPipeApplierIsUnbarrieredApply() {
-        if (MG_Config::Transport == MG_Config::TransportMode::Monolith) return false;
-        if (!MG_Remote::Server::ServerLoop::OnApplyThread()) return false;
-        return !MGPipeApplierCurrentRecordIsBarriered();
-    }
-
     void MGPipeRefuseAllocatorFromApplyThread(const char* entry) {
         if (MG_Config::Transport == MG_Config::TransportMode::Monolith) return;
         // D10: OR'd with the PROCESS-ROLE fact, not replaced by it. OnApplyThread() answers
@@ -46,25 +40,6 @@ namespace MobileGL::MG_Pipe {
                 "its side of a real split. No scope or backend exempts a barriered record "
                 "(barriered=%d)",
                 entry, MGPipeApplierCurrentRecordIsBarriered() ? 1 : 0);
-        std::abort();
-    }
-
-    // P5f (fr): all frontend-identity registry surfaces are monolith glue, including
-    // the ones that do not touch the allocator. Neither a wait nor a named scope can
-    // make a frontend SharedPtr exist in a separate server process.
-    void MGPipeRefuseFrontendKeyedRegistryFromApplyThread(const char* entry) {
-        if (MG_Config::Transport == MG_Config::TransportMode::Monolith) return;
-        // D10: OR'd with the PROCESS-ROLE fact, not replaced by it. OnApplyThread() answers
-        // about the INPROC applier thread and is the only fact a ServerLoop fixture with no
-        // client session has; MGPipeServerArm() adds the spawn case, where EVERY thread is a
-        // server thread. Replacing the first with the second disarmed the refusal in every unit
-        // test that drives the apply thread directly - measured, 14 RemoteGuards cases went
-        // green-by-omission before this was put back as a disjunction.
-        if (!MG_Remote::Server::ServerLoop::OnApplyThread() && !MG_Pipe::MGPipeServerArm()) return;
-        MGLOG_F("MGPipe: Fatal{RoleViolation, \"MGPipeSlots\"} - the apply thread reached "
-                "BackendSlotTable::%s. Frontend-identity registry operations are monolith-only, "
-                "including barriered records; resolve the twin from the record's handle instead",
-                entry);
         std::abort();
     }
 
@@ -95,8 +70,7 @@ namespace MobileGL::MG_Pipe {
         return m_kinds[index < kKindCount ? index : 0];
     }
 
-    MGPipeSlotAllocator::SlotState* MGPipeSlotAllocator::EntryOf(KindState& state, MGPipeKind kind,
-                                                                 Uint32 slot) {
+    MGPipeSlotAllocator::SlotState* MGPipeSlotAllocator::EntryOf(KindState& state, MGPipeKind kind, Uint32 slot) {
         if (kind == MGPipeKind::ShaderCso && MGPipeIsCompositeShaderSlot(slot)) {
             const SizeT index = slot - kMGPipeShaderCsoCompositeSlotBase;
             if (index >= state.BandSlots.size()) return nullptr;
@@ -106,8 +80,8 @@ namespace MobileGL::MG_Pipe {
         return &state.Slots[slot];
     }
 
-    const MGPipeSlotAllocator::SlotState*
-    MGPipeSlotAllocator::EntryOf(const KindState& state, MGPipeKind kind, Uint32 slot) {
+    const MGPipeSlotAllocator::SlotState* MGPipeSlotAllocator::EntryOf(const KindState& state, MGPipeKind kind,
+                                                                       Uint32 slot) {
         return EntryOf(const_cast<KindState&>(state), kind, slot);
     }
 
@@ -131,8 +105,7 @@ namespace MobileGL::MG_Pipe {
 
         if (!reused) {
             slot = static_cast<Uint32>(state.Slots.size());
-            MOBILEGL_ASSERT(SlotIsAllocatable(kind, slot),
-                            "MGPipe slot space of kind %u is exhausted at slot %u",
+            MOBILEGL_ASSERT(SlotIsAllocatable(kind, slot), "MGPipe slot space of kind %u is exhausted at slot %u",
                             static_cast<Uint32>(kind), slot);
             if (!SlotIsAllocatable(kind, slot)) return kMGPipeNullHandle;
             state.Slots.emplace_back();
@@ -231,11 +204,45 @@ namespace MobileGL::MG_Pipe {
 #endif
         if (lifetimeId == 0) return kMGPipeNullHandle;
         const KindState& state = StateOf(kind);
+        // The direct-mapped front (SlotAllocator.h): a hit is only believed when the slot it
+        // names is live AND still owned by this very lifetime id.
+        auto& recent = state.Recent[lifetimeId % KindState::kRecentEntries];
+        if (recent.LifetimeId == lifetimeId) {
+            const SlotState* entry = EntryOf(state, kind, recent.Slot);
+            if (entry != nullptr && entry->Live && entry->LifetimeId == lifetimeId)
+                return MGPipeHandle{recent.Slot, entry->Gen};
+        }
         const auto it = state.ByLifetimeId.find(lifetimeId);
         if (it == state.ByLifetimeId.end()) return kMGPipeNullHandle;
         const SlotState* entry = EntryOf(state, kind, it->second);
         if (entry == nullptr || !entry->Live) return kMGPipeNullHandle;
+        recent.LifetimeId = lifetimeId;
+        recent.Slot = it->second;
         return MGPipeHandle{it->second, entry->Gen};
+    }
+
+    MGPipeHandle MGPipeSlotAllocator::FindByLifetimeIdHinted(MGPipeKind kind, Uint64 lifetimeId, Uint64& hint) const {
+        if (hint != 0 && lifetimeId != 0) {
+#if MOBILEGL_BUILD_DISAGGREGATED
+            MGPipeRefuseAllocatorFromApplyThread("FindByLifetimeIdHinted");
+#endif
+            const Uint32 slot = static_cast<Uint32>(hint);
+            const Uint32 gen = static_cast<Uint32>(hint >> 32);
+            const SlotState* entry = EntryOf(StateOf(kind), kind, slot);
+            if (entry != nullptr && entry->Live && entry->Gen == gen && entry->LifetimeId == lifetimeId)
+                return MGPipeHandle{slot, gen};
+        }
+        const MGPipeHandle found = FindByLifetimeId(kind, lifetimeId);
+        hint = MGPipeHandleIsNull(found) ? 0 : MGPipePackHandleHint(found);
+        return found;
+    }
+
+    MGPipeHandle MGPipeSlotAllocator::AcquireHinted(MGPipeKind kind, Uint64 lifetimeId, Uint64& hint) {
+        const MGPipeHandle existing = FindByLifetimeIdHinted(kind, lifetimeId, hint);
+        if (!MGPipeHandleIsNull(existing)) return existing;
+        const MGPipeHandle minted = Acquire(kind, lifetimeId);
+        hint = MGPipeHandleIsNull(minted) ? 0 : MGPipePackHandleHint(minted);
+        return minted;
     }
 
     MGPipeHandle MGPipeSlotAllocator::Acquire(MGPipeKind kind, Uint64 lifetimeId) {
@@ -307,7 +314,9 @@ namespace MobileGL::MG_Pipe {
         return static_cast<Uint32>(kMGPipeShaderCsoCompositeSlotBase + state.BandSlots.size());
     }
 
-    Uint32 MGPipeSlotAllocator::LiveCount(MGPipeKind kind) const { return StateOf(kind).LiveCount; }
+    Uint32 MGPipeSlotAllocator::LiveCount(MGPipeKind kind) const {
+        return StateOf(kind).LiveCount;
+    }
 
     Uint32 MGPipeSlotAllocator::CompositeLiveCount() const {
         return StateOf(MGPipeKind::ShaderCso).BandLiveCount;
@@ -323,12 +332,14 @@ namespace MobileGL::MG_Pipe {
     }
 
     void MGPipeSlotAllocator::Reset() {
+        ++m_resetEpoch;
         for (KindState& state : m_kinds) {
             state.Slots.clear();
             state.FreeList.clear();
             state.BandSlots.clear();
             state.BandFreeList.clear();
             state.ByLifetimeId.clear();
+            state.Recent.fill({});
             state.LiveCount = 0;
             state.BandLiveCount = 0;
         }

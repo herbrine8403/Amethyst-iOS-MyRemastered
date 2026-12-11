@@ -1,7 +1,26 @@
+// MobileGL - MobileGL/MG_Remote/Client/QueryEmit.inc
+// Copyright (c) 2025-2026 MobileGL-Dev
+// Licensed under the GNU Lesser General Public License v3.0:
+//   https://www.gnu.org/licenses/gpl-3.0.txt
+//   https://www.gnu.org/licenses/lgpl-3.0.txt
+// SPDX-License-Identifier: LGPL-3.0-only
+// End of Source File Header
+
 // Opaque local proxies carry only {slot, generation, target} across the wire.
-        struct RemoteQueryProxy { MG_Pipe::MGPQueryDesc Desc{}; };
+        // Epoch: the session the query was created on. A query of an ENDED session (a recovered
+        // device loss) names nothing on the current server: it answers "no result yet", and its
+        // end and delete put nothing on the wire.
+        struct RemoteQueryProxy {
+            MG_Pipe::MGPQueryDesc Desc{};
+            Uint64 Epoch = MG_State::CurrentWireEpoch();
+        };
         std::mutex g_queryProxyMutex;
         UnorderedMap<MG_Backend::BackendQueryHandle, UniquePtr<RemoteQueryProxy>> g_queryProxies;
+
+        Bool QueryFromEndedSession(MG_Backend::BackendQueryHandle handle) {
+            const auto found = g_queryProxies.find(handle);
+            return found != g_queryProxies.end() && found->second->Epoch != MG_State::CurrentWireEpoch();
+        }
 
         const MG_Pipe::MGPQueryDesc& QueryDesc(MG_Backend::BackendQueryHandle handle) {
             const auto found = g_queryProxies.find(handle);
@@ -16,6 +35,18 @@
             Int32 status = Wire::ReplySink::kStatusError;
             Uint64 returned = 0;
             session.EmitAndWait(op, request, size, nullptr, 0, &result, sizeof(result), &status, &returned);
+            // A declined reply is an answer, as in ReadFenceReply: the server declines these rows
+            // when it cannot answer, and the client reports a verb that did not happen (device
+            // lost, teardown) as declined. The zeroed result is each row's "no answer yet" value:
+            // QueryAvailable false, QueryResult Produced = 0 (the caller returns false, *value
+            // untouched), QueryTimestamp 0. An error or a short OK reply stays fatal.
+            if (status == Wire::ReplySink::kStatusDeclined) {
+                MGLOG_E_ONCE("MG_Remote client: the peer DECLINED a %s reply - the verb did not "
+                             "happen (a lost device, or a teardown); answering the row's "
+                             "'no answer yet' value",
+                             Wire::WireOpName(op));
+                return result;
+            }
             if (status != Wire::ReplySink::kStatusOk || returned != sizeof(result))
                 Wire::WireProtocolFatal("Query.reply", "missing or malformed backend query reply");
             return result;
@@ -45,6 +76,7 @@
         void EmitEndQuery(MG_Backend::BackendQueryHandle handle) {
             auto& session = RequireSession("QueryEnd");
             const std::lock_guard<std::mutex> lock(g_queryProxyMutex);
+            if (QueryFromEndedSession(handle)) return;
             const auto& desc = QueryDesc(handle);
             BeforeReadOnlyVerb();
             session.EmitAndWait(MG_Pipe::MGPWireOp::QueryEnd, &desc, sizeof(desc), nullptr, 0, nullptr, 0, nullptr);
@@ -52,6 +84,7 @@
         Bool EmitIsQueryResultAvailable(MG_Backend::BackendQueryHandle handle) {
             auto& session = RequireSession("IsQueryResultAvailable");
             const std::lock_guard<std::mutex> lock(g_queryProxyMutex);
+            if (QueryFromEndedSession(handle)) return false;
             const MG_Pipe::MGPHandleOnly request{QueryDesc(handle).Query, static_cast<Uint32>(MG_Pipe::MGPipeKind::Query), 0};
             const auto result = ReadQueryReply<Uint32>(session, MG_Pipe::MGPWireOp::QueryAvailable, &request, sizeof(request));
             if (result > 1) Wire::WireProtocolFatal("QueryAvailable.reply", "availability is not boolean");
@@ -60,6 +93,7 @@
         Bool EmitGetQueryResult64(MG_Backend::BackendQueryHandle handle, Bool wait, Uint64* value) {
             auto& session = RequireSession("GetQueryResult64");
             const std::lock_guard<std::mutex> lock(g_queryProxyMutex);
+            if (QueryFromEndedSession(handle)) return false;
             MG_Pipe::MGPQueryResultRequest request{};
             request.Query = QueryDesc(handle).Query;
             request.Wait = wait ? 1 : 0;
@@ -74,7 +108,7 @@
         void EmitDeleteBackendQuery(MG_Backend::BackendQueryHandle handle) {
             const std::lock_guard<std::mutex> lock(g_queryProxyMutex);
             const auto query = QueryDesc(handle).Query;
-            if (auto* session = ClientSession::Active(); session && session->Started()) {
+            if (auto* session = ClientSession::Active(); session && session->Started() && !QueryFromEndedSession(handle)) {
                 const MG_Pipe::MGPHandleOnly request{query, static_cast<Uint32>(MG_Pipe::MGPipeKind::Query), 0};
                 session->EmitAndWait(MG_Pipe::MGPWireOp::QueryDestroy, &request, sizeof(request),
                                      nullptr, 0, nullptr, 0, nullptr);
@@ -87,18 +121,4 @@
             BeforeReadOnlyVerb();
             const MG_Pipe::MGPTimestampRequest request{};
             return ReadQueryReply<Int64>(session, MG_Pipe::MGPWireOp::QueryTimestamp, &request, sizeof(request));
-        }
-
-        void EmitDeleteTransformFeedback(GLuint name) {
-            auto& session = RequireSession("DeleteTransformFeedback");
-            BeforeReadOnlyVerb();
-            const auto& context = *MG_State::pGLContext;
-            const MG_Pipe::MGPStreamOutputBind object{name, 0, context.GetTransformFeedbackLifetimeId(name)};
-            session.EmitAndWait(MG_Pipe::MGPWireOp::DeleteStreamOutput, &object, sizeof(object),
-                                nullptr, 0, nullptr, 0, nullptr);
-            if (context.GetBoundTransformFeedbackName() == name) {
-                const MG_Pipe::MGPStreamOutputBind fallback{0, 0, context.GetTransformFeedbackLifetimeId(0)};
-                session.EmitAndWait(MG_Pipe::MGPWireOp::BindStreamOutput, &fallback, sizeof(fallback),
-                                    nullptr, 0, nullptr, 0, nullptr);
-            }
         }

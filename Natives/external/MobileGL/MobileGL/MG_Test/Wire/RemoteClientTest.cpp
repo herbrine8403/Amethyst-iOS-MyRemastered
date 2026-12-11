@@ -6,20 +6,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 // End of Source File Header
 
-// P5 package c1's suite: the 71-slot emit table, the caps mirror and R-8's liveness gates.
-// The helper cases below are supplemented by RemoteClientControls.inc: installed producers
-// over a live session, with adversarial peer replies and a repeated-make-current control.
-//
-// IT LINKS gtest RATHER THAN gtest_main AND CARRIES ITS OWN main(), for PipeWireCodecTest's and
-// PipeInputsTest's reason: the Fatal arms report through MGLOG_F + std::abort, and MGLOG_F
-// writes to STDOUT and to a named file, NEVER to stderr - so EXPECT_DEATH's stderr regex could
-// only ever match the empty string. A case that drives one FORKS and reads the Fatal line back
-// out of a log file this process names before anything logs. That is what makes each control
-// assert ITS OWN failure string (R-16) instead of asserting that something, somewhere, died.
+// Unit coverage for the emit table and capability gates. RemoteClientControls.inc exercises
+// installed producers over a live session.
+// Forked controls read the diagnostic from a named log because the logger can omit stderr.
 
 #include <gtest/gtest.h>
 #include <MG_Util/Debug/Log.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -36,11 +30,17 @@
 #include <MG_Remote/CapsCodec.h>
 #include <MG_Remote/Client/CapsMirror.h>
 #include <MG_Remote/Transport/ReplySlot.h>
+#include <MG_Remote/Transport/LinkMetrics.h>
+// P12: StreamLink::kRetainedAnswersMax, the store capacity RemoteClientControls' window-ceiling
+// case reads instead of restating it.
+#include <MG_Remote/Transport/StreamLink.h>
 #include <MG_Pipe/PipeRoute.h>
 #include <MG_Remote/Client/EmitTables.h>
 #include <MG_Remote/Client/WireTables.h>
 #include <MG_Remote/Client/ClientSession.h>
-#include <MG_Remote/Client/PersistentMapTracker.h>
+#include <MG_Remote/Client/GpuWritePending.h>
+#include <MG_State/GLState/BufferState/BufferObject.h>
+#include <MG_State/GLState/BufferState/PersistentMapTracker.h>
 #include <MG_Remote/Client/BackendObject_Remote.h>
 #include <MG_Remote/Server/ServerLoop.h>
 #include <MG_Remote/Server/ServerSession.h>
@@ -52,11 +52,15 @@
 #include <MG_Backend/MGPipe/PipeInputs.h>
 #include <MG_Backend/DirectGLES/Managers.h>
 #include <MG_Impl/Pipe/PipeFill.h>
+// P12: MGPipeTextureEmitterInstance(), so a control case can name the handle of an object it
+// created and read the publication latch the converted rows read.
+#include <MG_Impl/Pipe/TextureEmit.h>
 #include <Init.h>
 #include <MG_Impl/EGLImpl/EGLImpl.h>
 #include <MG_Impl/GLImpl/Framebuffer/GL_Framebuffer.h>
 #include <MG_Impl/GLImpl/Drawing/GL_Drawing.h>
 #include <MG_Impl/GLImpl/RenderState/GL_RenderState.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -184,13 +188,13 @@ namespace {
 // The emit table: the partition, and that no slot is null
 // =====================================================================================
 
-TEST(RemoteEmitTable, TheThreeClassesPartitionAllSeventyOneSlots) {
-    // P5 baseline five + f1 eleven + i1 seven + t2 six emitted slots.
+TEST(RemoteEmitTable, TheThreeClassesPartitionEverySlot) {
+    // P5 baseline five + f1 thirteen + i1 seven + t2 six emitted slots, ... and since P10 B the
+    // swap interval: class C is EMPTY, every slot but the two local answers reaches the server.
     EXPECT_EQ(LocallyAnsweredSlotCount(), 2u);
-    EXPECT_EQ(ImplementedVerbCount(), 68u);
-    EXPECT_EQ(UnmigratedSlotCount(), 1u);
-    EXPECT_EQ(LocallyAnsweredSlotCount() + ImplementedVerbCount() + UnmigratedSlotCount(),
-              kRemoteEmitSlotCount);
+    EXPECT_EQ(ImplementedVerbCount(), 71u);
+    EXPECT_EQ(UnmigratedSlotCount(), 0u);
+    EXPECT_EQ(LocallyAnsweredSlotCount() + ImplementedVerbCount() + UnmigratedSlotCount(), kRemoteEmitSlotCount);
 }
 
 TEST(RemoteEmitTable, TheSixXfbAndPatchSlotsAreNonNullAndDistinct) {
@@ -253,13 +257,11 @@ TEST(RemoteEmitTable, EachXfbAndPatchSlotIsClassBAndDemandsASessionByItsOwnName)
     for (const Slot& slot : kSlots) {
         const ChildResult r = RunInChild([&slot] { slot.Call(); });
         ASSERT_TRUE(DiedOfAbort(r)) << slot.Name << ": " << DescribeStatus(r) << "\n" << r.Log;
-        EXPECT_NE(r.Log.find(std::string("Fatal{NoClientSession, \"") + slot.Name + "\"}"),
-                  std::string::npos)
+        EXPECT_NE(r.Log.find(std::string("Fatal{NoClientSession, \"") + slot.Name + "\"}"), std::string::npos)
             << slot.Name << " did not reach the class-B emitter's session demand:\n"
             << r.Log;
-        EXPECT_EQ(r.Log.find("Fatal{UnmigratedVerb"), std::string::npos)
-            << slot.Name << " is still class C:\n"
-            << r.Log;
+        EXPECT_EQ(r.Log.find("Fatal{UnmigratedVerb"), std::string::npos) << slot.Name << " is still class C:\n"
+                                                                         << r.Log;
     }
 }
 
@@ -276,8 +278,7 @@ TEST(RemoteEmitTable, DeleteTransformFeedbackHasNoRowAndStillAbortsByItsOwnName)
     // failed.
     const ChildResult r = RunInChild([] { RemoteEmitTable().GL.DeleteTransformFeedback(7); });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
-    EXPECT_NE(r.Log.find("Fatal{NoClientSession, \"DeleteTransformFeedback\"}"), std::string::npos)
-        << r.Log;
+    EXPECT_NE(r.Log.find("Fatal{NoClientSession, \"DeleteTransformFeedback\"}"), std::string::npos) << r.Log;
     EXPECT_EQ(r.Log.find("Fatal{UnmigratedVerb"), std::string::npos) << r.Log;
 }
 #endif // MGTEST_HAVE_FORK
@@ -293,7 +294,7 @@ TEST(RemoteEmitTable, NoSlotIsNull) {
     const MG_Backend::GlobalBackendFunctionsTable& table = RemoteEmitTable();
     const void* const* cells = reinterpret_cast<const void* const*>(&table);
     const SizeT cellCount = sizeof(table) / sizeof(void*);
-    // The struct is 71 function pointers plus ONE cell holding the packed Bool
+    // The struct is 73 function pointers plus ONE cell holding the packed Bool
     // PrefersCpuXfbPrimitiveAccounting and its padding (EmitTables.cpp static_asserts exactly
     // that shape). That Bool is legitimately zero when the server did not publish
     // kCapCpuXfbPrimitiveAccounting, so at most one cell may read null - and this is stated as
@@ -302,10 +303,9 @@ TEST(RemoteEmitTable, NoSlotIsNull) {
     for (SizeT i = 0; i < cellCount; ++i) {
         if (cells[i] == nullptr) ++nullCells;
     }
-    EXPECT_LE(nullCells, 1u)
-        << "a slot in the remote emit table is null (" << nullCells << " null cells out of "
-        << cellCount
-        << "). R-4 forbids it: 91 MG_Impl sites call through this table with no null check at all";
+    EXPECT_LE(nullCells, 1u) << "a slot in the remote emit table is null (" << nullCells << " null cells out of "
+                             << cellCount
+                             << "). R-4 forbids it: 91 MG_Impl sites call through this table with no null check at all";
 }
 
 TEST(RemoteEmitTable, TheFiveEmittersAreTheOnesTheCensusMeasured) {
@@ -320,45 +320,44 @@ TEST(RemoteEmitTable, TheFiveEmittersAreTheOnesTheCensusMeasured) {
     // And the two R-15 answers them locally, so they are not the same pointer as any Fatal one.
     EXPECT_NE(table.GL.GetIntegeri_v, nullptr);
     EXPECT_NE(table.GL.IsTimerQuerySupported, nullptr);
-    EXPECT_NE(reinterpret_cast<const void*>(table.GL.DrawArrays),
-              reinterpret_cast<const void*>(table.GL.DrawElements))
+    EXPECT_NE(reinterpret_cast<const void*>(table.GL.DrawArrays), reinterpret_cast<const void*>(table.GL.DrawElements))
         << "DrawArrays is class B and DrawElements is class C; they cannot share a thunk";
 }
 
 #if MGTEST_HAVE_FORK
-TEST(RemoteEmitTable, AnUnmigratedSlotAbortsAndNamesItself) {
+TEST(RemoteEmitTable, AnUnmigratedShapeRefusalAbortsAndNamesItself) {
     // THE DEATH TEST ON THE UnmigratedVerbFatal ARM. It asserts the exact wording, not merely
     // that the child died: a control that trips on any abort is satisfied by the wrong abort,
     // which is one of the three shapes R-16 was written after.
-    // GetTexImage is the wave-3 tail (CONTRACT-P5B.md §7): no P5b package flips it, so this
-    // case keeps its subject across the four P5b landings. (It was DrawElements until d1 made
-    // that a class-B emitter.)
-    const ChildResult r = RunInChild([] { RemoteEmitTable().SetSwapInterval(1); });
+    // NO SLOT IS CLASS C ANY MORE: P10 B retired SetSwapInterval, the last one and this case's
+    // subject until then. The funnel is still the named refusal of a class-B emitter's
+    // unrepresentable SHAPE (RefuseDrawByName, EmitF1Clear's default arm), and every refusal
+    // left on it is spelled "<slot>+<QUALIFIER>" - so that is what is driven here, through the
+    // funnel itself, because every emitter that reaches it needs a session and a context first.
+    const ChildResult r = RunInChild([] { UnmigratedVerbFatal("MultiDrawElementsBaseVertex+CLIENT_INDICES"); });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
-    EXPECT_NE(r.Log.find("Fatal{UnmigratedVerb, \"SetSwapInterval\"}"), std::string::npos) << r.Log;
+    EXPECT_NE(r.Log.find("Fatal{UnmigratedVerb, \"MultiDrawElementsBaseVertex+CLIENT_INDICES\"}"), std::string::npos)
+        << r.Log;
 }
 
-TEST(RemoteEmitTable, EachUnmigratedSlotNamesItsOwnSlot) {
+TEST(RemoteEmitTable, EachUnmigratedShapeRefusalNamesItsOwnShape) {
     // The half the case above cannot state on its own: that the name in the message is the
-    // slot's and not a constant. Two different slots, two different names - both from the
-    // wave-3 tail, for the reason the case above gives.
-    const ChildResult r = RunInChild([] { RemoteEmitTable().SetSwapInterval(1); });
+    // caller's and not a constant. Two different shapes, two different names.
+    const ChildResult r = RunInChild([] { UnmigratedVerbFatal("DrawArraysIndirect+CLIENT_COMMANDS"); });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
-    EXPECT_NE(r.Log.find("Fatal{UnmigratedVerb, \"SetSwapInterval\"}"), std::string::npos) << r.Log;
-    EXPECT_EQ(r.Log.find("GetTexImage"), std::string::npos)
-        << "the Fatal message names a slot other than the one that was called:\n"
+    EXPECT_NE(r.Log.find("Fatal{UnmigratedVerb, \"DrawArraysIndirect+CLIENT_COMMANDS\"}"), std::string::npos) << r.Log;
+    EXPECT_EQ(r.Log.find("MultiDrawElementsBaseVertex"), std::string::npos)
+        << "the Fatal message names a shape other than the one that was refused:\n"
         << r.Log;
 }
 
 // P5b d1: a class-B draw slot with no session aborts Fatal{NoClientSession, "<slot>"} - the
 // class-B shape - and NOT Fatal{UnmigratedVerb}: that is what distinguishes a flipped slot from
-// the stub it replaced, by behaviour rather than by pointer. Red once by: moving DrawElements
+// the stub it replaced, by behavior rather than by pointer. Red once by: moving DrawElements
 // back into MGR_UNMIGRATED_D1_SLOTS - the log then reads UnmigratedVerb.
 TEST(RemoteEmitTable, AFlippedDrawSlotDemandsASessionRatherThanNamingItselfUnmigrated) {
-    const ChildResult r = RunInChild([] {
-        RemoteEmitTable().GL.DrawElements(0x0004 /*GL_TRIANGLES*/, 3, 0x1405 /*GL_UNSIGNED_INT*/,
-                                          nullptr);
-    });
+    const ChildResult r = RunInChild(
+        [] { RemoteEmitTable().GL.DrawElements(0x0004 /*GL_TRIANGLES*/, 3, 0x1405 /*GL_UNSIGNED_INT*/, nullptr); });
     ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
     EXPECT_NE(r.Log.find("Fatal{NoClientSession, \"DrawElements\"}"), std::string::npos) << r.Log;
     EXPECT_EQ(r.Log.find("Fatal{UnmigratedVerb"), std::string::npos)
@@ -366,29 +365,34 @@ TEST(RemoteEmitTable, AFlippedDrawSlotDemandsASessionRatherThanNamingItselfUnmig
         << r.Log;
 }
 
-TEST(RemoteEmitTable, SetSwapIntervalIsClassCAndSaysSo) {
+TEST(RemoteEmitTable, SetSwapIntervalIsTheServerForwarderAndNotAFatal) {
     // The slot the verb census found by NOT mirroring GLImpl: SetSwapInterval has zero MG_Impl
-    // call sites and is reached only through the EGL path, so a table built from the 89 GLImpl
-    // sites would have left it null.
+    // call sites and is reached only through the EGL path (BackendObject::SetEGLSwapInterval),
+    // so a table built from the 89 GLImpl sites would have left it null. It was the last class-C
+    // slot; since P10 B it IS the control-frame forwarder the old BackendObject_Remote override
+    // called. With no apply loop in this child the forwarder answers NOT_INITIALIZED and returns
+    // (ServerLoop.cpp, PostSurfaceControlFrameWithCallerLock), so the child EXITS - the P5 stub
+    // died Fatal{UnmigratedVerb, "SetSwapInterval"} right here. That the frame then reaches a
+    // running server is ServerLoopTest's TheEmitTableSwapIntervalSlotCrossesAsOneDispatchedFrame.
+    EXPECT_EQ(reinterpret_cast<const void*>(RemoteEmitTable().SetSwapInterval),
+              reinterpret_cast<const void*>(&MobileGL::MG_Remote::Server::ServerSetEGLSwapInterval));
     const ChildResult r = RunInChild([] { RemoteEmitTable().SetSwapInterval(1); });
-    ASSERT_TRUE(DiedOfAbort(r)) << DescribeStatus(r) << "\n" << r.Log;
-    EXPECT_NE(r.Log.find("Fatal{UnmigratedVerb, \"SetSwapInterval\"}"), std::string::npos) << r.Log;
+    ASSERT_TRUE(WIFEXITED(r.Status) && WEXITSTATUS(r.Status) == 0) << DescribeStatus(r) << "\n" << r.Log;
+    EXPECT_EQ(r.Log.find("Fatal{UnmigratedVerb"), std::string::npos) << r.Log;
 }
 
 #endif // MGTEST_HAVE_FORK
 
-// ---- P5b package i1 (MG_Remote/CONTRACT-P5B.md §2 i1) -------------------------------------
+// ---- P5b package i1 (§2 i1) -------------------------------------
 
 TEST(RemoteEmitTable, TheSevenI1SlotsAreClassBAndAreNotTheFatalThunk) {
     // The census's five measured slots plus the two companions that share their rows. Named
     // rather than counted, so a table that flipped a DIFFERENT seven is red here and not only
-    // in the arithmetic. The comparison is against a slot that is still class C: a flipped slot
-    // and an unflipped one cannot be the same pointer, which is what a forgotten class-B
-    // assignment would look like (class C is assigned FIRST in BuildRemoteEmitTable precisely so
-    // that the mistake is loud rather than null).
+    // in the arithmetic. This case used to compare each slot against a slot that was still
+    // class C; since P10 B there is none left to compare against, so the class is decided
+    // behaviorally by EachI1SlotReachesRequireSessionUnderItsOwnName below and this case keeps
+    // the pointer facts that need no fork.
     const MG_Backend::GlobalBackendFunctionsTable& table = RemoteEmitTable();
-    const void* fatal = reinterpret_cast<const void*>(table.SetSwapInterval);
-    ASSERT_NE(fatal, nullptr);
     const void* const i1[] = {
         reinterpret_cast<const void*>(table.GL.BindImageTexture),
         reinterpret_cast<const void*>(table.GL.DispatchCompute),
@@ -398,15 +402,11 @@ TEST(RemoteEmitTable, TheSevenI1SlotsAreClassBAndAreNotTheFatalThunk) {
         reinterpret_cast<const void*>(table.GL.CopyImageSubData),
         reinterpret_cast<const void*>(table.GL.ShaderStorageBlockBinding),
     };
-    static const char* const kNames[] = {"BindImageTexture",      "DispatchCompute",
-                                         "DispatchComputeIndirect", "MemoryBarrier",
-                                         "MemoryBarrierByRegion", "CopyImageSubData",
-                                         "ShaderStorageBlockBinding"};
+    static const char* const kNames[] = {
+        "BindImageTexture",      "DispatchCompute",  "DispatchComputeIndirect",  "MemoryBarrier",
+        "MemoryBarrierByRegion", "CopyImageSubData", "ShaderStorageBlockBinding"};
     for (SizeT i = 0; i < sizeof(i1) / sizeof(i1[0]); ++i) {
         EXPECT_NE(i1[i], nullptr) << kNames[i] << " is null";
-        EXPECT_NE(i1[i], fatal) << kNames[i]
-                                << " still points at an UnmigratedVerbFatal thunk; i1 flipped it "
-                                   "to class B";
     }
     // The two barrier slots and the two dispatch slots share a WIRE ROW but not an emitter: the
     // discriminant (ByRegion / IsIndirect) is set by the emitter, so one thunk for both would
@@ -428,7 +428,7 @@ TEST(RemoteEmitTable, AClassBSlotWithNoSessionAbortsRatherThanFallingThrough) {
 }
 
 TEST(RemoteEmitTable, EachI1SlotReachesRequireSessionUnderItsOwnName) {
-    // The behavioural half: an i1 slot is class B, so with no ClientSession it reaches
+    // The behavioral half: an i1 slot is class B, so with no ClientSession it reaches
     // RequireSession and aborts Fatal{NoClientSession, "<slot>"} - NOT Fatal{UnmigratedVerb}
     // (which would mean the flip never happened) and NOT quietly (which is the split lane
     // running monolith and going green, R-4). The name in the message is the slot's own, which
@@ -439,39 +439,31 @@ TEST(RemoteEmitTable, EachI1SlotReachesRequireSessionUnderItsOwnName) {
     // MemoryBarrier arm below then finds Fatal{UnmigratedVerb, "MemoryBarrier"} instead.
     const ChildResult barrier = RunInChild([] { RemoteEmitTable().GL.MemoryBarrier(0x2000); });
     ASSERT_TRUE(DiedOfAbort(barrier)) << DescribeStatus(barrier) << "\n" << barrier.Log;
-    EXPECT_NE(barrier.Log.find("Fatal{NoClientSession, \"MemoryBarrier\"}"), std::string::npos)
-        << barrier.Log;
+    EXPECT_NE(barrier.Log.find("Fatal{NoClientSession, \"MemoryBarrier\"}"), std::string::npos) << barrier.Log;
     EXPECT_EQ(barrier.Log.find("Fatal{UnmigratedVerb"), std::string::npos)
         << "MemoryBarrier is class B from P5b i1 on:\n"
         << barrier.Log;
 
     const ChildResult dispatch = RunInChild([] { RemoteEmitTable().GL.DispatchCompute(1, 1, 1); });
     ASSERT_TRUE(DiedOfAbort(dispatch)) << DescribeStatus(dispatch) << "\n" << dispatch.Log;
-    EXPECT_NE(dispatch.Log.find("Fatal{NoClientSession, \"DispatchCompute\"}"), std::string::npos)
-        << dispatch.Log;
+    EXPECT_NE(dispatch.Log.find("Fatal{NoClientSession, \"DispatchCompute\"}"), std::string::npos) << dispatch.Log;
 
-    const ChildResult bind = RunInChild(
-        [] { RemoteEmitTable().GL.BindImageTexture(0, 1, 0, GL_FALSE, 0, 0x88BA, 0x8058); });
+    const ChildResult bind =
+        RunInChild([] { RemoteEmitTable().GL.BindImageTexture(0, 1, 0, GL_FALSE, 0, 0x88BA, 0x8058); });
     ASSERT_TRUE(DiedOfAbort(bind)) << DescribeStatus(bind) << "\n" << bind.Log;
-    EXPECT_NE(bind.Log.find("Fatal{NoClientSession, \"BindImageTexture\"}"), std::string::npos)
-        << bind.Log;
+    EXPECT_NE(bind.Log.find("Fatal{NoClientSession, \"BindImageTexture\"}"), std::string::npos) << bind.Log;
 
-    const ChildResult ssbo = RunInChild(
-        [] { RemoteEmitTable().GL.ShaderStorageBlockBinding(1, "Blk", 2); });
+    const ChildResult ssbo = RunInChild([] { RemoteEmitTable().GL.ShaderStorageBlockBinding(1, "Blk", 2); });
     ASSERT_TRUE(DiedOfAbort(ssbo)) << DescribeStatus(ssbo) << "\n" << ssbo.Log;
-    EXPECT_NE(ssbo.Log.find("Fatal{NoClientSession, \"ShaderStorageBlockBinding\"}"),
-              std::string::npos)
-        << ssbo.Log;
+    EXPECT_NE(ssbo.Log.find("Fatal{NoClientSession, \"ShaderStorageBlockBinding\"}"), std::string::npos) << ssbo.Log;
 
     const ChildResult copy = RunInChild([] {
         const MG_Backend::CopyImageEndpoint src{};
         const MG_Backend::CopyImageEndpoint dst{};
-        RemoteEmitTable().GL.CopyImageSubData(src, 0x0DE1, 0, 0, 0, 0, dst, 0x0DE1, 0, 0, 0, 0, 1,
-                                              1, 1);
+        RemoteEmitTable().GL.CopyImageSubData(src, 0x0DE1, 0, 0, 0, 0, dst, 0x0DE1, 0, 0, 0, 0, 1, 1, 1);
     });
     ASSERT_TRUE(DiedOfAbort(copy)) << DescribeStatus(copy) << "\n" << copy.Log;
-    EXPECT_NE(copy.Log.find("Fatal{NoClientSession, \"CopyImageSubData\"}"), std::string::npos)
-        << copy.Log;
+    EXPECT_NE(copy.Log.find("Fatal{NoClientSession, \"CopyImageSubData\"}"), std::string::npos) << copy.Log;
 }
 #endif // MGTEST_HAVE_FORK
 
@@ -512,9 +504,30 @@ TEST(CapsMirrorTest, GlGetIntegervReadsTheDynamicParametersBackOutOfTheMirror) {
     EXPECT_EQ(dynamic.UniformBufferOffsetAlignment, 64u);
 }
 
+namespace {
+    // The client's compile switch, pinned for one case and put back after it: since P10 B the
+    // mirror re-derives GL_KHR_parallel_shader_compile from it on every adoption.
+    class ClientCompileSwitchScope {
+    public:
+        explicit ClientCompileSwitchScope(MG_Config::QuirkOverride mode)
+            : m_saved(MG_Config::Features.AsyncShaderCompile) {
+            MG_Config::Features.AsyncShaderCompile = mode;
+        }
+        ~ClientCompileSwitchScope() { MG_Config::Features.AsyncShaderCompile = m_saved; }
+        ClientCompileSwitchScope(const ClientCompileSwitchScope&) = delete;
+        ClientCompileSwitchScope& operator=(const ClientCompileSwitchScope&) = delete;
+
+    private:
+        MG_Config::QuirkOverride m_saved;
+    };
+} // namespace
+
 TEST(CapsMirrorTest, GlGetStringiReadsTheAdvertisedExtensionListBackOutOfTheMirror) {
     // glGetStringi(GL_EXTENSIONS) is GL_Getter.cpp:654 -> GetRendererInfo().RendererGLInfo, the
-    // same list CompileEnv.cpp:124 copies into the compile env.
+    // same list CompileEnv.cpp:124 copies into the compile env. Compilation is pinned inline
+    // here, so the one entry the client decides for itself (the case below) is not in the list
+    // and what reads back is the server's list exactly.
+    const ClientCompileSwitchScope inlineCompile(MG_Config::QuirkOverride::ForceOff);
     Snapshot s = MakeSnapshot(kMGPipeSubsystemResources, 0);
     s.Renderer.RendererGLInfo.Extensions.push_back(E_GL_ARB_timer_query);
     AdoptSnapshot(s);
@@ -522,6 +535,44 @@ TEST(CapsMirrorTest, GlGetStringiReadsTheAdvertisedExtensionListBackOutOfTheMirr
     ASSERT_EQ(extensions.size(), 1u);
     EXPECT_EQ(extensions[0], E_GL_ARB_timer_query);
     EXPECT_EQ(CapsMirrorInstance().Renderer().RendererGLInfo.TargetGLVersion.Major, 4);
+}
+
+TEST(CapsMirrorTest, TheParallelShaderCompileEntryIsTheClientsCompileSwitchNotTheServers) {
+    // P10 B (CapsMirror.cpp, ReconcileClientCompileExtensions). GL_KHR_parallel_shader_compile
+    // describes the compile pool, and under split the pool is the CLIENT's - so whatever the
+    // server's list says about it, the mirror answers this process's switch, in both directions,
+    // and leaves every other entry alone. The integration half is the Tcp arm's
+    // AsyncOff.ExtensionStringMatchesTheConfiguration, whose fixture server compiles
+    // asynchronously while the client does not. Red once by removing the reconcile call from
+    // CapsMirror::Adopt: the first two expectations below fail.
+    auto count = [](const Vector<GLExtension>& list, GLExtension e) { return std::count(list.begin(), list.end(), e); };
+    Snapshot s = MakeSnapshot(kMGPipeSubsystemResources, 0);
+    {
+        // The server compiles asynchronously and says so; this client compiles inline.
+        const ClientCompileSwitchScope inlineCompile(MG_Config::QuirkOverride::ForceOff);
+        s.Renderer.RendererGLInfo.Extensions = {E_GL_ARB_timer_query, E_GL_KHR_parallel_shader_compile};
+        AdoptSnapshot(s);
+        const auto& extensions = CapsMirrorInstance().Renderer().RendererGLInfo.Extensions;
+        EXPECT_EQ(count(extensions, E_GL_KHR_parallel_shader_compile), 0)
+            << "the server's advertisement survived a client that compiles inline";
+        EXPECT_EQ(count(extensions, E_GL_ARB_timer_query), 1);
+    }
+    {
+        // The other way round: the server does not, this client does.
+        const ClientCompileSwitchScope asyncCompile(MG_Config::QuirkOverride::ForceOn);
+        s.Renderer.RendererGLInfo.Extensions = {E_GL_ARB_timer_query};
+        AdoptSnapshot(s);
+        const auto& extensions = CapsMirrorInstance().Renderer().RendererGLInfo.Extensions;
+        EXPECT_EQ(count(extensions, E_GL_KHR_parallel_shader_compile), 1)
+            << "a client that compiles asynchronously did not advertise it";
+        EXPECT_EQ(count(extensions, E_GL_ARB_timer_query), 1);
+
+        // And a list that already agrees is not touched - no second copy of the entry.
+        s.Renderer.RendererGLInfo.Extensions = {E_GL_KHR_parallel_shader_compile, E_GL_ARB_timer_query};
+        AdoptSnapshot(s);
+        EXPECT_EQ(CapsMirrorInstance().Renderer().RendererGLInfo.Extensions,
+                  (Vector<GLExtension>{E_GL_KHR_parallel_shader_compile, E_GL_ARB_timer_query}));
+    }
 }
 
 TEST(CapsMirrorTest, ReArrivalIsTheInvalidationAndMovesTheGeneration) {
@@ -613,14 +664,12 @@ TEST(CapsMirrorTest, APlaceholderMirrorRefusesToAnswerAndNamesTheFamily) {
         ::_exit(0);
     });
     ASSERT_TRUE(DiedOfAbort(result)) << DescribeStatus(result) << "\n" << result.Log;
-    EXPECT_NE(result.Log.find("Fatal{CapsBeforeFirstSnapshot, \"TextureResources\"}"),
-              std::string::npos)
+    EXPECT_NE(result.Log.find("Fatal{CapsBeforeFirstSnapshot, \"TextureResources\"}"), std::string::npos)
         << "the refusal must name the family that asked; a death with no word is invisible to "
            "the census, to run_trace_case.cmake and to every red-once:\n"
         << result.Log;
-    EXPECT_NE(result.Log.find("0x400"), std::string::npos)
-        << "the subsystem bit belongs in the line beside its word:\n"
-        << result.Log;
+    EXPECT_NE(result.Log.find("0x400"), std::string::npos) << "the subsystem bit belongs in the line beside its word:\n"
+                                                           << result.Log;
 #else
     GTEST_SKIP() << "the Fatal arm is only observable through a fork";
 #endif
@@ -668,9 +717,8 @@ TEST(CapsMirrorTest, ThePlaceholderWaitsForASnapshotAnotherThreadIsFetching) {
         reader.join();
 
         EXPECT_TRUE(answered.load()) << "the reader never returned from ServerConsumes";
-        EXPECT_TRUE(consumes.load())
-            << "a reader that asked DURING the bring-up must get the server's real answer - "
-               "Magma publishes the resource family - rather than the placeholder's false";
+        EXPECT_TRUE(consumes.load()) << "a reader that asked DURING the bring-up must get the server's real answer - "
+                                        "Magma publishes the resource family - rather than the placeholder's false";
         EXPECT_GT(PublishedCapsGeneration(), 0u);
         ClientSessionInstance().Stop();
         MG_Remote::Server::ServerLoopInstance().Stop();
@@ -796,8 +844,9 @@ TEST(CapsMirrorTest, MagmaTransportPublishesRealBufferConsumersWithoutRunAhead) 
             EXPECT_NE(ops->Readback, nullptr);
             EXPECT_NE(ops->Destroy, nullptr);
             EXPECT_NE(ops->MapPersistent, nullptr);
-            if (ops->MapPersistent) EXPECT_EQ(ops->MapPersistent({7, 1}, 64, nullptr), nullptr)
-                << "Magma must not donate a server address as a client persistent map";
+            if (ops->MapPersistent)
+                EXPECT_EQ(ops->MapPersistent({7, 1}, 64, nullptr), nullptr)
+                    << "Magma must not donate a server address as a client persistent map";
             // P7 wave 2 package C, OQ-10 (CONTRACT-P7 §5.4): THE TABLE DECIDES THE BIT, and
             // this is the assertion that says so rather than asserting a constant. Magma
             // registers a SubDataResident arm (VkBufferManager.cpp's g_vulkanWireResourceOps),
@@ -835,8 +884,8 @@ TEST(CapsMirrorTest, TheConsumerBlockDoesNotCollideWithTheFeatureBits) {
     // The two halves of CallMask, asserted against each other rather than against a constant:
     // bits 0..8 are MGPCapBit and bits 32..47 are the consumer mask, and the whole reason R-8
     // became implementable is that they do not overlap.
-    AdoptSnapshot(MakeSnapshot(kMGPipeSubsystemResources | kMGPipeSubsystemPrograms,
-                               kCapTimerQuery | kCapOcclusionQuery));
+    AdoptSnapshot(
+        MakeSnapshot(kMGPipeSubsystemResources | kMGPipeSubsystemPrograms, kCapTimerQuery | kCapOcclusionQuery));
     EXPECT_TRUE(CapsMirrorInstance().HasCap(kCapTimerQuery));
     EXPECT_TRUE(CapsMirrorInstance().HasCap(kCapOcclusionQuery));
     EXPECT_FALSE(CapsMirrorInstance().HasCap(kCapXfbPrimitivesQuery));
@@ -846,11 +895,7 @@ TEST(CapsMirrorTest, TheConsumerBlockDoesNotCollideWithTheFeatureBits) {
 }
 
 // =====================================================================================
-// E2's emitter-drop control: the switch itself, driven through the real emitter's own counter
-// =====================================================================================
-
-// =====================================================================================
-// P5b d1: the draw family's record plan (MG_Remote/CONTRACT-P5B.md §2 d1). These drive the
+// P5b d1: the draw family's record plan (§2 d1). These drive the
 // PRODUCTION derivation the nineteen emitters call - PlanDrawInfo / PlanDrawRange /
 // PlanDrawIndirect over a RemoteDrawBindings snapshot - so the fields on the wire are pinned
 // here without a GL context (R-16: the production predicate, not a copy). The bindings' READ
@@ -943,8 +988,7 @@ TEST(RemoteDrawPlan, AClientIndexArrayPlansFromIndexZeroWithNoHandle) {
 TEST(RemoteDrawPlan, AnArraysRangeIsFirstAndCountWithNoBias) {
     RemoteDrawBindings b{};
     MGPDrawRange range{};
-    ASSERT_TRUE(PlanDrawRange(b, 0, reinterpret_cast<const void*>(static_cast<std::intptr_t>(56064)),
-                              16128, 0, range));
+    ASSERT_TRUE(PlanDrawRange(b, 0, reinterpret_cast<const void*>(static_cast<std::intptr_t>(56064)), 16128, 0, range));
     EXPECT_EQ(range.Start, 56064u);
     EXPECT_EQ(range.Count, 16128u);
     EXPECT_EQ(range.IndexBias, 0);
@@ -982,7 +1026,7 @@ TEST(RemoteDrawPlan, TheThreeIndexTypesSizeAndNothingElseDoes) {
     EXPECT_EQ(RemoteIndexSizeFor(0x1403 /*GL_UNSIGNED_SHORT*/), 2u);
     EXPECT_EQ(RemoteIndexSizeFor(0x1405 /*GL_UNSIGNED_INT*/), 4u);
     EXPECT_EQ(RemoteIndexSizeFor(0x1406 /*GL_FLOAT*/), 0u) << "not an index type: the emitter refuses "
-                                                             "\"<slot>+INDEX_TYPE\"";
+                                                              "\"<slot>+INDEX_TYPE\"";
 }
 
 TEST(RemoteEmitTable, TheNineteenDrawSlotsAreEmittersDistinctFromEveryStub) {
@@ -1019,18 +1063,6 @@ TEST(RemoteEmitTable, TheNineteenDrawSlotsAreEmittersDistinctFromEveryStub) {
         EXPECT_NE(draws[i], nullptr) << "draw slot " << i;
         EXPECT_NE(draws[i], stub) << "draw slot " << i << " is a class-C thunk";
     }
-}
-
-TEST(RemoteEmitTable, TheE2DropSwitchStartsDisarmed) {
-    // The half a unit case can state. E2's statement - "drop one Clear emission and OpenRA's
-    // SSIM falls below 0.99" - is a TRACE LANE's, because the picture is the thing it is about;
-    // what belongs here is that the control is off unless someone armed it, so a lane that
-    // forgot to disarm cannot look like a lane that was never armed.
-    EXPECT_EQ(DroppedClearEmissions(), 0u);
-    SetDropClearEmissionForNegativeControl(true);
-    SetDropClearEmissionForNegativeControl(false);
-    EXPECT_EQ(DroppedClearEmissions(), 0u)
-        << "arming and disarming the control must not, by itself, drop anything";
 }
 
 // =====================================================================================
@@ -1116,7 +1148,8 @@ TEST(RemoteReadback, TheTightRowsAreScatteredWhereThePackStateSaysAndTheGapsAreL
     // THE INPUT, not the state under test: every source byte is distinct, so a scatter that
     // wrote the right COUNT of bytes from the wrong offset cannot look correct.
     std::vector<Uint8> tight(static_cast<size_t>(kW) * kH * kBpp);
-    for (size_t i = 0; i < tight.size(); ++i) tight[i] = static_cast<Uint8>(i);
+    for (size_t i = 0; i < tight.size(); ++i)
+        tight[i] = static_cast<Uint8>(i);
 
     std::vector<Uint8> destination(512, kSentinel);
     ScatterTightReadbackIntoPackState(tight.data(), destination.data(), kW, kH, kBpp, pack);
@@ -1125,8 +1158,7 @@ TEST(RemoteReadback, TheTightRowsAreScatteredWhereThePackStateSaysAndTheGapsAreL
     const size_t first = 1 * stride + 2 * 4;
     for (size_t row = 0; row < static_cast<size_t>(kH); ++row) {
         for (size_t byte = 0; byte < static_cast<size_t>(kW) * kBpp; ++byte) {
-            EXPECT_EQ(destination[first + row * stride + byte],
-                      tight[row * static_cast<size_t>(kW) * kBpp + byte])
+            EXPECT_EQ(destination[first + row * stride + byte], tight[row * static_cast<size_t>(kW) * kBpp + byte])
                 << "row " << row << " byte " << byte << " landed somewhere else";
         }
     }
@@ -1137,9 +1169,8 @@ TEST(RemoteReadback, TheTightRowsAreScatteredWhereThePackStateSaysAndTheGapsAreL
     // here; widening the per-row copy to the stride passes both loops above and fails here.
     size_t touched = 0;
     for (size_t i = 0; i < destination.size(); ++i) {
-        const bool inWrittenRow =
-            i >= first && ((i - first) % stride) < static_cast<size_t>(kW) * kBpp &&
-            ((i - first) / stride) < static_cast<size_t>(kH);
+        const bool inWrittenRow = i >= first && ((i - first) % stride) < static_cast<size_t>(kW) * kBpp &&
+                                  ((i - first) / stride) < static_cast<size_t>(kH);
         if (!inWrittenRow) {
             EXPECT_EQ(destination[i], kSentinel)
                 << "byte " << i << " is outside the rectangle GL names and was overwritten";
@@ -1154,7 +1185,7 @@ TEST(RemoteReadback, TheTightRowsAreScatteredWhereThePackStateSaysAndTheGapsAreL
 TEST(RemoteReadback, PackSkipImagesIsIgnoredForATwoDimensionalRead) {
     // codex 6: SKIP_IMAGES (and IMAGE_HEIGHT) are image-level pack parameters and GL ignores
     // them for glReadPixels, a 2-D read - the monolith conversion path says so with
-    // honorPackImageParams=false (DirectGLES.cpp:10905). The first cut applied SKIP_IMAGES as a
+    // honorPackImageParams=false (ReadPixels, DirectGLESReadback.cpp). The first cut applied SKIP_IMAGES as a
     // whole-image offset: a 4x3 RGBA8 read with SKIP_IMAGES=1 wrote bytes 48..95 of a 96-byte
     // destination sized for one image, overrunning it. With the fix the reply lands at bytes
     // 0..47 and the second image's worth of bytes keeps its sentinel.
@@ -1164,11 +1195,12 @@ TEST(RemoteReadback, PackSkipImagesIsIgnoredForATwoDimensionalRead) {
     constexpr Uint8 kSentinel = 0xEE;
 
     PixelStoreParameters pack{};
-    pack.SkipImages = 1;      // the parameter under test
-    pack.ImageHeight = kH;    // and its companion; both must be ignored
+    pack.SkipImages = 1;   // the parameter under test
+    pack.ImageHeight = kH; // and its companion; both must be ignored
 
     std::vector<Uint8> tight(static_cast<size_t>(kW) * kH * kBpp);
-    for (size_t i = 0; i < tight.size(); ++i) tight[i] = static_cast<Uint8>(i + 1);
+    for (size_t i = 0; i < tight.size(); ++i)
+        tight[i] = static_cast<Uint8>(i + 1);
 
     std::vector<Uint8> destination(96, kSentinel);
     ScatterTightReadbackIntoPackState(tight.data(), destination.data(), kW, kH, kBpp, pack);
@@ -1176,9 +1208,9 @@ TEST(RemoteReadback, PackSkipImagesIsIgnoredForATwoDimensionalRead) {
     for (size_t i = 0; i < tight.size(); ++i)
         EXPECT_EQ(destination[i], tight[i]) << "byte " << i << " should hold the reply at offset 0";
     for (size_t i = tight.size(); i < destination.size(); ++i)
-        EXPECT_EQ(destination[i], kSentinel)
-            << "byte " << i << " is past the read's own extent and SKIP_IMAGES must not have moved "
-               "the write there";
+        EXPECT_EQ(destination[i], kSentinel) << "byte " << i
+                                             << " is past the read's own extent and SKIP_IMAGES must not have moved "
+                                                "the write there";
     // And the fast path takes it: an otherwise-neutral read with only SKIP_IMAGES set is tight.
     EXPECT_TRUE(ReadbackPackStateIsTightForTest(kW, kBpp, pack))
         << "SKIP_IMAGES alone must not force the bounce path for a 2-D read";
@@ -1194,7 +1226,8 @@ TEST(RemoteReadback, TheFastPathIsTakenExactlyWhenTheScatterWouldChangeNothing) 
     constexpr GLsizei kW = 5;
     constexpr GLsizei kH = 3;
     std::vector<Uint8> tight(static_cast<size_t>(kW) * kH * kBpp);
-    for (size_t i = 0; i < tight.size(); ++i) tight[i] = static_cast<Uint8>(i * 7 + 1);
+    for (size_t i = 0; i < tight.size(); ++i)
+        tight[i] = static_cast<Uint8>(i * 7 + 1);
 
     // Six layouts, chosen so both answers appear: a bare default, an explicit equal row
     // length, an alignment the row already satisfies, an alignment it does not, a skip, and a
@@ -1202,8 +1235,8 @@ TEST(RemoteReadback, TheFastPathIsTakenExactlyWhenTheScatterWouldChangeNothing) 
     // count of each answer is asserted too.
     std::vector<PixelStoreParameters> layouts(6);
     layouts[1].RowLength = kW;
-    layouts[2].Alignment = 4;   // 5*4 = 20, already a multiple of 4
-    layouts[3].Alignment = 8;   // 20 is not a multiple of 8 - the rows gain padding
+    layouts[2].Alignment = 4; // 5*4 = 20, already a multiple of 4
+    layouts[3].Alignment = 8; // 20 is not a multiple of 8 - the rows gain padding
     layouts[4].SkipPixels = 1;
     layouts[5].RowLength = 8;
 
@@ -1214,8 +1247,7 @@ TEST(RemoteReadback, TheFastPathIsTakenExactlyWhenTheScatterWouldChangeNothing) 
         ScatterTightReadbackIntoPackState(tight.data(), destination.data(), kW, kH, kBpp, pack);
         destination.resize(tight.size());
         const bool scatterChangedNothing = (destination == tight);
-        const bool predicateSaysTight =
-            ReadbackPackStateIsTightForTest(kW, kBpp, pack) != 0;
+        const bool predicateSaysTight = ReadbackPackStateIsTightForTest(kW, kBpp, pack) != 0;
         EXPECT_EQ(predicateSaysTight, scatterChangedNothing)
             << "layout " << i << ": the fast-path predicate and the scatter disagree";
         if (predicateSaysTight) ++tightCount;
@@ -1260,9 +1292,9 @@ TEST(RemoteReadback, TheCtsReadOfExactlyTwoMiBIsTwoBandsThatEachFitASlot) {
     for (const ReadbackBand& band : bands) {
         EXPECT_EQ(band.FirstColumn, 0u);
         EXPECT_EQ(band.Columns, 256u);
-        EXPECT_LE(TightReadbackByteCount(static_cast<GLsizei>(band.Columns), static_cast<GLsizei>(band.Rows),
-                                         0x1908, 0x1406),
-                  kCap);
+        EXPECT_LE(
+            TightReadbackByteCount(static_cast<GLsizei>(band.Columns), static_cast<GLsizei>(band.Rows), 0x1908, 0x1406),
+            kCap);
     }
     // A read that already fits is ONE record, unchanged from before: exactly the cap, and E2's
     // 640x480 RGBA8 snapshot.
@@ -1276,16 +1308,18 @@ TEST(RemoteReadback, EveryPlanCoversTheReadOnceInRowMajorOrderWithBandsThatFitAn
     // The plan's invariants over a sweep that includes both shapes - whole-width row bands and,
     // for a row wider than a reply, single-row column pieces - at small caps so every boundary is
     // hit: the cap exactly one row, one byte short of a row, one pixel, one pixel short of two.
-    struct Shape { Uint64 w, h, bpp, cap; };
+    struct Shape {
+        Uint64 w, h, bpp, cap;
+    };
     const Shape shapes[] = {
-        {7, 5, 4, 28},   {7, 5, 4, 27},  {7, 5, 4, 4},   {7, 5, 4, 7},   {7, 5, 16, 1000},
-        {20, 3, 16, 100}, {1, 9, 3, 3},  {9, 1, 3, 26},  {256, 512, 16, 2097136}, {5, 5, 8, 8},
-        {33, 17, 4, 131}, {1024, 513, 4, 2097136},
+        {7, 5, 4, 28},           {7, 5, 4, 27},    {7, 5, 4, 4},     {7, 5, 4, 7},
+        {7, 5, 16, 1000},        {20, 3, 16, 100}, {1, 9, 3, 3},     {9, 1, 3, 26},
+        {256, 512, 16, 2097136}, {5, 5, 8, 8},     {33, 17, 4, 131}, {1024, 513, 4, 2097136},
     };
     int rowShapes = 0, pieceShapes = 0;
     for (const Shape& s : shapes) {
-        SCOPED_TRACE(std::to_string(s.w) + "x" + std::to_string(s.h) + " bpp " + std::to_string(s.bpp) +
-                     " cap " + std::to_string(s.cap));
+        SCOPED_TRACE(std::to_string(s.w) + "x" + std::to_string(s.h) + " bpp " + std::to_string(s.bpp) + " cap " +
+                     std::to_string(s.cap));
         Bool planned = false;
         const auto bands = CollectReadbackBands(s.w, s.h, s.bpp, s.cap, &planned);
         ASSERT_TRUE(planned);
@@ -1309,7 +1343,8 @@ TEST(RemoteReadback, EveryPlanCoversTheReadOnceInRowMajorOrderWithBandsThatFitAn
                     ++covered[static_cast<size_t>((band.FirstRow + r) * s.w + band.FirstColumn + c)];
         }
         EXPECT_EQ(previousTightEnd, s.w * s.h);
-        for (size_t i = 0; i < covered.size(); ++i) ASSERT_EQ(covered[i], 1) << "pixel " << i;
+        for (size_t i = 0; i < covered.size(); ++i)
+            ASSERT_EQ(covered[i], 1) << "pixel " << i;
         // AS FEW RECORDS AS THE SHAPE ALLOWS: a whole-width band takes every row a reply holds.
         if (!pieces) {
             const Uint64 rowsPerReply = s.cap / (s.w * s.bpp);
@@ -1351,7 +1386,8 @@ TEST(RemoteReadback, ABandedScatterWritesExactlyTheBytesTheWholeScatterWrites) {
     constexpr Uint8 kSentinel = 0xEE;
     for (const Uint64 bpp : {Uint64{3}, Uint64{4}, Uint64{16}}) {
         std::vector<Uint8> tight(static_cast<size_t>(kW) * kH * bpp);
-        for (size_t i = 0; i < tight.size(); ++i) tight[i] = static_cast<Uint8>(i * 13 + 5);
+        for (size_t i = 0; i < tight.size(); ++i)
+            tight[i] = static_cast<Uint8>(i * 13 + 5);
         std::vector<PixelStoreParameters> layouts(6);
         layouts[1].Alignment = 8;
         layouts[2].RowLength = kW + 3;
@@ -1398,10 +1434,10 @@ TEST(RemoteReadback, ABandedScatterWritesExactlyTheBytesTheWholeScatterWrites) {
 // =====================================================================================
 
 TEST(PipeRouting, TheTablesAreInstalledWithoutAnybodyHavingRememberedTo) {
-    // The gate on the install MECHANISM rather than on the table contents (PipeCatalogueTest
+    // The gate on the install MECHANISM rather than on the table contents (PipeCatalogTest
     // owns the partition). Nothing in this file calls an installer; the tables are installed
     // because MG_Pipe/PipeRoute.h's inline variable is in this binary, which is the property
-    // that a static initialiser inside PipeRoute.cpp did NOT have - the linker dropped that
+    // that a static initializer inside PipeRoute.cpp did NOT have - the linker dropped that
     // object from every test binary that named no symbol in it, and five CsoCacheTest cases
     // took a null function pointer.
     EXPECT_TRUE(MGPipeTablesAreInstalled());
@@ -1481,7 +1517,7 @@ TEST(PipeRouting, AnErrorStatusIsNotFoldedIntoAcceptedOrRefused) {
 
 namespace {
     // How many function-pointer cells of `a` differ from `b`, walked as a block of void* -
-    // the structs ARE their function pointers (PipeCatalogueTest static_asserts that shape). A
+    // the structs ARE their function pointers (PipeCatalogTest static_asserts that shape). A
     // routed row that stayed on the monolith adapter reads EQUAL and is not counted, which is
     // exactly the defect this measures.
     template <class T>
@@ -1496,10 +1532,10 @@ namespace {
 } // namespace
 
 TEST(PipeRouting, TheInstalledClientArmIsWireAndNotMonolithAndEveryRoutedRowMoved) {
-    // WHAT B3 SAYS IS MISSING. PipeCatalogueTest installs and COUNTS the monolith table, so a
+    // WHAT B3 SAYS IS MISSING. PipeCatalogTest installs and COUNTS the monolith table, so a
     // client row that was never overwritten stays non-null and still counts - deleting one
     // `gMGPipe*.X = &Wire_X` assignment left every gate green (the cross-family verifier
-    // reproduced it: catalogue 32/32, all lanes green). The only thing that catches it is
+    // reproduced it: catalog 32/32, all lanes green). The only thing that catches it is
     // observing that the CLIENT install actually MOVED each routed row off the monolith adapter.
     //
     // The monolith adapters are kept beside the installed tables (MGPipeMonolith*()), so the
@@ -1572,8 +1608,7 @@ TEST(PipeRouting, TheInstalledClientArmIsWireAndNotMonolithAndEveryRoutedRowMove
            "thread under split) or an unrouted row was overwritten";
 
     const SizeT movedEscapes = CountDifferingCells(gMGPipeRouteEscapes, MGPipeMonolithEscapes());
-    EXPECT_EQ(movedEscapes, 5u)
-        << "the five escape routes must move off the monolith escapes too";
+    EXPECT_EQ(movedEscapes, 5u) << "the five escape routes must move off the monolith escapes too";
 
     // Restore the monolith arm for the sibling cases that assert it (and for a clean binary).
     MGPipeInstallMonolithTables();
@@ -1583,7 +1618,7 @@ TEST(PipeRouting, TheInstalledClientArmIsWireAndNotMonolithAndEveryRoutedRowMove
 #if MGTEST_HAVE_FORK
 TEST(PipeRouting, AClientWireRowWithNoSessionRefusesByNameRatherThanApplying) {
     // THE RUNTIME HALF of B3, and it distinguishes a Wire_* row from the monolith adapter by
-    // BEHAVIOUR: with the client tables installed and no session, a routed call reaches
+    // BEHAVIOR: with the client tables installed and no session, a routed call reaches
     // RequireSession and aborts Fatal{NoClientSession}. The monolith adapter (the deleted-
     // assignment state) would instead run MGPipeApply* and NOT abort with that string - so the
     // control goes red the moment a row falls back to monolith.
@@ -1603,7 +1638,7 @@ TEST(PipeRouting, AClientWireRowWithNoSessionRefusesByNameRatherThanApplying) {
 TEST(PipeRouting, ARoutedCallDuringTeardownRefusesByNameNotRunsTheApplier) {
     // codex 4: UninstallClientWireTables marks the tables uninstalled; a routed call in that
     // window must abort by name rather than run the applier on the caller. Reverting Uninstall
-    // to reinstall the monolith adapters (round 2's behaviour) makes this call run the applier
+    // to reinstall the monolith adapters (round 2's behavior) makes this call run the applier
     // and NOT abort with this string - the red-once.
     const ChildResult child = RunInChild([] {
         InstallClientWireTables();
@@ -1637,13 +1672,13 @@ TEST(RemoteReadback, AReplyIsScatteredOnlyWhenItIsOkAndExactlyTheReadsExtent) {
     EXPECT_FALSE(ReadbackReplyIsComplete(kOk, tight - 16, tight))
         << "a SHORT OK reply (one row missing) must not be scattered - the missing rows would be "
            "whatever the destination held";
-    EXPECT_FALSE(ReadbackReplyIsComplete(kDeclined, 0, tight))
-        << "a DECLINED reply carries no pixels";
+    EXPECT_FALSE(ReadbackReplyIsComplete(kDeclined, 0, tight)) << "a DECLINED reply carries no pixels";
     EXPECT_FALSE(ReadbackReplyIsComplete(kError, 0, tight)) << "an ERROR reply carries no pixels";
     EXPECT_FALSE(ReadbackReplyIsComplete(kOk, 0, tight)) << "an OK reply of zero bytes is not the extent";
 }
 
 #include "RemoteClientControls.inc"
+#include "RemoteClientAdoptT0.inc"
 #include <MG_Impl/Pipe/FramebufferEmit.h>
 #include <MG_Impl/Pipe/TextureEmit.h>
 #include <MG_State/GLState/TextureState/TextureObject2D.h>
@@ -1651,38 +1686,59 @@ TEST(RemoteReadback, AReplyIsScatteredOnlyWhenItIsOkAndExactlyTheReadsExtent) {
 // f1: the installed emitters are decoded by a peer on the apply thread.
 #if MGTEST_HAVE_FORK
 namespace {
-struct F1Peer : Codec::WireVerbSink {
-    MGPClear clear{};
-    MGPCopyFromFramebuffer copy{};
-    MGPMipPlan mip{};
-    MGPBlit blit{};
-    unsigned calls = 0;
-    Bool OnClear(const MGPClear& v) override { clear = v; ++calls; return true; }
-    Bool OnCopyFramebufferToTexture(const MGPCopyFromFramebuffer& v) override { copy = v; ++calls; return true; }
-    Bool OnGenerateMipmap(const MGPMipPlan& v) override { mip = v; ++calls; return true; }
-    Bool OnBlit(const MGPBlit& v) override { blit = v; ++calls; return true; }
-    void Install() {
-        if (Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting([](void* self) {
-            auto& decoder = Srv::ServerSessionInstance().Applier().*PeerMember(DecoderTag{});
-            decoder.SetVerbSink(static_cast<F1Peer*>(self));
-            return MOBILEGL_OK;
-        }, this) != MOBILEGL_OK) ::_exit(82);
-    }
-};
-}
+    struct F1Peer : Codec::WireVerbSink {
+        MGPClear clear{};
+        MGPCopyFromFramebuffer copy{};
+        MGPMipPlan mip{};
+        MGPBlit blit{};
+        unsigned calls = 0;
+        Bool OnClear(const MGPClear& v) override {
+            clear = v;
+            ++calls;
+            return true;
+        }
+        Bool OnCopyFramebufferToTexture(const MGPCopyFromFramebuffer& v) override {
+            copy = v;
+            ++calls;
+            return true;
+        }
+        Bool OnGenerateMipmap(const MGPMipPlan& v) override {
+            mip = v;
+            ++calls;
+            return true;
+        }
+        Bool OnBlit(const MGPBlit& v) override {
+            blit = v;
+            ++calls;
+            return true;
+        }
+        void Install() {
+            if (Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(
+                    [](void* self) {
+                        auto& decoder = Srv::ServerSessionInstance().Applier().*PeerMember(DecoderTag{});
+                        decoder.SetVerbSink(static_cast<F1Peer*>(self));
+                        return MOBILEGL_OK;
+                    },
+                    this) != MOBILEGL_OK)
+                ::_exit(82);
+        }
+    };
+} // namespace
 
 TEST(RemoteF1, ClearBufferfvFieldsCross) {
     // Red once (executed, reverted): zero the emitted clear values; F1.ClearBufferfv.fields fails.
     const auto child = RunInChild([] {
         StartControlSession();
-        F1Peer peer; peer.Install();
+        F1Peer peer;
+        peer.Install();
         const GLfloat value[4] = {1, 7, 13, 23};
 
         RemoteEmitTable().GL.ClearBufferfv(GL_COLOR, 3, value);
         const auto& r = peer.clear;
         if (peer.calls != 1 || r.Kind != kMGPipeClearKindColor || r.ValueClass != kMGPipeClearValueClassFloat ||
             r.DrawBufferIndex != 3 || std::memcmp(r.ColorValue, value, sizeof(value)) != 0 ||
-            !MGPipeHandleIsNull(r.Fbo)) ::_exit(101);
+            !MGPipeHandleIsNull(r.Fbo))
+            ::_exit(101);
         ClientSessionInstance().Stop();
     });
     EXPECT_TRUE(WIFEXITED(child.Status) && WEXITSTATUS(child.Status) == 0)
@@ -1693,14 +1749,16 @@ TEST(RemoteF1, ClearNamedFramebufferfvFieldsCross) {
     // Red once (executed, reverted): zero the emitted clear values; F1.ClearNamedFramebufferfv.fields fails.
     const auto child = RunInChild([] {
         StartControlSession();
-        F1Peer peer; peer.Install();
+        F1Peer peer;
+        peer.Install();
         const GLfloat value[4] = {1, 7, 13, 23};
         const auto fbo = MakeShared<MG_State::GLState::FramebufferObject>(73);
         RemoteEmitTable().GL.ClearNamedFramebufferfv(fbo, GL_COLOR, 3, value);
         const auto& r = peer.clear;
         if (peer.calls != 1 || r.Kind != kMGPipeClearKindColor || r.ValueClass != kMGPipeClearValueClassFloat ||
             r.DrawBufferIndex != 3 || std::memcmp(r.ColorValue, value, sizeof(value)) != 0 ||
-            r.Fbo != MGPipeFramebufferEmitter::HandleFor(*fbo)) ::_exit(101);
+            r.Fbo != MGPipeFramebufferEmitter::HandleFor(*fbo))
+            ::_exit(101);
         ClientSessionInstance().Stop();
     });
     EXPECT_TRUE(WIFEXITED(child.Status) && WEXITSTATUS(child.Status) == 0)
@@ -1711,14 +1769,16 @@ TEST(RemoteF1, ClearBufferivFieldsCross) {
     // Red once (executed, reverted): zero the emitted clear values; F1.ClearBufferiv.fields fails.
     const auto child = RunInChild([] {
         StartControlSession();
-        F1Peer peer; peer.Install();
+        F1Peer peer;
+        peer.Install();
         const GLint value[4] = {1, 7, 13, 23};
 
         RemoteEmitTable().GL.ClearBufferiv(GL_COLOR, 3, value);
         const auto& r = peer.clear;
         if (peer.calls != 1 || r.Kind != kMGPipeClearKindColor || r.ValueClass != kMGPipeClearValueClassInt ||
             r.DrawBufferIndex != 3 || std::memcmp(r.ColorValue, value, sizeof(value)) != 0 ||
-            !MGPipeHandleIsNull(r.Fbo)) ::_exit(101);
+            !MGPipeHandleIsNull(r.Fbo))
+            ::_exit(101);
         ClientSessionInstance().Stop();
     });
     EXPECT_TRUE(WIFEXITED(child.Status) && WEXITSTATUS(child.Status) == 0)
@@ -1729,14 +1789,16 @@ TEST(RemoteF1, ClearNamedFramebufferivFieldsCross) {
     // Red once (executed, reverted): zero the emitted clear values; F1.ClearNamedFramebufferiv.fields fails.
     const auto child = RunInChild([] {
         StartControlSession();
-        F1Peer peer; peer.Install();
+        F1Peer peer;
+        peer.Install();
         const GLint value[4] = {1, 7, 13, 23};
         const auto fbo = MakeShared<MG_State::GLState::FramebufferObject>(73);
         RemoteEmitTable().GL.ClearNamedFramebufferiv(fbo, GL_COLOR, 3, value);
         const auto& r = peer.clear;
         if (peer.calls != 1 || r.Kind != kMGPipeClearKindColor || r.ValueClass != kMGPipeClearValueClassInt ||
             r.DrawBufferIndex != 3 || std::memcmp(r.ColorValue, value, sizeof(value)) != 0 ||
-            r.Fbo != MGPipeFramebufferEmitter::HandleFor(*fbo)) ::_exit(101);
+            r.Fbo != MGPipeFramebufferEmitter::HandleFor(*fbo))
+            ::_exit(101);
         ClientSessionInstance().Stop();
     });
     EXPECT_TRUE(WIFEXITED(child.Status) && WEXITSTATUS(child.Status) == 0)
@@ -1747,14 +1809,16 @@ TEST(RemoteF1, ClearBufferuivFieldsCross) {
     // Red once (executed, reverted): zero the emitted clear values; F1.ClearBufferuiv.fields fails.
     const auto child = RunInChild([] {
         StartControlSession();
-        F1Peer peer; peer.Install();
+        F1Peer peer;
+        peer.Install();
         const GLuint value[4] = {1, 7, 13, 23};
 
         RemoteEmitTable().GL.ClearBufferuiv(GL_COLOR, 3, value);
         const auto& r = peer.clear;
         if (peer.calls != 1 || r.Kind != kMGPipeClearKindColor || r.ValueClass != kMGPipeClearValueClassUint ||
             r.DrawBufferIndex != 3 || std::memcmp(r.ColorValue, value, sizeof(value)) != 0 ||
-            !MGPipeHandleIsNull(r.Fbo)) ::_exit(101);
+            !MGPipeHandleIsNull(r.Fbo))
+            ::_exit(101);
         ClientSessionInstance().Stop();
     });
     EXPECT_TRUE(WIFEXITED(child.Status) && WEXITSTATUS(child.Status) == 0)
@@ -1765,14 +1829,16 @@ TEST(RemoteF1, ClearNamedFramebufferuivFieldsCross) {
     // Red once (executed, reverted): zero the emitted clear values; F1.ClearNamedFramebufferuiv.fields fails.
     const auto child = RunInChild([] {
         StartControlSession();
-        F1Peer peer; peer.Install();
+        F1Peer peer;
+        peer.Install();
         const GLuint value[4] = {1, 7, 13, 23};
         const auto fbo = MakeShared<MG_State::GLState::FramebufferObject>(73);
         RemoteEmitTable().GL.ClearNamedFramebufferuiv(fbo, GL_COLOR, 3, value);
         const auto& r = peer.clear;
         if (peer.calls != 1 || r.Kind != kMGPipeClearKindColor || r.ValueClass != kMGPipeClearValueClassUint ||
             r.DrawBufferIndex != 3 || std::memcmp(r.ColorValue, value, sizeof(value)) != 0 ||
-            r.Fbo != MGPipeFramebufferEmitter::HandleFor(*fbo)) ::_exit(101);
+            r.Fbo != MGPipeFramebufferEmitter::HandleFor(*fbo))
+            ::_exit(101);
         ClientSessionInstance().Stop();
     });
     EXPECT_TRUE(WIFEXITED(child.Status) && WEXITSTATUS(child.Status) == 0)
@@ -1782,13 +1848,15 @@ TEST(RemoteF1, ClearNamedFramebufferuivFieldsCross) {
 TEST(RemoteF1, ClearBufferfiFieldsCross) {
     // Red once (executed, reverted): zero the emitted clear values; F1.ClearBufferfi.fields fails.
     const auto child = RunInChild([] {
-        StartControlSession(); F1Peer peer; peer.Install();
+        StartControlSession();
+        F1Peer peer;
+        peer.Install();
 
         RemoteEmitTable().GL.ClearBufferfi(GL_DEPTH_STENCIL, 0, 0.375f, 91);
         const auto& r = peer.clear;
         if (peer.calls != 1 || r.Kind != kMGPipeClearKindDepthStencil || r.DrawBufferIndex != 0 ||
-            r.DepthValue != 0.375f || r.StencilValue != 91 ||
-            !MGPipeHandleIsNull(r.Fbo)) ::_exit(101);
+            r.DepthValue != 0.375f || r.StencilValue != 91 || !MGPipeHandleIsNull(r.Fbo))
+            ::_exit(101);
         ClientSessionInstance().Stop();
     });
     EXPECT_TRUE(WIFEXITED(child.Status) && WEXITSTATUS(child.Status) == 0)
@@ -1798,13 +1866,15 @@ TEST(RemoteF1, ClearBufferfiFieldsCross) {
 TEST(RemoteF1, ClearNamedFramebufferfiFieldsCross) {
     // Red once (executed, reverted): zero the emitted clear values; F1.ClearNamedFramebufferfi.fields fails.
     const auto child = RunInChild([] {
-        StartControlSession(); F1Peer peer; peer.Install();
+        StartControlSession();
+        F1Peer peer;
+        peer.Install();
         const auto fbo = MakeShared<MG_State::GLState::FramebufferObject>(73);
         RemoteEmitTable().GL.ClearNamedFramebufferfi(fbo, GL_DEPTH_STENCIL, 0, 0.375f, 91);
         const auto& r = peer.clear;
         if (peer.calls != 1 || r.Kind != kMGPipeClearKindDepthStencil || r.DrawBufferIndex != 0 ||
-            r.DepthValue != 0.375f || r.StencilValue != 91 ||
-            r.Fbo != MGPipeFramebufferEmitter::HandleFor(*fbo)) ::_exit(101);
+            r.DepthValue != 0.375f || r.StencilValue != 91 || r.Fbo != MGPipeFramebufferEmitter::HandleFor(*fbo))
+            ::_exit(101);
         ClientSessionInstance().Stop();
     });
     EXPECT_TRUE(WIFEXITED(child.Status) && WEXITSTATUS(child.Status) == 0)
@@ -1812,32 +1882,36 @@ TEST(RemoteF1, ClearNamedFramebufferfiFieldsCross) {
 }
 
 namespace {
-SharedPtr<MG_State::GLState::TextureObject2D> F1Texture() {
-    MG_State::pGLContext = MakeUnique<MG_State::GLState::GLContext>();
-    auto tex = MakeShared<MG_State::GLState::TextureObject2D>(91);
-    tex->SetInternalFormat(TextureInternalFormat::RGBA8);
-    for (Uint level = 0; level != 3; ++level) {
-        const Int size = 8 >> level;
-        tex->AllocateStorage(TextureUploadTarget::Texture2D, level,
-            MG_State::GLState::MipmapInput{IntVec3{size, size, 1}, static_cast<SizeT>(size * size * 4)});
+    SharedPtr<MG_State::GLState::TextureObject2D> F1Texture() {
+        MG_State::pGLContext = MakeUnique<MG_State::GLState::GLContext>();
+        auto tex = MakeShared<MG_State::GLState::TextureObject2D>(91);
+        tex->SetInternalFormat(TextureInternalFormat::RGBA8);
+        for (Uint level = 0; level != 3; ++level) {
+            const Int size = 8 >> level;
+            tex->AllocateStorage(
+                TextureUploadTarget::Texture2D, level,
+                MG_State::GLState::MipmapInput{IntVec3{size, size, 1}, static_cast<SizeT>(size * size * 4)});
+        }
+        tex->SetBaseLevel(1);
+        MGPipeTextureEmitterInstance().AcquireTexture(tex->GetLifetimeId(), tex.get());
+        MG_State::pGLContext->GetTextureUnitObject(0).GetBindingSlot(TextureTarget::Texture2D).Bind(tex);
+        return tex;
     }
-    tex->SetBaseLevel(1);
-    MGPipeTextureEmitterInstance().AcquireTexture(tex->GetLifetimeId(), tex.get());
-    MG_State::pGLContext->GetTextureUnitObject(0).GetBindingSlot(TextureTarget::Texture2D).Bind(tex);
-    return tex;
-}
-}
+} // namespace
 
 TEST(RemoteF1, CopyTexImage2DFieldsCross) {
     // Red once (executed, reverted): increment the emitted copy level; F1.CopyTexImage2D.fields fails.
     const auto child = RunInChild([] {
-        StartControlSession(); F1Peer peer; peer.Install(); const auto tex = F1Texture();
+        StartControlSession();
+        F1Peer peer;
+        peer.Install();
+        const auto tex = F1Texture();
         RemoteEmitTable().GL.CopyTexImage2D(GL_TEXTURE_2D, 2, GL_RGBA8, -3, 4, 11, 13, 0);
         const auto& r = peer.copy;
-        if (peer.calls != 1 || r.Dst != MGPipeTextureEmitterInstance().FindTexture(*tex) ||
-            MGPipeHandleIsNull(r.Dst) || r.Target != GL_TEXTURE_2D || r.Level != 2 ||
-            r.InternalFormat != GL_RGBA8 || r.X != -3 || r.Y != 4 || r.Width != 11 || r.Height != 13 ||
-            r.XOffset != 0 || r.YOffset != 0 || r.SubImage != 0) ::_exit(101);
+        if (peer.calls != 1 || r.Dst != MGPipeTextureEmitterInstance().FindTexture(*tex) || MGPipeHandleIsNull(r.Dst) ||
+            r.Target != GL_TEXTURE_2D || r.Level != 2 || r.InternalFormat != GL_RGBA8 || r.X != -3 || r.Y != 4 ||
+            r.Width != 11 || r.Height != 13 || r.XOffset != 0 || r.YOffset != 0 || r.SubImage != 0)
+            ::_exit(101);
         ClientSessionInstance().Stop();
     });
     EXPECT_TRUE(WIFEXITED(child.Status) && WEXITSTATUS(child.Status) == 0)
@@ -1847,13 +1921,16 @@ TEST(RemoteF1, CopyTexImage2DFieldsCross) {
 TEST(RemoteF1, CopyTexSubImage2DFieldsCross) {
     // Red once (executed, reverted): increment the emitted copy level; F1.CopyTexSubImage2D.fields fails.
     const auto child = RunInChild([] {
-        StartControlSession(); F1Peer peer; peer.Install(); const auto tex = F1Texture();
+        StartControlSession();
+        F1Peer peer;
+        peer.Install();
+        const auto tex = F1Texture();
         RemoteEmitTable().GL.CopyTexSubImage2D(GL_TEXTURE_2D, 2, 5, 7, -3, 4, 11, 13);
         const auto& r = peer.copy;
-        if (peer.calls != 1 || r.Dst != MGPipeTextureEmitterInstance().FindTexture(*tex) ||
-            MGPipeHandleIsNull(r.Dst) || r.Target != GL_TEXTURE_2D || r.Level != 2 ||
-            r.InternalFormat != 0 || r.X != -3 || r.Y != 4 || r.Width != 11 || r.Height != 13 ||
-            r.XOffset != 5 || r.YOffset != 7 || r.SubImage != 1) ::_exit(101);
+        if (peer.calls != 1 || r.Dst != MGPipeTextureEmitterInstance().FindTexture(*tex) || MGPipeHandleIsNull(r.Dst) ||
+            r.Target != GL_TEXTURE_2D || r.Level != 2 || r.InternalFormat != 0 || r.X != -3 || r.Y != 4 ||
+            r.Width != 11 || r.Height != 13 || r.XOffset != 5 || r.YOffset != 7 || r.SubImage != 1)
+            ::_exit(101);
         ClientSessionInstance().Stop();
     });
     EXPECT_TRUE(WIFEXITED(child.Status) && WEXITSTATUS(child.Status) == 0)
@@ -1863,7 +1940,10 @@ TEST(RemoteF1, CopyTexSubImage2DFieldsCross) {
 TEST(RemoteF1, GenerateMipmapFieldsCross) {
     // Red once (executed, reverted): increment the emitted base level; F1.GenerateMipmap.fields fails.
     const auto child = RunInChild([] {
-        StartControlSession(); F1Peer peer; peer.Install(); const auto tex = F1Texture();
+        StartControlSession();
+        F1Peer peer;
+        peer.Install();
+        const auto tex = F1Texture();
         RemoteEmitTable().GL.GenerateMipmap(GL_TEXTURE_2D);
         // THE FENCE. Under MOBILEGL_IPC_BATCH_WAITS (default on) GenerateMipmap is kCtxObject -
         // a value-class record whose emit no longer waits for its own apply (production-safe:
@@ -1874,17 +1954,74 @@ TEST(RemoteF1, GenerateMipmapFieldsCross) {
         const GLfloat fence[4] = {0, 0, 0, 0};
         RemoteEmitTable().GL.ClearBufferfv(GL_COLOR, 0, fence);
         const auto& r = peer.mip;
-        if (peer.calls != 2 || r.Res != MGPipeTextureEmitterInstance().FindTexture(*tex) ||
-            MGPipeHandleIsNull(r.Res) || r.Target != GL_TEXTURE_2D || r.BaseLevel != 1 || r.LevelCount != 3)
+        if (peer.calls != 2 || r.Res != MGPipeTextureEmitterInstance().FindTexture(*tex) || MGPipeHandleIsNull(r.Res) ||
+            r.Target != GL_TEXTURE_2D || r.BaseLevel != 1 || r.LevelCount != 3)
             ::_exit(101);
         ClientSessionInstance().Stop();
     });
     EXPECT_TRUE(WIFEXITED(child.Status) && WEXITSTATUS(child.Status) == 0)
         << "F1.GenerateMipmap.fields: " << DescribeStatus(child) << child.Log;
 }
+
+namespace {
+    // A second texture for the by-name slots, acquired but NOT bound: F1Texture's stays on the unit.
+    SharedPtr<MG_State::GLState::ITextureObject> F1NamedTexture() {
+        auto tex = MakeShared<MG_State::GLState::TextureObject2D>(92);
+        tex->SetInternalFormat(TextureInternalFormat::RGBA8);
+        for (Uint level = 0; level != 2; ++level) {
+            const Int size = 4 >> level;
+            tex->AllocateStorage(
+                TextureUploadTarget::Texture2D, level,
+                MG_State::GLState::MipmapInput{IntVec3{size, size, 1}, static_cast<SizeT>(size * size * 4)});
+        }
+        MGPipeTextureEmitterInstance().AcquireTexture(tex->GetLifetimeId(), tex.get());
+        return tex;
+    }
+} // namespace
+
+// The by-name slots name their texture themselves: the record carries the named texture's handle
+// while another texture stays bound on the active unit.
+TEST(RemoteF1, CopyTextureSubImage2DNamesItsTextureNotTheBoundOne) {
+    const auto child = RunInChild([] {
+        StartControlSession();
+        F1Peer peer;
+        peer.Install();
+        const auto bound = F1Texture();
+        const auto named = F1NamedTexture();
+        RemoteEmitTable().GL.CopyTextureSubImage2D(named, GL_TEXTURE_2D, 1, 1, 0, -3, 4, 1, 2);
+        const auto& r = peer.copy;
+        if (peer.calls != 1 || r.Dst != MGPipeTextureEmitterInstance().FindTexture(*named) ||
+            MGPipeHandleIsNull(r.Dst) || r.Dst == MGPipeTextureEmitterInstance().FindTexture(*bound) ||
+            r.Target != GL_TEXTURE_2D || r.Level != 1 || r.XOffset != 1 || r.YOffset != 0 || r.X != -3 || r.Y != 4 ||
+            r.Width != 1 || r.Height != 2 || r.SubImage != 1)
+            ::_exit(101);
+        ClientSessionInstance().Stop();
+    });
+    EXPECT_TRUE(WIFEXITED(child.Status) && WEXITSTATUS(child.Status) == 0)
+        << "F1.CopyTextureSubImage2D.fields: " << DescribeStatus(child) << child.Log;
+}
+
+TEST(RemoteF1, GenerateTextureMipmapNamesItsTextureNotTheBoundOne) {
+    const auto child = RunInChild([] {
+        StartControlSession();
+        F1Peer peer;
+        peer.Install();
+        const auto bound = F1Texture();
+        const auto named = F1NamedTexture();
+        RemoteEmitTable().GL.GenerateTextureMipmap(named, GL_TEXTURE_2D);
+        const GLfloat fence[4] = {0, 0, 0, 0}; // see GenerateMipmapFieldsCross
+        RemoteEmitTable().GL.ClearBufferfv(GL_COLOR, 0, fence);
+        const auto& r = peer.mip;
+        if (peer.calls != 2 || r.Res != MGPipeTextureEmitterInstance().FindTexture(*named) ||
+            MGPipeHandleIsNull(r.Res) || r.Res == MGPipeTextureEmitterInstance().FindTexture(*bound) ||
+            r.Target != GL_TEXTURE_2D || r.BaseLevel != 0 || r.LevelCount != 2)
+            ::_exit(101);
+        ClientSessionInstance().Stop();
+    });
+    EXPECT_TRUE(WIFEXITED(child.Status) && WEXITSTATUS(child.Status) == 0)
+        << "F1.GenerateTextureMipmap.fields: " << DescribeStatus(child) << child.Log;
+}
 #endif
-
-
 
 #if MGTEST_HAVE_FORK
 
@@ -1954,39 +2091,45 @@ namespace {
         clear.DepthValue = 0.375f;
         clear.StencilValue = 91;
         if (!sink.OnClear(clear) || observedNamedClearCalls != 1) ::_exit(101);
-        if (observedNamedClear != clear.Fbo || !observedNamedClearRecord ||
-            observedNamedClearRead != originalRead) ::_exit(102);
-        if (MGPipeApplier().BoundFramebuffer[0] != originalDraw ||
-            MGPipeApplier().BoundFramebuffer[1] != originalRead) ::_exit(103);
+        if (observedNamedClear != clear.Fbo || !observedNamedClearRecord || observedNamedClearRead != originalRead)
+            ::_exit(102);
+        if (MGPipeApplier().BoundFramebuffer[0] != originalDraw || MGPipeApplier().BoundFramebuffer[1] != originalRead)
+            ::_exit(103);
         if (observedNamedClearIndex != clear.DrawBufferIndex) ::_exit(104);
         if (kind == kMGPipeClearKindDepthStencil) {
             if (observedNamedClearTarget != GL_DEPTH_STENCIL || observedNamedClearDepth != clear.DepthValue ||
-                observedNamedClearStencil != clear.StencilValue) ::_exit(105);
+                observedNamedClearStencil != clear.StencilValue)
+                ::_exit(105);
         } else if (observedNamedClearTarget != GL_COLOR ||
-                   std::memcmp(observedNamedClearValues, clear.ColorValue, sizeof(bits))) ::_exit(106);
+                   std::memcmp(observedNamedClearValues, clear.ColorValue, sizeof(bits)))
+            ::_exit(106);
         MGPipeSetResourceOps(nullptr);
         sink.SetBackend(nullptr);
     }
-}
+} // namespace
 
 TEST(RemoteF1, UnboundNamedfvRefusesByName) {
     // Historical name retained; a named target now reaches the native clear hook.
-    const auto child = RunInChild([] { CheckNamedClearScopedTarget(kMGPipeClearKindColor, kMGPipeClearValueClassFloat); });
+    const auto child =
+        RunInChild([] { CheckNamedClearScopedTarget(kMGPipeClearKindColor, kMGPipeClearValueClassFloat); });
     ExpectChildSuccess(child);
 }
 
 TEST(RemoteF1, UnboundNamedivRefusesByName) {
-    const auto child = RunInChild([] { CheckNamedClearScopedTarget(kMGPipeClearKindColor, kMGPipeClearValueClassInt); });
+    const auto child =
+        RunInChild([] { CheckNamedClearScopedTarget(kMGPipeClearKindColor, kMGPipeClearValueClassInt); });
     ExpectChildSuccess(child);
 }
 
 TEST(RemoteF1, UnboundNameduivRefusesByName) {
-    const auto child = RunInChild([] { CheckNamedClearScopedTarget(kMGPipeClearKindColor, kMGPipeClearValueClassUint); });
+    const auto child =
+        RunInChild([] { CheckNamedClearScopedTarget(kMGPipeClearKindColor, kMGPipeClearValueClassUint); });
     ExpectChildSuccess(child);
 }
 
 TEST(RemoteF1, UnboundNamedfiRefusesByName) {
-    const auto child = RunInChild([] { CheckNamedClearScopedTarget(kMGPipeClearKindDepthStencil, kMGPipeClearValueClassFloat); });
+    const auto child =
+        RunInChild([] { CheckNamedClearScopedTarget(kMGPipeClearKindDepthStencil, kMGPipeClearValueClassFloat); });
     ExpectChildSuccess(child);
 }
 #endif
@@ -2018,19 +2161,20 @@ TEST(RemoteF1, BlitNamedCarriesHandlesAndLeavesTheClientBindingsAlone) {
         MG_State::pGLContext->GetFramebufferBindingSlot(MobileGL::FramebufferTarget::Read).Bind(boundRead);
         MG_State::pGLContext->GetFramebufferBindingSlot(MobileGL::FramebufferTarget::Draw).Bind(boundDraw);
 
-        RemoteEmitTable().GL.BlitNamedFramebuffer(namedRead, namedDraw, 0, 0, 8, 8, 0, 0, 8, 8,
-                                                  GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        RemoteEmitTable().GL.BlitNamedFramebuffer(namedRead, namedDraw, 0, 0, 8, 8, 0, 0, 8, 8, GL_COLOR_BUFFER_BIT,
+                                                  GL_NEAREST);
         const auto& r = peer.blit;
         if (peer.calls != 1 || r.ReadFbo != MGPipeFramebufferEmitter::HandleFor(*namedRead) ||
-            r.DrawFbo != MGPipeFramebufferEmitter::HandleFor(*namedDraw)) ::_exit(101);
+            r.DrawFbo != MGPipeFramebufferEmitter::HandleFor(*namedDraw))
+            ::_exit(101);
         // The client's own bindings are untouched: the server resolves the named pair from the
         // record, not from a staged binding override (T3).
-        if (MG_State::pGLContext->GetFramebufferBindingSlot(MobileGL::FramebufferTarget::Read)
-                .GetBoundObject()
-                .get() != boundRead.get()) ::_exit(102);
-        if (MG_State::pGLContext->GetFramebufferBindingSlot(MobileGL::FramebufferTarget::Draw)
-                .GetBoundObject()
-                .get() != boundDraw.get()) ::_exit(103);
+        if (MG_State::pGLContext->GetFramebufferBindingSlot(MobileGL::FramebufferTarget::Read).GetBoundObject().get() !=
+            boundRead.get())
+            ::_exit(102);
+        if (MG_State::pGLContext->GetFramebufferBindingSlot(MobileGL::FramebufferTarget::Draw).GetBoundObject().get() !=
+            boundDraw.get())
+            ::_exit(103);
         ClientSessionInstance().Stop();
     });
     ExpectChildSuccess(child);
@@ -2046,8 +2190,8 @@ namespace {
         g_observedBlitRead = st.VerbBlitReadFbo;
         g_observedBlitDraw = st.VerbBlitDrawFbo;
     }
-    void StubBlitFramebufferConsuming(GLint x0, GLint y0, GLint x1, GLint y1, GLint dx0, GLint dy0,
-                                      GLint dx1, GLint dy1, GLbitfield mask, GLenum filter) {
+    void StubBlitFramebufferConsuming(GLint x0, GLint y0, GLint x1, GLint y1, GLint dx0, GLint dy0, GLint dx1,
+                                      GLint dy1, GLbitfield mask, GLenum filter) {
         StubBlitFramebuffer(x0, y0, x1, y1, dx0, dy0, dx1, dy1, mask, filter);
         MG_Pipe::MGPipeApplier().VerbBlitNamedConsumed = true;
     }
@@ -2057,7 +2201,9 @@ namespace {
         g_observedCopyDst = MG_Pipe::MGPipeApplier().VerbCopyTexDst;
     }
     MGPipeHandle g_observedMipRes = kMGPipeNullHandle;
-    void StubGenerateMipmap(GLenum) { g_observedMipRes = MG_Pipe::MGPipeApplier().VerbMipRes; }
+    void StubGenerateMipmap(GLenum) {
+        g_observedMipRes = MG_Pipe::MGPipeApplier().VerbMipRes;
+    }
     MGPipeHandle g_observedIndirect = kMGPipeNullHandle;
     MGPipeHandle g_observedParameter = kMGPipeNullHandle;
     void StubMultiDrawArraysIndirectCount(GLenum, const void*, GLintptr, GLsizei, GLsizei) {
@@ -2124,8 +2270,7 @@ TEST(RemoteF1, BoundBlitCarriesNoHandlesAndIsAppliedAsBefore) {
         r.Mask = GL_COLOR_BUFFER_BIT;
         r.Filter = GL_NEAREST;
         if (!sink.OnBlit(r)) ::_exit(101);
-        if (!MGPipeHandleIsNull(g_observedBlitRead) || !MGPipeHandleIsNull(g_observedBlitDraw))
-            ::_exit(102);
+        if (!MGPipeHandleIsNull(g_observedBlitRead) || !MGPipeHandleIsNull(g_observedBlitDraw)) ::_exit(102);
         ::_exit(0);
     });
     ExpectChildSuccess(child);
@@ -2191,8 +2336,7 @@ TEST(RemoteF1, AnIndirectDrawStashesTheCommandAndParameterBuffers) {
         indirect.DrawCount = 3;
         indirect.Stride = 16;
         if (!sink.OnDrawVbo(info, nullptr, nullptr, &indirect)) ::_exit(101);
-        if (g_observedIndirect != indirect.Buffer || g_observedParameter != indirect.ParameterBuffer)
-            ::_exit(102);
+        if (g_observedIndirect != indirect.Buffer || g_observedParameter != indirect.ParameterBuffer) ::_exit(102);
         ::_exit(0);
     });
     ExpectChildSuccess(child);
@@ -2223,10 +2367,12 @@ TEST(RemoteF1, DispatchIndirectStashesTheCommandBuffer) {
 TEST(RemoteGuards, AllocatorAcquireFromTheApplyThreadIsFatalByName) {
     const auto child = RunInChild([] {
         StartControlSession();
-        Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting([](void*) {
-            MGPipeSlots().Acquire(MGPipeKind::Texture, 424242);
-            return MOBILEGL_OK;
-        }, nullptr);
+        Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(
+            [](void*) {
+                MGPipeSlots().Acquire(MGPipeKind::Texture, 424242);
+                return MOBILEGL_OK;
+            },
+            nullptr);
         ClientSessionInstance().Stop();
     });
     ExpectNamedAbort(child, "Fatal{RoleViolation, \"MGPipeSlots\"}");
@@ -2235,10 +2381,12 @@ TEST(RemoteGuards, AllocatorAcquireFromTheApplyThreadIsFatalByName) {
 TEST(RemoteGuards, AllocatorFindByLifetimeIdFromTheApplyThreadIsFatalByName) {
     const auto child = RunInChild([] {
         StartControlSession();
-        Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting([](void*) {
-            MGPipeSlots().FindByLifetimeId(MGPipeKind::Texture, 424242);
-            return MOBILEGL_OK;
-        }, nullptr);
+        Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(
+            [](void*) {
+                MGPipeSlots().FindByLifetimeId(MGPipeKind::Texture, 424242);
+                return MOBILEGL_OK;
+            },
+            nullptr);
         ClientSessionInstance().Stop();
     });
     ExpectNamedAbort(child, "Fatal{RoleViolation, \"MGPipeSlots\"}");
@@ -2247,10 +2395,12 @@ TEST(RemoteGuards, AllocatorFindByLifetimeIdFromTheApplyThreadIsFatalByName) {
 TEST(RemoteGuards, AllocatorFreeFromTheApplyThreadIsFatalByName) {
     const auto child = RunInChild([] {
         StartControlSession();
-        Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting([](void*) {
-            MGPipeSlots().Free(MGPipeKind::Texture, {7, 1});
-            return MOBILEGL_OK;
-        }, nullptr);
+        Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(
+            [](void*) {
+                MGPipeSlots().Free(MGPipeKind::Texture, {7, 1});
+                return MOBILEGL_OK;
+            },
+            nullptr);
         ClientSessionInstance().Stop();
     });
     ExpectNamedAbort(child, "Fatal{RoleViolation, \"MGPipeSlots\"}");
@@ -2261,44 +2411,28 @@ namespace {
         int marker = 0;
     };
     using TestTextureTable =
-        MG_Backend::DirectGLES::BackendSlotTable<MG_State::GLState::TextureObject2D, FakeTwin,
-                                                 MGPipeKind::Texture>;
+        MG_Backend::DirectGLES::BackendSlotTable<MG_State::GLState::TextureObject2D, FakeTwin, MGPipeKind::Texture>;
 } // namespace
-
-TEST(RemoteGuards, SlotTableHandleOfFromTheApplyThreadIsFatalByName) {
-    const auto child = RunInChild([] {
-        StartControlSession();
-        Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting([](void*) {
-            MG_State::pGLContext = MakeUnique<MG_State::GLState::GLContext>();
-            TestTextureTable table;
-            MG_State::GLState::TextureObject2D tex(44);
-            table.HandleOf(&tex);
-            return MOBILEGL_OK;
-        }, nullptr);
-        ClientSessionInstance().Stop();
-    });
-    ExpectNamedAbort(child, "Fatal{RoleViolation, \"MGPipeSlots\"}");
-}
-
-TEST(RemoteGuards, SlotTableMintingGetOrCreateFromTheApplyThreadIsFatalByName) {
-    const auto child = RunInChild([] {
-        StartControlSession();
-        Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting([](void*) {
-            MG_State::pGLContext = MakeUnique<MG_State::GLState::GLContext>();
-            TestTextureTable table;
-            auto tex = MakeShared<MG_State::GLState::TextureObject2D>(45);
-            table.GetOrCreate(tex);
-            return MOBILEGL_OK;
-        }, nullptr);
-        ClientSessionInstance().Stop();
-    });
-    ExpectNamedAbort(child, "Fatal{RoleViolation, \"MGPipeSlots\"}");
-}
 
 // The four accessor drives share one shape: the BufferObject is constructed on the CLIENT
 // thread (its own resource_create publication is a legal client-side emit), and only the
 // accessor runs on the apply thread, where it must die at the accessor's own guard.
-#define MGL_BUFFER_GUARD_TEST(Name, Id, Call)                                                          TEST(RemoteGuards, Name) {                                                                                 const auto child = RunInChild([] {                                                                         StartControlSession();                                                                                 MG_State::GLState::BufferObject buffer(Id);                                                            Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting([](void* self) {                                                auto& buffer = *static_cast<MG_State::GLState::BufferObject*>(self);                                   Call;                                                                                                  return MOBILEGL_OK;                                                                                }, &buffer);                                                                                           ClientSessionInstance().Stop();                                                                    });                                                                                                    ExpectNamedAbort(child, "Fatal{RoleViolation, \"buffer-legacy-arm\"}");                           }
+#define MGL_BUFFER_GUARD_TEST(Name, Id, Call)                                                                          \
+    TEST(RemoteGuards, Name) {                                                                                         \
+        const auto child = RunInChild([] {                                                                             \
+            StartControlSession();                                                                                     \
+            MG_State::GLState::BufferObject buffer(Id);                                                                \
+            Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(                                                 \
+                [](void* self) {                                                                                       \
+                    auto& buffer = *static_cast<MG_State::GLState::BufferObject*>(self);                               \
+                    Call;                                                                                              \
+                    return MOBILEGL_OK;                                                                                \
+                },                                                                                                     \
+                &buffer);                                                                                              \
+            ClientSessionInstance().Stop();                                                                            \
+        });                                                                                                            \
+        ExpectNamedAbort(child, "Fatal{RoleViolation, \"buffer-legacy-arm\"}");                                        \
+    }
 MGL_BUFFER_GUARD_TEST(BufferMappedDataFromTheApplyThreadIsFatalByName, 703, (void)buffer.MappedData())
 MGL_BUFFER_GUARD_TEST(BufferIsMappedFromTheApplyThreadIsFatalByName, 704, (void)buffer.IsMapped())
 MGL_BUFFER_GUARD_TEST(BufferChangeSerialFromTheApplyThreadIsFatalByName, 705, (void)buffer.GetChangeSerial())
@@ -2307,9 +2441,8 @@ MGL_BUFFER_GUARD_TEST(BufferSyncPersistentMappedRangeFromTheApplyThreadIsFatalBy
 MGL_BUFFER_GUARD_TEST(BufferHasDefinedContentFromTheApplyThreadIsFatalByName, 707, (void)buffer.HasDefinedContent())
 #undef MGL_BUFFER_GUARD_TEST
 
-// Historical P5d/P5e probes remain named for compatibility. P5f retires both
-// scope exemptions, including barriered records; all allocator access on apply is
-// client-memory access regardless of whether that memory happens to be stable.
+// All allocator access on apply is client-memory access regardless of whether that memory
+// happens to be stable (P5f), so the allocator refuses it by name.
 TEST(RemoteGuards, AnAllocatorProbeFromTheApplyThreadOutsideEveryScopeIsFatalByName) {
     const auto child = RunInChild([] {
         StartControlSession();
@@ -2324,165 +2457,56 @@ TEST(RemoteGuards, AnAllocatorProbeFromTheApplyThreadOutsideEveryScopeIsFatalByN
     ExpectNamedAbort(child, "Fatal{RoleViolation, \"MGPipeSlots\"}");
 }
 
-// Construct on the client and run only HandleOf on apply. The false barrier stamp
-// keeps the original P5e scenario; the tests below add the old barriered loophole.
-TEST(RemoteGuards, AnAllocatorProbeInsideAnExemptionScopeFromTheApplyThreadIsFatalEvenAtTheOldDebtSites) {
-    struct Probe {
-        TestTextureTable* table;
-        MG_State::GLState::TextureObject2D* texture;
-    };
-    const auto child = RunInChild([] {
-        StartControlSession();
-        MG_State::GLState::TextureObject2D texture(46);
-        TestTextureTable table;
-        Probe probe{&table, &texture};
-        Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(
-            +[](void* self) -> MobileGLResult {
-                auto& probe = *static_cast<Probe*>(self);
-                // The record being applied is one the client did NOT park behind. The stamp is
-                // the thread_local the sink writes (ID-103), so setting it here puts this
-                // thread in exactly the state an unbarriered apply is in.
-                MG_Pipe::MGPipeApplierSetCurrentRecordBarriered(false);
-                const MG_Pipe::MGPipeFrontendKeyedRegistryScope frontendKeyedRegistry;
-                probe.table->HandleOf(probe.texture);
-                return MOBILEGL_OK;
-            },
-            &probe);
-        ClientSessionInstance().Stop();
-    });
-    ExpectNamedAbort(child, "Fatal{RoleViolation, \"MGPipeSlots\"}");
-}
-
-// P5f (fr): barriers and old named scopes no longer admit frontend identity.
-// Construct the object and table on the client so each death comes from the exact
-// probed member, not a constructor's resource_create or a missing record.
+// P5f (fr): a barriered record does not admit the client allocator either (the named scopes
+// that once exempted it were deleted at P13, with the last frontend-keyed backend entry).
 TEST(RemoteGuards, BarrieredLegacyScopesCannotExemptAllocator) {
     for (const auto backend : {BackendType::DirectGLES, BackendType::DirectVulkan}) {
         const auto child = RunInChild([backend] {
             StartControlSession();
             auto selectedBackend = backend;
-            Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(+[](void* self) -> MobileGLResult {
-                MG_Pipe::MGPipeApplierSetCurrentRecordBarriered(true);
-                MG_Config::ActiveBackendType = *static_cast<BackendType*>(self);
-                const MG_Pipe::MGPipeFrontendKeyedRegistryScope registryScope;
-                const MG_Pipe::MagmaP7AllocatorDebtScope magmaScope;
-                // HighWater had no per-method guard in the old implementation.
-                (void)MGPipeSlots().HighWater(MGPipeKind::Texture);
-                return MOBILEGL_OK;
-            }, &selectedBackend);
+            Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(
+                +[](void* self) -> MobileGLResult {
+                    MG_Pipe::MGPipeApplierSetCurrentRecordBarriered(true);
+                    MG_Config::ActiveBackendType = *static_cast<BackendType*>(self);
+                    // HighWater had no per-method guard in the old implementation.
+                    (void)MGPipeSlots().HighWater(MGPipeKind::Texture);
+                    return MOBILEGL_OK;
+                },
+                &selectedBackend);
             ClientSessionInstance().Stop();
         });
         ExpectNamedAbort(child, "Fatal{RoleViolation, \"MGPipeSlots\"}");
-    }
-}
-
-TEST(RemoteGuards, BarrieredFrontendRegistryMembersRefuseBothLegacyScopes) {
-    struct Probe {
-        TestTextureTable* table;
-        SharedPtr<MG_State::GLState::TextureObject2D>* texture;
-        MGPipeHandle handle;
-        int operation;
-    };
-    const char* members[] = {"HandleOf", "GetOrCreate(StatePtr)", "NoteStateForHandle", "StateForHandle"};
-    for (int operation = 0; operation != 4; ++operation) {
-        SCOPED_TRACE(members[operation]);
-        const auto child = RunInChild([operation] {
-            StartControlSession();
-            auto texture = MakeShared<MG_State::GLState::TextureObject2D>(47);
-            TestTextureTable table;
-            table.GetOrCreate(texture) = MakeShared<FakeTwin>();
-            Probe probe{&table, &texture, table.HandleOf(texture.get()), operation};
-            Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(+[](void* self) -> MobileGLResult {
-                auto& probe = *static_cast<Probe*>(self);
-                MG_Pipe::MGPipeApplierSetCurrentRecordBarriered(true);
-                MG_Config::ActiveBackendType = BackendType::DirectVulkan;
-                const MG_Pipe::MGPipeFrontendKeyedRegistryScope registryScope;
-                const MG_Pipe::MagmaP7AllocatorDebtScope magmaScope;
-                switch (probe.operation) {
-                case 0: probe.table->HandleOf(probe.texture->get()); break;
-                case 1: probe.table->GetOrCreate(*probe.texture); break;
-                case 2: probe.table->NoteStateForHandle(probe.handle, *probe.texture); break;
-                case 3: probe.table->StateForHandle(probe.handle); break;
-                }
-                return MOBILEGL_OK;
-            }, &probe);
-            ClientSessionInstance().Stop();
-        });
-        ExpectNamedAbort(child, "Fatal{RoleViolation, \"MGPipeSlots\"}");
-        EXPECT_NE(child.Log.find(std::string{"BackendSlotTable::"} + members[operation]), std::string::npos);
-    }
-}
-
-TEST(RemoteGuards, LegacyRegistryWrapperCannotExposeFrontendKeysOnApply) {
-    using Registry = MG_Backend::DirectGLES::StateBackendObjectRegistry<
-        MG_State::GLState::TextureObject2D, FakeTwin, MGPipeKind::Texture>;
-    struct Probe { Registry* registry; SharedPtr<MG_State::GLState::TextureObject2D>* texture; int operation; };
-    for (int operation = 0; operation != 3; ++operation) {
-        const auto child = RunInChild([operation] {
-            StartControlSession();
-            auto texture = MakeShared<MG_State::GLState::TextureObject2D>(48);
-            Registry registry;
-            Probe probe{&registry, &texture, operation};
-            Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(+[](void* self) -> MobileGLResult {
-                auto& probe = *static_cast<Probe*>(self);
-                MG_Pipe::MGPipeApplierSetCurrentRecordBarriered(true);
-                const MG_Pipe::MGPipeFrontendKeyedRegistryScope scope;
-                switch (probe.operation) {
-                case 0: probe.registry->Find(probe.texture->get()); break;
-                case 1: probe.registry->GetOrCreate(*probe.texture); break;
-                case 2: (void)probe.registry->begin(); break;
-                }
-                return MOBILEGL_OK;
-            }, &probe);
-            ClientSessionInstance().Stop();
-        });
-        ExpectNamedAbort(child, "Fatal{RoleViolation, \"MGPipeSlots\"}");
-        EXPECT_NE(child.Log.find("BackendSlotTable::Registry."), std::string::npos);
     }
 }
 
 TEST(RemoteGuards, HandleRegistryMembersWorkOnBarrieredAndUnbarrieredApply) {
     const auto child = RunInChild([] {
         StartControlSession();
-        Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(+[](void*) -> MobileGLResult {
-            TestTextureTable table;
-            for (const bool barriered : {true, false}) {
-                MG_Pipe::MGPipeApplierSetCurrentRecordBarriered(barriered);
-                const MGPipeHandle handle{71, barriered ? 1u : 2u};
-                auto& twin = table.GetOrCreate(handle);
-                twin = MakeShared<FakeTwin>();
-                twin->marker = 19;
-                auto* found = table.FindByHandle(handle);
-                if (!found || !*found || (*found)->marker != 19) _exit(81);
-                unsigned live = 0;
-                table.ForEachLive([&](MGPipeHandle actual, const auto& backend) {
-                    if (actual.Slot != handle.Slot || actual.Gen != handle.Gen || backend->marker != 19) _exit(82);
-                    ++live;
-                });
-                if (live != 1 || !table.ReleaseByHandle(handle) || table.FindByHandle(handle)) _exit(83);
-            }
-            return MOBILEGL_OK;
-        }, nullptr);
-        ClientSessionInstance().Stop();
-    });
-    ASSERT_TRUE(WIFEXITED(child.Status)) << child.Log;
-    EXPECT_EQ(WEXITSTATUS(child.Status), 0) << child.Log;
-}
-
-// A marker held by the GL thread never affects the apply guard either.
-TEST(RemoteGuards, AnExemptionScopeHeldOnTheGLThreadDoesNotExemptTheApplyThread) {
-    const auto child = RunInChild([] {
-        StartControlSession();
-        const MG_Pipe::MGPipeFrontendKeyedRegistryScope frontendKeyedRegistry;
         Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(
             +[](void*) -> MobileGLResult {
-                MG_Pipe::MGPipeRefuseAllocatorFromApplyThread("FindByLifetimeId");
+                TestTextureTable table;
+                for (const bool barriered : {true, false}) {
+                    MG_Pipe::MGPipeApplierSetCurrentRecordBarriered(barriered);
+                    const MGPipeHandle handle{71, barriered ? 1u : 2u};
+                    auto& twin = table.GetOrCreate(handle);
+                    twin = MakeShared<FakeTwin>();
+                    twin->marker = 19;
+                    auto* found = table.FindByHandle(handle);
+                    if (!found || !*found || (*found)->marker != 19) _exit(81);
+                    unsigned live = 0;
+                    table.ForEachLive([&](MGPipeHandle actual, const auto& backend) {
+                        if (actual.Slot != handle.Slot || actual.Gen != handle.Gen || backend->marker != 19) _exit(82);
+                        ++live;
+                    });
+                    if (live != 1 || !table.ReleaseByHandle(handle) || table.FindByHandle(handle)) _exit(83);
+                }
                 return MOBILEGL_OK;
             },
             nullptr);
         ClientSessionInstance().Stop();
     });
-    ExpectNamedAbort(child, "Fatal{RoleViolation, \"MGPipeSlots\"}");
+    ASSERT_TRUE(WIFEXITED(child.Status)) << child.Log;
+    EXPECT_EQ(WEXITSTATUS(child.Status), 0) << child.Log;
 }
 
 TEST(RemoteGuards, CapsMirrorFallbackWithNoServerBackendIsFatalByName) {
@@ -2505,7 +2529,7 @@ TEST(RemoteGuards, CapsMirrorFallbackWithNoServerBackendIsFatalByName) {
 //
 //   AllocateStorage, TruncateMipmapLevels, UpdateMipmapSubData, MapMipmapData,
 //   MarkStorageDirty, MarkStorageDirtyRegion, IsStorageDirty, GetStorageDirtyRegion,
-//   GetStorageDirtyRects
+//   GetStorageDirtyRects, GetStorageDirtyFootprint (P11 M2)
 //
 // P5e (tx2): THE SHAPE READS JOIN THE LIST, and the sentence that stood here is why they could
 // not before - "the per-draw binding walk reads them every draw". P5e is the commit that makes
@@ -2524,25 +2548,24 @@ TEST(RemoteGuards, CapsMirrorFallbackWithNoServerBackendIsFatalByName) {
 // parked in its own wait. Still NOT in the list: GetUploadTargets / GetTarget / IsComplete,
 // which are TextureObject's own and not MipmapStorage's - their rows retire with the object
 // class in P7/P9.
-#define MGL_TEXTURE_GUARD_TEST(Name, Id, Call)                                                         \
-    TEST(RemoteGuards, Name) {                                                                         \
-        const auto child = RunInChild([] {                                                             \
-            StartControlSession();                                                                     \
-            MG_State::GLState::TextureObject2D texture(Id);                                            \
-            Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(                                                \
-                [](void* self) {                                                                       \
-                    auto& texture = *static_cast<MG_State::GLState::TextureObject2D*>(self);           \
-                    Call;                                                                              \
-                    return MOBILEGL_OK;                                                                \
-                },                                                                                     \
-                &texture);                                                                             \
-            ClientSessionInstance().Stop();                                                            \
-        });                                                                                            \
-        ExpectNamedAbort(child, "Fatal{RoleViolation, \"texture-legacy-arm\"}");                       \
+#define MGL_TEXTURE_GUARD_TEST(Name, Id, Call)                                                                         \
+    TEST(RemoteGuards, Name) {                                                                                         \
+        const auto child = RunInChild([] {                                                                             \
+            StartControlSession();                                                                                     \
+            MG_State::GLState::TextureObject2D texture(Id);                                                            \
+            Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(                                                 \
+                [](void* self) {                                                                                       \
+                    auto& texture = *static_cast<MG_State::GLState::TextureObject2D*>(self);                           \
+                    Call;                                                                                              \
+                    return MOBILEGL_OK;                                                                                \
+                },                                                                                                     \
+                &texture);                                                                                             \
+            ClientSessionInstance().Stop();                                                                            \
+        });                                                                                                            \
+        ExpectNamedAbort(child, "Fatal{RoleViolation, \"texture-legacy-arm\"}");                                       \
     }
 MGL_TEXTURE_GUARD_TEST(TextureAllocateStorageFromTheApplyThreadIsFatalByName, 711,
-                       texture.AllocateStorage(TextureUploadTarget::Texture2D, 0,
-                                               {{4, 4, 1}, 64}))
+                       texture.AllocateStorage(TextureUploadTarget::Texture2D, 0, {{4, 4, 1}, 64}))
 MGL_TEXTURE_GUARD_TEST(TextureTruncateMipmapLevelsFromTheApplyThreadIsFatalByName, 712,
                        texture.TruncateMipmapLevels(TextureUploadTarget::Texture2D, 1))
 MGL_TEXTURE_GUARD_TEST(TextureUpdateMipmapSubDataFromTheApplyThreadIsFatalByName, 713,
@@ -2552,15 +2575,19 @@ MGL_TEXTURE_GUARD_TEST(TextureMapMipmapDataFromTheApplyThreadIsFatalByName, 714,
 MGL_TEXTURE_GUARD_TEST(TextureMarkStorageDirtyFromTheApplyThreadIsFatalByName, 715,
                        texture.MarkStorageDirty(TextureUploadTarget::Texture2D, 0, true))
 MGL_TEXTURE_GUARD_TEST(TextureMarkStorageDirtyRegionFromTheApplyThreadIsFatalByName, 716,
-                       texture.MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0,
-                                                      {0, 0, 0}, {1, 1, 1}))
+                       texture.MarkStorageDirtyRegion(TextureUploadTarget::Texture2D, 0, {0, 0, 0}, {1, 1, 1}))
 MGL_TEXTURE_GUARD_TEST(TextureIsStorageDirtyFromTheApplyThreadIsFatalByName, 717,
                        (void)texture.IsStorageDirty(TextureUploadTarget::Texture2D, 0))
 MGL_TEXTURE_GUARD_TEST(TextureGetStorageDirtyRegionFromTheApplyThreadIsFatalByName, 718,
                        (void)texture.GetStorageDirtyRegion(TextureUploadTarget::Texture2D, 0))
 MGL_TEXTURE_GUARD_TEST(TextureGetStorageDirtyRectsFromTheApplyThreadIsFatalByName, 719,
-                       (void)texture.GetStorageDirtyRects(TextureUploadTarget::Texture2D, 0,
-                                                          nullptr, 0))
+                       (void)texture.GetStorageDirtyRects(TextureUploadTarget::Texture2D, 0, nullptr, 0))
+// P11 M2: dev 9524c688's exact dirty footprint joins the dirty model's rows. The server's
+// footprint is the record's region list (Managers.cpp's handle arm), never this accessor.
+MGL_TEXTURE_GUARD_TEST(TextureGetStorageDirtyFootprintFromTheApplyThreadIsFatalByName, 720, ([&texture] {
+                           Vector<MG_State::GLState::MipmapDirtyRegion> footprint;
+                           texture.GetStorageDirtyFootprint(TextureUploadTarget::Texture2D, 0, footprint);
+                       }()))
 // ---- P5e (tx2): the seven shape reads the P4a/P5c list exempted ----------------------------
 MGL_TEXTURE_GUARD_TEST(TextureGetMipmapLevelCountFromTheApplyThreadIsFatalByName, 721,
                        (void)texture.GetMipmapLevelCount())
@@ -2629,7 +2656,7 @@ TEST(RemoteGuards, ClientPipeInputsFillWithTheApplierIdleIsAllowed) {
 
 // ===========================================================================================
 // P5e (ra) - the wait rule, the present credit and gPipeInputs' ownership
-// (MG_Remote/CONTRACT-P5E.md §1, §2.3, §2.4, §3.1, §3.3, §3.5)
+// (§1, §2.3, §2.4, §3.1, §3.3, §3.5)
 // ===========================================================================================
 //
 // EVERY CASE BELOW ARMS RUN-AHEAD BY PUBLISHING THE CAP BIT, because that is the only thing
@@ -2646,8 +2673,10 @@ void StartRunAheadSession() {
     ::alarm(15);
     MG_Config::Transport = MG_Config::TransportMode::InProcess;
     MG_Config::Ipc.RunAhead = 1;
-    Srv::ServerSessionInstance().SetCapabilityBits(
-        static_cast<Uint64>(MG_Pipe::kCapRunAheadApply));
+    // The run-ahead guards below are the SHARED-block rules; the dual block (the default since
+    // P15) makes a barriered fill the client's own and is covered by DualBlockScenario.
+    MG_Config::Ipc.RoleSplitState = false;
+    Srv::ServerSessionInstance().SetCapabilityBits(static_cast<Uint64>(MG_Pipe::kCapRunAheadApply));
     Srv::ServerSessionInstance().SetConsumedSubsystems(kMGPipeSubsystemsMigratedAtP4a);
     // The test peer publishes the first snapshot through the real handshake.
     Srv::ServerSessionInstance().SetBackend(ControlCapsPeer());
@@ -2697,30 +2726,6 @@ TEST(RemoteRunAhead, TheKnobAloneDoesNotArmRunAheadWithoutTheServersCapBit) {
     ExpectChildSuccess(child);
 }
 
-// §1 again, from the other side: MOBILEGL_IPC_VERB_BARRIER=0 is the LOCKSTEP arm's negative
-// control and it disarms run-ahead outright, because the barrier is the first term of the
-// conjunction. Under run-ahead its documented red is the first barriered row's stale pull -
-// that one is a scenario, not a unit case; what is pinned here is that the two controls do not
-// silently compose into a third mode nobody designed.
-TEST(RemoteRunAhead, ClearingTheVerbBarrierDisarmsRunAheadEvenWithTheCapBit) {
-    const auto child = RunInChild([] {
-        MG_Config::Ipc.RunAhead = 1;
-        MG_Config::Ipc.VerbBarrier = 0;
-        ::alarm(15);
-        MG_Config::Transport = MG_Config::TransportMode::InProcess;
-        Srv::ServerSessionInstance().SetCapabilityBits(
-            static_cast<Uint64>(MG_Pipe::kCapRunAheadApply));
-        Srv::ServerSessionInstance().SetConsumedSubsystems(kMGPipeSubsystemsMigratedAtP4a);
-        Srv::ServerSessionInstance().SetBackend(ControlCapsPeer());
-        if (ClientSessionInstance().Start(MG_Config::TransportMode::InProcess, {}) != MOBILEGL_OK) {
-            ::_exit(81);
-        }
-        if (ClientSessionInstance().RunAheadArmed()) ::_exit(101);
-        ClientSessionInstance().Stop();
-    });
-    ExpectChildSuccess(child);
-}
-
 // §2.4's RED-ONCE, BY COUNT. With a credit of 1 the client may have one present in flight, so
 // the second and third presents each pay the credit before they encode - `credit-waits` is 2
 // after three presents and the present-ack watermark has reached 2. Delete the
@@ -2745,8 +2750,7 @@ TEST(RemoteRunAhead, ACreditOneClientPaysTheCreditAtEveryPresentAfterTheFirst) {
         if (session.PresentCreditWaits() != 2) ::_exit(103);
         // ONE CREDIT PER SWAP, in the client's own 1-based space: the server returned the
         // second present's credit, so the watermark is at least 2.
-        if (session.Control() == nullptr ||
-            session.Control()->Progress.presentAckSerial.load() < 2u) {
+        if (session.Control() == nullptr || session.Control()->Progress.presentAckSerial.load() < 2u) {
             ::_exit(104);
         }
         session.Stop();
@@ -2887,6 +2891,110 @@ TEST(RemoteRunAhead, AnIndexedDrawVerbIsUnbarrieredAndTouchesPipeInputsNotAtAll)
     ExpectChildSuccess(child);
 }
 
+// P15: FIRE-AND-FORGET IS THE DEFAULT. The texture-op copies, mip generation and the transform
+// feedback span calls owe the client no answer, so under run-ahead each publishes and returns.
+// The wait classes are pinned at compile time (the red: put any of them back to kWaitApplied and
+// this file stops compiling); the case below proves the client really does not wait on them.
+static_assert(MGPipeWaitClassFor(MGPWireOp::GenerateMipmap) == kWaitNone);
+static_assert(MGPipeWaitClassFor(MGPWireOp::ResourceCopyRegion) == kWaitNone);
+static_assert(MGPipeWaitClassFor(MGPWireOp::CopyFramebufferToTexture) == kWaitNone);
+static_assert(MGPipeWaitClassFor(MGPWireOp::BeginStreamOutput) == kWaitNone);
+static_assert(MGPipeWaitClassFor(MGPWireOp::EndStreamOutput) == kWaitNone);
+static_assert(MGPipeWaitClassFor(MGPWireOp::PauseStreamOutput) == kWaitNone);
+static_assert(MGPipeWaitClassFor(MGPWireOp::ResumeStreamOutput) == kWaitNone);
+static_assert(MGPipeWaitClassFor(MGPWireOp::BindStreamOutput) == kWaitNone);
+static_assert(MGPipeWaitClassFor(MGPWireOp::SetStorageBlockBinding) == kWaitNone);
+
+struct AcceptAllPeer : Codec::WireVerbSink {
+    Bool OnGenerateMipmap(const MGPMipPlan&) override { return true; }
+    Bool OnResourceCopyRegion(const MGPCopyRegion&) override { return true; }
+    Bool OnCopyFramebufferToTexture(const MGPCopyFromFramebuffer&) override { return true; }
+    Bool OnBeginStreamOutput(const MGPStreamOutputBegin&) override { return true; }
+    Bool OnEndStreamOutput(const MGPXfbAccounting&) override { return true; }
+    Bool OnPauseStreamOutput(const MGPStreamOutputControl&) override { return true; }
+    Bool OnResumeStreamOutput(const MGPStreamOutputControl&) override { return true; }
+    Bool OnBindStreamOutput(const MGPStreamOutputBind&) override { return true; }
+    void Install() {
+        if (Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(
+                [](void* self) {
+                    auto& decoder = Srv::ServerSessionInstance().Applier().*PeerMember(DecoderTag{});
+                    decoder.SetVerbSink(static_cast<AcceptAllPeer*>(self));
+                    return MOBILEGL_OK;
+                },
+                this) != MOBILEGL_OK) {
+            ::_exit(82);
+        }
+    }
+};
+
+TEST(RemoteRunAhead, FireAndForgetRowsDoNotWaitForTheirApply) {
+    const auto child = RunInChild([] {
+        StartRunAheadSession();
+        AcceptAllPeer peer;
+        peer.Install();
+        ClientSession& session = ClientSessionInstance();
+        const Uint64 before = session.RecordWaits();
+        const auto emit = [&](MGPWireOp op, const auto& payload) {
+            session.EmitAndWait(op, &payload, sizeof(payload), nullptr, 0, nullptr, 0, nullptr);
+        };
+        emit(MGPWireOp::GenerateMipmap, MGPMipPlan{});
+        emit(MGPWireOp::ResourceCopyRegion, MGPCopyRegion{});
+        emit(MGPWireOp::CopyFramebufferToTexture, MGPCopyFromFramebuffer{});
+        emit(MGPWireOp::BindStreamOutput, MGPStreamOutputBind{});
+        emit(MGPWireOp::BeginStreamOutput, MGPStreamOutputBegin{});
+        emit(MGPWireOp::PauseStreamOutput, MGPStreamOutputControl{});
+        emit(MGPWireOp::ResumeStreamOutput, MGPStreamOutputControl{});
+        emit(MGPWireOp::EndStreamOutput, MGPXfbAccounting{});
+        if (session.RecordWaits() != before) ::_exit(121);
+        session.Stop();
+    });
+    ExpectChildSuccess(child);
+}
+
+// P15: a create is fire-and-forget under run-ahead. The handle is the client's own allocation
+// and the server's accept is derivable (it declines only protocol corruption or a family with no
+// consumer, which the client never emits for), so the call publishes and returns with a
+// provisional accept instead of waiting for the answer.
+//
+// THE RED (done once while writing it): drop Wire_ResourceCreate's run-ahead fast path and the
+// call takes the blocking path, so RecordWaits() moves and the child exits 112.
+TEST(RemoteRunAhead, AResourceCreateDoesNotWaitForItsAnswer) {
+    const auto child = RunInChild([] {
+        StartRunAheadSession();
+        ClientSession& session = ClientSessionInstance();
+        const Uint64 before = session.RecordWaits();
+        MG_Pipe::MGPResourceDesc desc{};
+        desc.Resource = MG_Pipe::MGPipeHandle{MG_Pipe::kMGPipeFirstAllocatableSlot, 1};
+        desc.Target = MG_Pipe::kMGPipeResourceTargetBuffer;
+        desc.Width = 64;
+        MG_Pipe::MGPReplySlot reply = MG_Pipe::MGPipeMintReplySlot();
+        MG_Pipe::gMGPipeScreen.ResourceCreate(&desc, &reply);
+        if (!MG_Pipe::MGPipeTakeReplyBool(reply, "resource_create")) ::_exit(111);
+        if (session.RecordWaits() != before) ::_exit(112);
+        session.Stop();
+    });
+    ExpectChildSuccess(child);
+}
+
+// P15: the blit family. Every blit reaches the validate point as BlitNamedFramebuffer and
+// publishes one `blit` record (kWaitNone, stamped as BlitFramebuffer), so it is unbarriered: no
+// fill and no applier quiesce. A barriered answer here was a forced wait once per frame on FCL
+// (MC blits its main target to the window every frame).
+//
+// THE RED (done once while writing it): take the blit rows out of MGP_VERB_RECORD_OP_LIST's
+// answer and this case aborts with Fatal{RoleViolation, "gPipeInputs"}.
+TEST(RemoteRunAhead, ABlitNamedVerbIsUnbarrieredAndTouchesPipeInputsNotAtAll) {
+    const auto child = RunInChild([] {
+        StartRunAheadSession();
+        ClientSession::NoteApplyThreadEnteredApplier();
+        MGPipeValidateForVerb(MGPipeVerb::BlitNamedFramebuffer);
+        ClientSession::NoteApplyThreadLeftApplier();
+        MGPipeLeaveVerb();
+        ClientSessionInstance().Stop();
+    });
+    ExpectChildSuccess(child);
+}
+
 // §3.3's RED-ONCE, and the one that turns the strict lane into a gate. The probe is the
 // sticky forward itself, run on the apply thread inside a server-stamped verb with the
 // current record marked UNBARRIERED - which is the state the sink puts that thread in for
@@ -2972,7 +3080,8 @@ TEST(RemoteRunAhead, AnEventBurstBehindAnUnwaitedSequenceFlowControlsInsteadOfAb
         Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(
             +[](void*) -> MobileGLResult {
                 MG_Pipe::MGPRange ranges[64];
-                for (Uint32 r = 0; r < 64; ++r) ranges[r] = MG_Pipe::MGPRange{r * 64ull, 64ull};
+                for (Uint32 r = 0; r < 64; ++r)
+                    ranges[r] = MG_Pipe::MGPRange{r * 64ull, 64ull};
                 for (Uint32 i = 0; i < 3000; ++i) {
                     MG_Pipe::gMGPipeCallbacks.OnGpuWritten(MG_Pipe::MGPipeHandle{7, 1}, 64, ranges);
                 }
@@ -2986,6 +3095,111 @@ TEST(RemoteRunAhead, AnEventBurstBehindAnUnwaitedSequenceFlowControlsInsteadOfAb
         // and P5C's §4.4 refuses it - a writeback or a GPU-write mark that did not arrive is a
         // stale buffer, not a missing statistic.
         if (delivered.load() < 3000u) ::_exit(101);
+        ClientSessionInstance().Stop();
+    });
+    ExpectChildSuccess(child);
+}
+
+#include <MG_State/EGLState/Core.h>
+
+// THE SERVER WINDOW'S EXTENT AFTER THE CREATION. A server whose window changed size republishes its
+// extent - Espryt at the present after the change (RepublishServerWindowExtentIfMoved), Magma when its
+// swapchain is rebuilt for it - as one surface-changed event carrying the new size. The client's drain
+// must then make eglQuerySurface(EGL_WIDTH/EGL_HEIGHT) answer it for the server-owned window surface
+// (what a headless compositor sizes its output from) and reallocate the default framebuffer's
+// attachments at it; a format-only event must change no size. Red with the drain's
+// ApplyServerOwnedSurfaceExtent call deleted (exit 93: the query keeps 1920x1080) and with
+// ApplySurfaceChangedToClient's extent arm deleted (exit 94: the color stays at the placeholder's).
+TEST(RemoteRunAhead, ARepublishedServerWindowExtentResizesTheServerOwnedSurfaceAndTheDefaultFramebuffer) {
+    const auto child = RunInChild([] {
+        StartRunAheadSession();
+        // The client's EGL state with one server-owned window surface, as its creation leaves it.
+        MG_State::pEGLContext = MakeUnique<MG_State::EGLState::EGLContext>();
+        const EGLDisplay dpy = MG_State::pEGLContext->GetDisplay(EGL_DEFAULT_DISPLAY);
+        EGLint major = 0;
+        EGLint minor = 0;
+        (void)MG_State::pEGLContext->InitializeDisplay(dpy, &major, &minor);
+        const EGLint configAttribs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_NONE};
+        EGLConfig config = nullptr;
+        EGLint count = 0;
+        (void)MG_State::pEGLContext->ChooseConfig(dpy, configAttribs, &config, 1, &count);
+        const EGLSurface surface =
+            MG_State::pEGLContext->CreateServerOwnedWindowSurface(dpy, config, nullptr, 1920, 1080, false);
+        if (surface == EGL_NO_SURFACE) ::_exit(90);
+        ClientSessionInstance().NoteServerOwnedWindowSurface(surface, 1920, 1080);
+        // The default framebuffer's placeholder attachments (MG_Impl::Init's shape).
+        const auto placeholder = [](TextureInternalFormat format) {
+            auto texture = MakeShared<MG_State::GLState::TextureObject2D>(0);
+            texture->SetInternalFormat(format);
+            texture->AllocateStorage(TextureUploadTarget::Texture2D, 0, {{512, 512, 1}, 0});
+            return texture;
+        };
+        auto& defaultFramebuffer = MG_Impl::GLImpl::FramebufferImpl::pDefaultFramebufferInfo;
+        defaultFramebuffer = MakeUnique<MG_Impl::GLImpl::FramebufferImpl::DefaultFramebufferInfo>(
+            MG_Impl::GLImpl::FramebufferImpl::DefaultFramebufferInfo{
+                nullptr, placeholder(TextureInternalFormat::RGBA8),
+                placeholder(TextureInternalFormat::Depth32FStencil8),
+                placeholder(TextureInternalFormat::Depth32FStencil8)});
+        const auto query = [&](EGLint attribute) {
+            EGLint value = -1;
+            (void)MG_State::pEGLContext->QuerySurface(dpy, surface, attribute, &value);
+            return value;
+        };
+        if (query(EGL_WIDTH) != 1920 || query(EGL_HEIGHT) != 1080) ::_exit(91);
+
+        // The server's republish, from the apply thread like the backend's own.
+        static MG_Pipe::MGPSurfaceInfo s_info{};
+        s_info = MG_Pipe::MGPSurfaceInfo{};
+        s_info.Width = 2560;
+        s_info.Height = 1600;
+        s_info.InternalFormat = static_cast<Uint32>(TextureInternalFormat::Depth24Stencil8);
+        s_info.Samples = 1;
+        s_info.Layers = 1;
+        s_info.IsDefault = 1;
+        const auto republish = [] {
+            Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(
+                +[](void*) -> MobileGLResult {
+                    MG_Pipe::gMGPipeCallbacks.OnSurfaceChanged(&s_info);
+                    return MOBILEGL_OK;
+                },
+                nullptr);
+        };
+        republish();
+        if (ClientSessionInstance().DrainPublishedEvents() < 1u) ::_exit(92);
+        if (query(EGL_WIDTH) != 2560 || query(EGL_HEIGHT) != 1600) ::_exit(93);
+        const IntVec3 color =
+            static_cast<MG_State::GLState::TextureObject2D*>(defaultFramebuffer->colorAttachment.get())
+                ->GetMipmapTexelSize(TextureUploadTarget::Texture2D, 0);
+        const IntVec3 depth =
+            static_cast<MG_State::GLState::TextureObject2D*>(defaultFramebuffer->depthAttachment.get())
+                ->GetMipmapTexelSize(TextureUploadTarget::Texture2D, 0);
+        if (color.x() != 2560 || color.y() != 1600 || depth.x() != 2560 || depth.y() != 1600) ::_exit(94);
+
+        // A format-only event (a pbuffer's, a client-named window's) says nothing about the size.
+        s_info.Width = 0;
+        s_info.Height = 0;
+        republish();
+        if (ClientSessionInstance().DrainPublishedEvents() < 1u) ::_exit(95);
+        if (query(EGL_WIDTH) != 2560 || query(EGL_HEIGHT) != 1600) ::_exit(96);
+
+        // AN APPLICATION THAT POLLS THE SIZE WHILE IT DRAWS NOTHING (the compositor's timer): the next
+        // resize is published and nothing drains it - no verb, no make-current - but eglQuerySurface
+        // itself takes it in. Red with BackendObject_Remote::RefreshSurfaceExtent a no-op (exit 97).
+        MG_Backend::pActiveBackendObject = MakeUnique<BackendObject_Remote>();
+        s_info.Width = 2560;
+        s_info.Height = 1412;
+        republish();
+        EGLint polledWidth = -1;
+        EGLint polledHeight = -1;
+        if (MG_Impl::EGLImpl::QuerySurface(dpy, surface, EGL_WIDTH, &polledWidth) != EGL_TRUE ||
+            MG_Impl::EGLImpl::QuerySurface(dpy, surface, EGL_HEIGHT, &polledHeight) != EGL_TRUE ||
+            polledWidth != 2560 || polledHeight != 1412)
+            ::_exit(97);
+        MG_Backend::pActiveBackendObject.reset();
+
+        defaultFramebuffer.reset();
+        ClientSessionInstance().ForgetServerOwnedWindowSurface(surface);
+        MG_State::pEGLContext.reset();
         ClientSessionInstance().Stop();
     });
     ExpectChildSuccess(child);
@@ -3014,9 +3228,8 @@ namespace {
     }
 
     Uint64 MillisecondsSince(std::chrono::steady_clock::time_point start) {
-        return static_cast<Uint64>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                       std::chrono::steady_clock::now() - start)
-                                       .count());
+        return static_cast<Uint64>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
     }
 } // namespace
 
@@ -3036,7 +3249,8 @@ TEST(RemoteRunAhead, AStonewallingClientForfeitsTheReverseChannelWithinTheWaitKn
         Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(
             +[](void*) -> MobileGLResult {
                 MG_Pipe::MGPRange ranges[64];
-                for (Uint32 r = 0; r < 64; ++r) ranges[r] = MG_Pipe::MGPRange{r * 64ull, 64ull};
+                for (Uint32 r = 0; r < 64; ++r)
+                    ranges[r] = MG_Pipe::MGPRange{r * 64ull, 64ull};
                 for (Uint32 i = 0; i < 3000; ++i) {
                     MG_Pipe::gMGPipeCallbacks.OnGpuWritten(MG_Pipe::MGPipeHandle{7, 1}, 64, ranges);
                 }
@@ -3058,8 +3272,7 @@ TEST(RemoteRunAhead, AStonewallingClientForfeitsTheReverseChannelWithinTheWaitKn
         ClientSessionInstance().Stop();
     });
     ExpectChildSuccess(child);
-    EXPECT_NE(child.Log.find("ReverseChannelForfeit{NotDraining} - kEventGpuWritten"), std::string::npos)
-        << child.Log;
+    EXPECT_NE(child.Log.find("ReverseChannelForfeit{NotDraining} - kEventGpuWritten"), std::string::npos) << child.Log;
     EXPECT_NE(child.Log.find("mgl-srv-apply stops on ReverseChannelForfeit"), std::string::npos) << child.Log;
     EXPECT_EQ(child.Log.find("Fatal{EventRingOverflow"), std::string::npos) << child.Log;
 }
@@ -3104,7 +3317,8 @@ TEST(RemoteRunAhead, ATricklingClientGetsTheWholeWaitThenForfeitsByNameInsteadOf
                     MG_Pipe::gMGPipeCallbacks.OnGpuWritten(MG_Pipe::MGPipeHandle{7, 1}, 1, &one);
                 }
                 MG_Pipe::MGPRange ranges[64];
-                for (Uint32 r = 0; r < 64; ++r) ranges[r] = MG_Pipe::MGPRange{r * 64ull, 64ull};
+                for (Uint32 r = 0; r < 64; ++r)
+                    ranges[r] = MG_Pipe::MGPRange{r * 64ull, 64ull};
                 for (Uint32 i = 0; i < 16; ++i) {
                     MG_Pipe::gMGPipeCallbacks.OnGpuWritten(MG_Pipe::MGPipeHandle{7, 1}, 64, ranges);
                 }
@@ -3126,8 +3340,7 @@ TEST(RemoteRunAhead, ATricklingClientGetsTheWholeWaitThenForfeitsByNameInsteadOf
         ClientSessionInstance().Stop();
     });
     ExpectChildSuccess(child);
-    EXPECT_NE(child.Log.find("ReverseChannelForfeit{TooSlow} - kEventGpuWritten"), std::string::npos)
-        << child.Log;
+    EXPECT_NE(child.Log.find("ReverseChannelForfeit{TooSlow} - kEventGpuWritten"), std::string::npos) << child.Log;
     EXPECT_EQ(child.Log.find("Fatal{EventRingOverflow"), std::string::npos) << child.Log;
 }
 
@@ -3150,7 +3363,8 @@ TEST(RemoteRunAhead, AStopWhileTheServerWaitsForADrainEndsTheWaitByNameInsteadOf
             (void)Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(
                 +[](void*) -> MobileGLResult {
                     MG_Pipe::MGPRange ranges[64];
-                    for (Uint32 r = 0; r < 64; ++r) ranges[r] = MG_Pipe::MGPRange{r * 64ull, 64ull};
+                    for (Uint32 r = 0; r < 64; ++r)
+                        ranges[r] = MG_Pipe::MGPRange{r * 64ull, 64ull};
                     for (Uint32 i = 0; i < 3000; ++i) {
                         MG_Pipe::gMGPipeCallbacks.OnGpuWritten(MG_Pipe::MGPipeHandle{7, 1}, 64, ranges);
                     }
@@ -3178,8 +3392,7 @@ TEST(RemoteRunAhead, AStopWhileTheServerWaitsForADrainEndsTheWaitByNameInsteadOf
         ClientSessionInstance().Stop();
     });
     ExpectChildSuccess(child);
-    EXPECT_NE(child.Log.find("ReverseChannelForfeit{Stopped} - kEventGpuWritten"), std::string::npos)
-        << child.Log;
+    EXPECT_NE(child.Log.find("ReverseChannelForfeit{Stopped} - kEventGpuWritten"), std::string::npos) << child.Log;
     EXPECT_EQ(child.Log.find("Fatal{ApplyThreadJoinTimeout"), std::string::npos) << child.Log;
     EXPECT_EQ(child.Log.find("Fatal{EventRingOverflow"), std::string::npos) << child.Log;
 }
@@ -3193,8 +3406,7 @@ TEST(RemoteGuards, ADeferredDestroyFromAnUnbarrieredApplyIsFatalUnderStrict) {
         Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(
             +[](void*) -> MobileGLResult {
                 MG_Pipe::MGPipeApplierSetCurrentRecordBarriered(false);
-                (void)MG_Pipe::MGPipeDeferDestroyAndFreeIfOnApplyThread(MG_Pipe::MGPipeKind::Texture,
-                                                                        4242);
+                (void)MG_Pipe::MGPipeDeferDestroyAndFreeIfOnApplyThread(MG_Pipe::MGPipeKind::Texture, 4242);
                 return MOBILEGL_OK;
             },
             nullptr);
@@ -3213,8 +3425,7 @@ TEST(RemoteGuards, ADeferredDestroyFromABarrieredApplyIsStillServed) {
         Srv::ServerLoopInstance().RunProbeOnApplyThreadForTesting(
             +[](void*) -> MobileGLResult {
                 MG_Pipe::MGPipeApplierSetCurrentRecordBarriered(true);
-                if (!MG_Pipe::MGPipeDeferDestroyAndFreeIfOnApplyThread(MG_Pipe::MGPipeKind::Texture,
-                                                                        4243)) {
+                if (!MG_Pipe::MGPipeDeferDestroyAndFreeIfOnApplyThread(MG_Pipe::MGPipeKind::Texture, 4243)) {
                     ::_exit(101);
                 }
                 return MOBILEGL_OK;
@@ -3238,12 +3449,10 @@ TEST(RemoteRunAhead, OnlyTheTextureHalfOfResourceSubDataWantsItsReply) {
     EXPECT_FALSE(MG_Pipe::MGPipeSubDataWantsItsReply(buffer));
 
     MG_Pipe::MGPSubData texture{};
-    texture.Target = MG_Pipe::MGPipePackSubDataTarget(
-        static_cast<Uint32>(MG_Pipe::MGPipeResourceTarget::Tex2D),
-        static_cast<Uint32>(TextureUploadTarget::Texture2D));
+    texture.Target = MG_Pipe::MGPipePackSubDataTarget(static_cast<Uint32>(MG_Pipe::MGPipeResourceTarget::Tex2D),
+                                                      static_cast<Uint32>(TextureUploadTarget::Texture2D));
     EXPECT_TRUE(MG_Pipe::MGPipeSubDataWantsItsReply(texture));
 }
-
 
 #include "RemoteClientE1Controls.inc"
 

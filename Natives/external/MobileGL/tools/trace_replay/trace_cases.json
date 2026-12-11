@@ -1,4 +1,18 @@
 {
+  "android_smoke": [
+    "OpenRA",
+    "minecraft-1.21.4-startup",
+    "minecraft-1.21.4-main-menu",
+    "minecraft-1.21.4-fabric-sodium-in-world",
+    "minecraft-1.21.4-fabric-iris-bsl-in-world",
+    "minecraft-1.21.4-fabric-iris-complementary-reimagined-in-world",
+    "minecraft-1.21.4-fabric-iris-bliss-in-world",
+    "minecraft-1.21.4-fabric-iris-sundial-lite-in-world",
+    "minecraft-1.21.1-neoforge-create-indirect-in-world-align1024",
+    "minecraft-1.21.1-neoforge-create-instancing-in-world",
+    "improved-transparency-minecraft-26.3",
+    "minecraft-1.21.4-fabric-iris-iterationrp-in-world"
+  ],
   "defaults": {
     "trace_file": "trace.trace",
     "width": 854,
@@ -72,6 +86,14 @@
       "trace_archive": "minecraft-1.21.4-rd12-odinlite-in-world.tgz",
       "golden": "minecraft-1.21.4-rd12-odinlite-in-world.0004660351.png",
       "target_call": 4660351,
+      "timeout_seconds": 1800,
+      "ci": false
+    },
+    {
+      "name": "minecraft-1.21.5-vanilla-fcl-in-world",
+      "trace_archive": "minecraft-1.21.5-vanilla-fcl-in-world.tgz",
+      "golden": "minecraft-1.21.5-vanilla-fcl-in-world.0005998912.png",
+      "target_call": 5998912,
       "timeout_seconds": 1800,
       "ci": false
     },
@@ -249,6 +271,13 @@
       "target_call": 115019
     },
     {
+      "name": "minecraft-1.20.1-fabric-iris-iterationt-in-world",
+      "trace_archive": "minecraft-1.20.1-fabric-iris-iterationt-in-world.tgz",
+      "golden": "minecraft-1.20.1-fabric-iris-iterationt-in-world.0000375557-linux-mesa.png",
+      "alternate_golden": "minecraft-1.20.1-fabric-iris-iterationt-in-world.0000375557.png",
+      "target_call": 375557
+    },
+    {
       "name": "minecraft-1.21.4-fabric-iris-photon-v1.1-in-world",
       "trace_archive": "minecraft-1.21.4-fabric-iris-photon-v1.1-in-world.tgz",
       "golden": "minecraft-1.21.4-fabric-iris-photon-v1.1-in-world.0000159866.png",
@@ -268,10 +297,11 @@
       "target_call": 145353
     },
     {
-      "name": "minecraft-1.21.1-neoforge-create-indirect-in-world",
-      "trace_archive": "minecraft-1.21.1-neoforge-create-indirect-in-world.tgz",
-      "golden": "minecraft-1.21.1-neoforge-create-indirect-in-world.0000504631.png",
-      "target_call": 504631,
+      "name": "minecraft-1.21.1-neoforge-create-indirect-in-world-align1024",
+      "derived_from": "minecraft-1.21.1-neoforge-create-indirect-in-world (the original desktop capture, retired): NOT the same trace - its 16-byte-aligned uniform/storage buffer range binds were relocated to 1024-aligned slots by tools/trace_replay/fixture_tools/realign_buffer_ranges.cpp --align 1024, which inserts calls and renumbers them (original target_call 504631)",
+      "trace_archive": "minecraft-1.21.1-neoforge-create-indirect-in-world-align1024.tgz",
+      "golden": "minecraft-1.21.1-neoforge-create-indirect-in-world-align1024.0000508443.png",
+      "target_call": 508443,
       "timeout_seconds": 1800,
       "coherent_as_flush": true
     },

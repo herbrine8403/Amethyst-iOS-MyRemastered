@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
+# MobileGL - scripts/p4a_descriptor_negative_control.sh
+# Copyright (c) 2025-2026 MobileGL-Dev
+# Licensed under the GNU Lesser General Public License v3.0:
+#   https://www.gnu.org/licenses/gpl-3.0.txt
+#   https://www.gnu.org/licenses/lgpl-3.0.txt
+# SPDX-License-Identifier: LGPL-3.0-only
+# End of Source File Header
+
 # G7's negative controls for P4a: drop one field from each of two descriptor conversions on purpose
 # and prove the emission-consistency suites say so, NAMING the field.
 #
@@ -20,7 +28,7 @@
 #
 #   1. MGPSurface::Layered stops being copied in MG_Impl/Pipe/FramebufferEmit.h. A layered
 #      attachment travels as a non-layered one, which is the shape that turns a whole-array render
-#      target into slice 0 - and SupportsLayeredImageBinding's rule (DirectGLES.cpp:1992-2013,
+#      target into slice 0 - and SupportsLayeredImageBinding's rule (DirectGLESTextures.cpp,
 #      D-O) forces `layer` to 0 for a non-layerable target, so the wrong answer is silently
 #      plausible rather than an error. It is also the field with the least other coverage: the
 #      surface's Res, Level and Layer are all still right, so nothing about the ATTACHMENT changes
@@ -32,11 +40,11 @@
 #      rather than in the code because excluding the hash copy would mean hard-coding another
 #      package's helper name into a regex that deliberately does not know one.
 #   2. SamplerParameters::borderColorForm stops being copied in MG_Impl/Pipe/SamplerEmit.h. All
-#      four border-colour VALUES still cross; what is lost is which of the three forms
+#      four border-color VALUES still cross; what is lost is which of the three forms
 #      (float / int / uint) they are to be read as, and D-F4 is explicit that the form crosses and
 #      that all four values are compared. The failure it models is IntegerBorderColorScenario's:
-#      an integer border colour read as floats is not an error anywhere, it is just the wrong
-#      colour at the clamped edge of every sampled texture.
+#      an integer border color read as floats is not an error anywhere, it is just the wrong
+#      color at the clamped edge of every sampled texture.
 #
 # Each patch is applied by REGEX rather than by an exact line, because both headers belong to OTHER
 # PACKAGES (C.7: FramebufferEmit.h is package B's, SamplerEmit.h is package C's) and their spelling
@@ -231,7 +239,7 @@ INTERRUPTED=""
 note_interrupt() { [ -n "$INTERRUPTED" ] || INTERRUPTED=$1; }
 # 128 + signal number is how a shell reports a child that died on a signal; nothing this script
 # runs exits above 128 for any other reason (ctest uses 8 for failing tests).
-child_was_signalled() { [ "${1:-0}" -ge 128 ]; }
+child_was_signaled() { [ "${1:-0}" -ge 128 ]; }
 trap 'note_interrupt INT; repair; trap - INT; kill -INT $$' INT
 trap 'note_interrupt TERM; repair; trap - TERM; kill -TERM $$' TERM
 # The EXIT trap covers the paths that leave through an early `exit` with a header still patched
@@ -373,7 +381,7 @@ PY
   say "[$tag] rebuilding with the dropped field"
   cmake --build "$BUILD_DIR" -j "$(nproc)" </dev/null > "$LOG_DIR/build-after-$tag.log" 2>&1
   buildRc=$?
-  if child_was_signalled "$buildRc" || [ -n "$INTERRUPTED" ]; then
+  if child_was_signaled "$buildRc" || [ -n "$INTERRUPTED" ]; then
     note_interrupt "exit $buildRc"
     say "[$tag] INTERRUPTED during the rebuild ($INTERRUPTED). Repairing the tree and stopping:"
     say "a run that carried on here would report a verdict about a control that never ran."
@@ -400,7 +408,7 @@ PY
   ctest --test-dir "$BUILD_DIR" -R "$test" --no-tests=error --output-on-failure </dev/null \
        > "$LOG_DIR/ctest-after-$tag.log" 2>&1
   ctestRc=$?
-  if child_was_signalled "$ctestRc" || [ -n "$INTERRUPTED" ]; then
+  if child_was_signaled "$ctestRc" || [ -n "$INTERRUPTED" ]; then
     note_interrupt "exit $ctestRc"
     say "[$tag] INTERRUPTED while running $test ($INTERRUPTED). A suite that was killed is not a"
     say "suite that went red: repairing the tree and stopping rather than scoring the control."

@@ -7,9 +7,11 @@
 // End of Source File Header
 
 #include "DriverPost.h"
+#include "DriverPostClipDistance.h"
 #include "DriverPostIterationRPWitness.h"
 #include "DriverPostIterationRPWitnessSpv.h"
 #include "PrimitivesGeneratedNoXfbProbe.h"
+#include "TextureBufferRangeProbe.h"
 #include "MG_Util/BackendLoaders/OpenGL/Loader.h"
 #include <Config.h>
 #include <MGGitHash.h>
@@ -20,6 +22,8 @@
 // MG_State code: it runs standalone, before MG_State::Init().
 #include <MG_State/GLState/VertexArrayState/VertexArrayObject.h>
 #include <MG_Backend/DirectGLES/Utils.h>
+#include <MG_Backend/DirectGLES/SubgroupPolicy.h>
+#include <MG_Backend/SubgroupImplementation.h>
 #include <MG_Util/Converters/GLToStr/GLEnumConverter.h>
 #include <MG_Util/Converters/MGToGL/TextureEnumConverter.h>
 #include <MG_Util/Converters/MGToStr/GLExtensionConverter.h>
@@ -62,13 +66,10 @@ namespace MobileGL::MG_Util::SelfTest {
         String AppendFp64AdvertisementNote(String detail) {
             if (MG_Config::Features.AdvertiseFp64) {
                 return Move(detail) +
-                       ". GL_ARB_gpu_shader_fp64 IS advertised (MOBILEGL_ADVERTISE_FP64): an application "
-                       "that checks the string will believe it has 64-bit precision, which is true only "
-                       "where the row above says native";
+                       ". MOBILEGL_ADVERTISE_FP64 enables GL_ARB_gpu_shader_fp64. Full precision requires native fp64.";
             }
             return Move(detail) +
-                   ". GL_ARB_gpu_shader_fp64 is not advertised by default; set MOBILEGL_ADVERTISE_FP64=1 "
-                   "to advertise it anyway";
+                   ". GL_ARB_gpu_shader_fp64 is hidden by default. MOBILEGL_ADVERTISE_FP64 controls exposure.";
         }
 
         // ===================== THE ROW VERDICT TAXONOMY =====================
@@ -82,7 +83,7 @@ namespace MobileGL::MG_Util::SelfTest {
         //
         //   PASS - the backend supports the capability directly.
         //   WARN - the backend does NOT support it directly, but a MobileGL quirk substitutes
-        //          and the application still sees correct behaviour. The detail names the
+        //          and the application still sees correct behavior. The detail names the
         //          substitute and whatever it costs.
         //   FAIL - unsupported, with no substitute: an application that uses it gets wrong
         //          output, a failed draw, or nothing at all. The detail says what breaks.
@@ -198,21 +199,19 @@ namespace MobileGL::MG_Util::SelfTest {
         void AppendAsyncShaderCompileRow(ReportBuilder& builder) {
             constexpr const char* rowName = "Asynchronous shader compilation";
             if (!MG_Util::Async::AsyncShaderCompileEnabled()) {
-                builder.Warn(rowName,
-                             "off; GL_KHR_parallel_shader_compile is not advertised and "
-                             "glCompileShader/glLinkProgram run on the calling thread instead. The "
-                             "programs are identical - only the overlap is lost, so a shaderpack load "
-                             "takes as long as its compiles do (set environment variable "
-                             "MOBILEGL_ASYNC_SHADER_COMPILE=1 to enable it)");
+                builder.Warn(rowName, "off; GL_KHR_parallel_shader_compile is not advertised and "
+                                      "glCompileShader/glLinkProgram run on the calling thread instead. The "
+                                      "programs are identical - only the overlap is lost, so a shaderpack load "
+                                      "takes as long as its compiles do (set environment variable "
+                                      "MOBILEGL_ASYNC_SHADER_COMPILE=1 to enable it)");
                 return;
             }
             const Uint threads = MG_Util::Async::DetectShaderCompileThreadCount();
-            builder.Pass(rowName,
-                         format("on with {} compiler thread{}; GL_KHR_parallel_shader_compile is advertised "
-                                "and GL_MAX_SHADER_COMPILER_THREADS_KHR = {} (set environment variable "
-                                "MOBILEGL_ASYNC_SHADER_COMPILE=0 to disable it, or "
-                                "MOBILEGL_ASYNC_SHADER_COMPILE_THREADS=n to change the count)",
-                                threads, threads == 1 ? "" : "s", threads));
+            builder.Pass(rowName, format("on with {} compiler thread{}; GL_KHR_parallel_shader_compile is advertised "
+                                         "and GL_MAX_SHADER_COMPILER_THREADS_KHR = {} (set environment variable "
+                                         "MOBILEGL_ASYNC_SHADER_COMPILE=0 to disable it, or "
+                                         "MOBILEGL_ASYNC_SHADER_COMPILE_THREADS=n to change the count)",
+                                         threads, threads == 1 ? "" : "s", threads));
         }
 
         // Appends the four "MobileGL reported ..." rows for one backend section.
@@ -298,16 +297,62 @@ namespace MobileGL::MG_Util::SelfTest {
                 return;
             }
             if (deviceLimit > kMobileGLMaxVertexAttribs) {
-                builder.Warn(rowName,
-                             format("{} = {} (> {}); MobileGL clamps GL_MAX_VERTEX_ATTRIBS to {} because its "
-                                    "current-vertex-attribute storage and its Uint32 attribute masks hold {} "
-                                    "locations, so the driver's extra attributes stay unusable",
-                                    driverLimitName, deviceLimit, kMobileGLMaxVertexAttribs,
-                                    kMobileGLMaxVertexAttribs, kMobileGLMaxVertexAttribs));
+                builder.Warn(rowName, format("{} = {} (> {}); MobileGL clamps GL_MAX_VERTEX_ATTRIBS to {} because its "
+                                             "current-vertex-attribute storage and its Uint32 attribute masks hold {} "
+                                             "locations, so the driver's extra attributes stay unusable",
+                                             driverLimitName, deviceLimit, kMobileGLMaxVertexAttribs,
+                                             kMobileGLMaxVertexAttribs, kMobileGLMaxVertexAttribs));
                 return;
             }
-            builder.Pass(rowName, format("{} = {}; MobileGL advertises GL_MAX_VERTEX_ATTRIBS = {}",
-                                         driverLimitName, deviceLimit, deviceLimit));
+            builder.Pass(rowName, format("{} = {}; MobileGL advertises GL_MAX_VERTEX_ATTRIBS = {}", driverLimitName,
+                                         deviceLimit, deviceLimit));
+        }
+
+        // "Shader subgroups": how this backend implements GL_KHR_shader_subgroup on this driver
+        // (MG_Backend/SubgroupImplementation.h) - the driver's own operations at their native width,
+        // the 32-lane compute emulation, or nothing - and whether the iterationRP repairs are armed.
+        // `nativeDetail` describes what the driver offers natively, or is empty when it has nothing.
+        void ReportShaderSubgroups(ReportBuilder& builder, const Bool nativeSupported, const String& nativeDetail) {
+            using MG_Backend::SubgroupImplementation;
+            const String itrp = MG_Backend::ShouldApplyIterationRPFixes()
+                                    ? "iterationRP repairs armed (MOBILEGL_ITRP_FIX)"
+                                    : "iterationRP repairs DISABLED (MOBILEGL_ITRP_FIX=ForceOff)";
+            switch (MG_Backend::ResolveSubgroupImplementation(nativeSupported)) {
+            case SubgroupImplementation::Native:
+                builder.Pass("Shader subgroups", format("native: {}; {}", nativeDetail, itrp));
+                break;
+            case SubgroupImplementation::Emulated:
+                builder.Pass("Shader subgroups",
+                             format("emulated: {}-lane virtual subgroups in workgroup-shared memory, compute stage "
+                                    "only, every feature ({}); {}",
+                                    MG_Backend::kEmulatedSubgroupSize,
+                                    nativeSupported ? "forced over native " + nativeDetail +
+                                                          " by MOBILEGL_SUBGROUP_EMULATION=ForceOn"
+                                                    : String("the driver has no subgroup operations"),
+                                    itrp));
+                break;
+            case SubgroupImplementation::None:
+                builder.FailOptional("Shader subgroups",
+                                     "the driver has no subgroup operations and MOBILEGL_SUBGROUP_EMULATION=ForceOff "
+                                     "turned the emulation off, so GL_KHR_shader_subgroup is not advertised");
+                break;
+            }
+        }
+
+        void EmitClipDistanceRows(ReportBuilder& builder, Vector<ClipDistancePostRow> rows) {
+            for (ClipDistancePostRow& row : rows) {
+                switch (row.verdict) {
+                case ClipDistancePostRow::Verdict::Pass:
+                    builder.Pass(Move(row.name), Move(row.detail));
+                    break;
+                case ClipDistancePostRow::Verdict::Warn:
+                    builder.Warn(Move(row.name), Move(row.detail));
+                    break;
+                case ClipDistancePostRow::Verdict::FailOptional:
+                    builder.FailOptional(Move(row.name), Move(row.detail));
+                    break;
+                }
+            }
         }
 
         void EvaluateGlesChecklist(ReportBuilder& builder, const MG_External::GLESCapabilities& caps,
@@ -328,12 +373,10 @@ namespace MobileGL::MG_Util::SelfTest {
                              versionLabel + " (< 3.1: no compute shaders or native indirect draws)");
             }
 
-            EvaluateVertexAttribLimit(builder, caps.MaxVertexAttribs, "Vertex attributes",
-                                      "GL_MAX_VERTEX_ATTRIBS");
+            EvaluateVertexAttribLimit(builder, caps.MaxVertexAttribs, "Vertex attributes", "GL_MAX_VERTEX_ATTRIBS");
 
             if (caps.SupportsPolygonMode) {
-                builder.Pass("Polygon mode",
-                             "glPolygonMode GL_LINE/GL_POINT available via GL_NV/ANGLE_polygon_mode");
+                builder.Pass("Polygon mode", "glPolygonMode GL_LINE/GL_POINT available via GL_NV/ANGLE_polygon_mode");
             } else {
                 builder.FailOptional("Polygon mode",
                                      "no GL_NV/ANGLE_polygon_mode; glPolygonMode GL_LINE/GL_POINT silently "
@@ -346,7 +389,7 @@ namespace MobileGL::MG_Util::SelfTest {
                              "per-draw-buffer glColorMaski available (ES 3.2 core or draw_buffers_indexed)");
             } else {
                 builder.FailOptional("Indexed color mask",
-                                     "no indexed glColorMaski; every per-draw-buffer colour mask collapses "
+                                     "no indexed glColorMaski; every per-draw-buffer color mask collapses "
                                      "onto draw buffer 0's, so an MRT pass that masks its attachments "
                                      "differently writes the wrong channels to all but one of them, with "
                                      "nothing to substitute");
@@ -360,12 +403,12 @@ namespace MobileGL::MG_Util::SelfTest {
                                      "hard-fails, and a second fragment output cannot be produced any other "
                                      "way");
             }
+            EmitClipDistanceRows(builder, GlesClipDistancePostRows(caps, glesFuncs));
 
             if (es31) {
                 GLint maxVertexSsboBlocks = 0;
                 glesFuncs.glGetIntegerv(GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS, &maxVertexSsboBlocks);
-                while (glesFuncs.glGetError && glesFuncs.glGetError() != GL_NO_ERROR) {
-                }
+                while (glesFuncs.glGetError && glesFuncs.glGetError() != GL_NO_ERROR) {}
                 if (maxVertexSsboBlocks >= 1) {
                     builder.Pass("Vertex shader storage blocks",
                                  format("GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS = {}", maxVertexSsboBlocks));
@@ -487,28 +530,25 @@ namespace MobileGL::MG_Util::SelfTest {
                 }
             }
             if (caps.SupportsTextureBorderClamp) {
-                builder.Pass("Texture border clamp",
-                             "supported (GL_TEXTURE_BORDER_COLOR reaches the driver, so "
-                             "GL_CLAMP_TO_BORDER samples the colour the application set)");
+                builder.Pass("Texture border clamp", "supported (GL_TEXTURE_BORDER_COLOR reaches the driver, so "
+                                                     "GL_CLAMP_TO_BORDER samples the color the application set)");
             } else {
-                builder.FailOptional(
-                    "Texture border clamp",
-                    "not supported (pre-ES 3.2 without GL_EXT/OES_texture_border_clamp); "
-                    "GL_TEXTURE_BORDER_COLOR is not synced to the driver at all, so anything "
-                    "sampling outside a GL_CLAMP_TO_BORDER texture reads the driver's default "
-                    "border instead of the requested colour, and no wrap mode substitutes for it");
+                builder.FailOptional("Texture border clamp",
+                                     "not supported (pre-ES 3.2 without GL_EXT/OES_texture_border_clamp); "
+                                     "GL_TEXTURE_BORDER_COLOR is not synced to the driver at all, so anything "
+                                     "sampling outside a GL_CLAMP_TO_BORDER texture reads the driver's default "
+                                     "border instead of the requested color, and no wrap mode substitutes for it");
             }
             if (caps.SupportsTextureCubeMapArray) {
                 builder.Pass("Texture cube map array",
                              "supported (GL_TEXTURE_CUBE_MAP_ARRAY textures get real storage and can be "
                              "attached to a framebuffer)");
             } else {
-                builder.FailOptional(
-                    "Texture cube map array",
-                    "not supported (pre-ES 3.2 without GL_EXT/OES_texture_cube_map_array); a cube "
-                    "map array texture gets no driver storage at all, so sampling one reads nothing "
-                    "and rendering to one does not reach the screen. Nothing substitutes: the "
-                    "shaders that declare a samplerCubeArray do not compile either");
+                builder.FailOptional("Texture cube map array",
+                                     "not supported (pre-ES 3.2 without GL_EXT/OES_texture_cube_map_array); a cube "
+                                     "map array texture gets no driver storage at all, so sampling one reads nothing "
+                                     "and rendering to one does not reach the screen. Nothing substitutes: the "
+                                     "shaders that declare a samplerCubeArray do not compile either");
             }
             // FAIL, and specifically FailOptional. The consequence is severe - buffer textures
             // are CORE in OpenGL 3.1 and MobileGL advertises a 4.x context, so an application
@@ -536,11 +576,10 @@ namespace MobileGL::MG_Util::SelfTest {
                         : "MobileGL's floor - this driver claims buffer textures but rejected the query";
                 switch (caps.TextureBufferSupport) {
                 case Tier::CoreEs32:
-                    builder.Pass("Buffer textures",
-                                 format("core in ES 3.2; GL_MAX_TEXTURE_BUFFER_SIZE = {} is {}, and "
-                                        "ESSL 320 needs no #extension directive to declare a "
-                                        "samplerBuffer",
-                                        advertisedLimit, limitProvenance));
+                    builder.Pass("Buffer textures", format("core in ES 3.2; GL_MAX_TEXTURE_BUFFER_SIZE = {} is {}, and "
+                                                           "ESSL 320 needs no #extension directive to declare a "
+                                                           "samplerBuffer",
+                                                           advertisedLimit, limitProvenance));
                     break;
                 case Tier::ExtensionEXT:
                     builder.Pass("Buffer textures",
@@ -559,17 +598,16 @@ namespace MobileGL::MG_Util::SelfTest {
                     break;
                 case Tier::None:
                 default:
-                    builder.FailOptional(
-                        "Buffer textures",
-                        format("not supported (pre-ES 3.2 without GL_EXT/OES_texture_buffer); "
-                               "glTexBuffer does not exist, so a buffer texture gets no storage, "
-                               "and any shader declaring a samplerBuffer fails to compile and "
-                               "leaves its program unlinked - every draw using it is a silent "
-                               "no-op. MobileGL still reports GL_MAX_TEXTURE_BUFFER_SIZE = {}: "
-                               "the value is a floor it cannot honour, kept because an OpenGL "
-                               "4.x context may not answer 0 and GL has no way to say that a "
-                               "core feature is missing",
-                               advertisedLimit));
+                    builder.FailOptional("Buffer textures",
+                                         format("not supported (pre-ES 3.2 without GL_EXT/OES_texture_buffer); "
+                                                "glTexBuffer does not exist, so a buffer texture gets no storage, "
+                                                "and any shader declaring a samplerBuffer fails to compile and "
+                                                "leaves its program unlinked - every draw using it is a silent "
+                                                "no-op. MobileGL still reports GL_MAX_TEXTURE_BUFFER_SIZE = {}: "
+                                                "the value is a floor it cannot honor, kept because an OpenGL "
+                                                "4.x context may not answer 0 and GL has no way to say that a "
+                                                "core feature is missing",
+                                                advertisedLimit));
                     break;
                 }
             }
@@ -582,19 +620,11 @@ namespace MobileGL::MG_Util::SelfTest {
             // fp64 directly at all. What it has is a complete substitute - the shaders build and
             // run - which is exactly what WARN means.
             builder.Warn("fp64", AppendFp64AdvertisementNote(
-                                     "demoted to fp32 - ESSL has no 64-bit float type, so every double / "
-                                     "dvec / dmat in a shader is narrowed to 32 bits before transpilation "
-                                     "(DemoteFloat64Pass). Such shaders COMPILE AND RUN, at single "
-                                     "precision; a block containing a double is re-laid-out for the "
-                                     "narrowed members, so an application that hard-codes std140 offsets "
-                                     "computed for doubles must query them instead"));
+                                     "ESSL has no fp64 type. MobileGL narrows shader values to fp32 and recalculates "
+                                     "buffer block layouts."));
             builder.Warn("64-bit vertex attributes",
-                         "narrowed to float32 (ES has no GL_DOUBLE vertex format, and after the fp64 "
-                         "demotion above there is no 64-bit shader input left to feed either); "
-                         "glVertexAttribLFormat / glVertexArrayAttribLFormat succeed, their state is "
-                         "queryable, and an ENABLED 64-bit array IS fetched - the source doubles are "
-                         "deinterleaved into a float32 stream at draw, so values outside float32's "
-                         "range or precision are rounded rather than exact");
+                         "MobileGL converts GL_DOUBLE vertex arrays to float32 at draw time. "
+                         "glVertexAttribLFormat and glVertexArrayAttribLFormat retain their GL state.");
             if (glesFuncs.glPatchParameteri != nullptr) {
                 builder.Pass("Tessellation patch parameters",
                              "glPatchParameteri present (GL_PATCH_VERTICES reaches the driver)");
@@ -625,14 +655,13 @@ namespace MobileGL::MG_Util::SelfTest {
             }
             if (caps.SupportsRenderSnorm) {
                 builder.Pass("GL_EXT_render_snorm",
-                             "supported (signed-normalized formats are colour-renderable, so an "
+                             "supported (signed-normalized formats are color-renderable, so an "
                              "SNORM render target keeps its own encoding instead of a float substitute)");
             } else {
                 builder.Warn("GL_EXT_render_snorm",
-                             "not supported; signed-normalized formats are texture-only, so every SNORM "
-                             "render target is stored as a float (8-bit -> *16F, 16-bit -> *32F, which "
-                             "is the narrowest float that still holds a 16-bit SNORM channel exactly) "
-                             "and its fragment outputs are clamped to [-1,1] in software");
+                             "The driver cannot render to signed-normalized formats. MobileGL stores 8-bit SNORM "
+                             "channels as 16-bit floats and 16-bit SNORM channels as 32-bit floats to preserve "
+                             "precision. MobileGL clamps fragment outputs between -1 and 1.");
             }
             // FAIL, not WARN: ES 3.x core makes every float format texture-only, and every Iris
             // shaderpack renders into at least GL_R11F_G11F_B10F (Complementary's colortex0, BSL's
@@ -640,8 +669,7 @@ namespace MobileGL::MG_Util::SelfTest {
             // is not renderable either - so shaderpacks cannot work at all on such a driver.
             if (caps.SupportsColorBufferFloat) {
                 builder.Pass("GL_EXT_color_buffer_float",
-                             "supported (GL_R11F_G11F_B10F / GL_RGBA16F / GL_RGBA32F are "
-                             "colour-renderable, which is what every shaderpack renders into)");
+                             "GL_R11F_G11F_B10F, GL_RGBA16F, and GL_RGBA32F are color-renderable.");
             } else if (caps.SupportsColorBufferHalfFloat) {
                 builder.Warn("GL_EXT_color_buffer_float",
                              "not supported, but GL_EXT_color_buffer_half_float is; 16-bit float render "
@@ -649,9 +677,8 @@ namespace MobileGL::MG_Util::SelfTest {
                              "that lands on it) do not");
             } else {
                 builder.Fail("GL_EXT_color_buffer_float",
-                             "not supported, and neither is GL_EXT_color_buffer_half_float; no floating-point "
-                             "format is colour-renderable on this driver, so no shaderpack can create its "
-                             "render targets (Iris reports GL_FRAMEBUFFER_UNSUPPORTED and refuses to load)");
+                             "Neither GL_EXT_color_buffer_float nor GL_EXT_color_buffer_half_float is available. "
+                             "The driver exposes no floating-point color-renderable format.");
             }
 
             // WARN and never FAIL when it is absent: this is the HOST driver's ability to
@@ -665,10 +692,9 @@ namespace MobileGL::MG_Util::SelfTest {
                 builder.Pass("Driver GL_KHR_parallel_shader_compile",
                              "supported; the device driver can also compile the translated ESSL off-thread");
             } else {
-                builder.Warn("Driver GL_KHR_parallel_shader_compile",
-                             "not supported; the device driver compiles the translated ESSL on the calling "
-                             "thread. MobileGL's own compile pool substitutes for the expensive half of the "
-                             "work (GLSL -> SPIR-V -> ESSL) and is unaffected, so loads still overlap");
+                builder.Warn(
+                    "Driver GL_KHR_parallel_shader_compile",
+                    "The driver compiles ESSL on the calling thread. MobileGL translates shaders in parallel.");
             }
 
             if (caps.IndirectDrawInstanceIdIncludesBaseInstance) {
@@ -693,11 +719,10 @@ namespace MobileGL::MG_Util::SelfTest {
                                  const MG_External::GLESFunctionsTable& glesFuncs) {
             const String disabledNote = TimerQueryDisabledNote();
             if (!caps.SupportsDisjointTimerQuery) {
-                builder.FailOptional("Timer queries",
-                                     "GL_EXT_disjoint_timer_query not supported; there is no way to time "
-                                     "GPU work from the client, so glBeginQuery(GL_TIME_ELAPSED) has "
-                                     "nothing to stand in for it and Minecraft's F3 GPU% will not show" +
-                                         disabledNote);
+                builder.FailOptional(
+                    "Timer queries",
+                    "GL_EXT_disjoint_timer_query is unavailable. MobileGL has no GL_TIME_ELAPSED fallback." +
+                        disabledNote);
                 return;
             }
             // Every emit carries the extension-presence fact the old standalone
@@ -719,8 +744,7 @@ namespace MobileGL::MG_Util::SelfTest {
             }
 
             // Drain stale errors so probe failures are attributable to the probe itself.
-            while (glesFuncs.glGetError() != GL_NO_ERROR) {
-            }
+            while (glesFuncs.glGetError() != GL_NO_ERROR) {}
 
             GLuint queryId = 0;
             glesFuncs.glGenQueries(1, &queryId);
@@ -769,9 +793,9 @@ namespace MobileGL::MG_Util::SelfTest {
                 fail(format("GL error 0x{:x} while reading GL_QUERY_RESULT", resultError));
                 return;
             }
-            builder.Pass("Timer queries",
-                         extensionPresent + format("; timer query functional (probe observed {} ns)", elapsedNs) +
-                             disabledNote);
+            builder.Pass("Timer queries", extensionPresent +
+                                              format("; timer query functional (probe observed {} ns)", elapsedNs) +
+                                              disabledNote);
         }
 
         // Compiles + links a two-stage program on the probe context. Returns 0 on failure and writes a
@@ -792,16 +816,19 @@ namespace MobileGL::MG_Util::SelfTest {
                     GLchar log[512] = {};
                     GLsizei len = 0;
                     g.glGetShaderInfoLog(out, static_cast<GLsizei>(sizeof(log) - 1), &len, log);
-                    detail = format("{} shader compile failed: {}",
-                                    stage == GL_VERTEX_SHADER ? "vertex" : "fragment",
+                    detail = format("{} shader compile failed: {}", stage == GL_VERTEX_SHADER ? "vertex" : "fragment",
                                     len > 0 ? log : "(no info log)");
                     return false;
                 }
                 return true;
             };
             GLuint v = 0, f = 0;
-            const ScopeGuard delV([&]() { if (v) g.glDeleteShader(v); });
-            const ScopeGuard delF([&]() { if (f) g.glDeleteShader(f); });
+            const ScopeGuard delV([&]() {
+                if (v) g.glDeleteShader(v);
+            });
+            const ScopeGuard delF([&]() {
+                if (f) g.glDeleteShader(f);
+            });
             if (!compile(GL_VERTEX_SHADER, vs, v) || !compile(GL_FRAGMENT_SHADER, fs, f)) {
                 return 0;
             }
@@ -825,8 +852,8 @@ namespace MobileGL::MG_Util::SelfTest {
 
         // "noperspective interpolation" row - a real correctness render, not just a compile. A viewport-
         // filling quad is drawn with strong perspective (left clip-w 1, right clip-w 8) and a varying that
-        // runs 0..1 across it. At the screen centre screen-linear interpolation gives 0.5 while perspective-
-        // correct gives 1/(w+1) ~= 0.11, so reading the centre texel tells the two apart. The varying is
+        // runs 0..1 across it. At the screen center screen-linear interpolation gives 0.5 while perspective-
+        // correct gives 1/(w+1) ~= 0.11, so reading the center texel tells the two apart. The varying is
         // carried either through the native `noperspective` qualifier (extension present) or through the
         // exact gl_Position.w / gl_FragCoord.w rewrite MobileGL applies when it is absent. Verdict:
         //   PASS  - extension present and the native noperspective result is screen-linear;
@@ -851,13 +878,12 @@ namespace MobileGL::MG_Util::SelfTest {
             if (!g.glCreateShader || !g.glShaderSource || !g.glCompileShader || !g.glGetShaderiv ||
                 !g.glGetShaderInfoLog || !g.glDeleteShader || !g.glCreateProgram || !g.glAttachShader ||
                 !g.glLinkProgram || !g.glGetProgramiv || !g.glUseProgram || !g.glDeleteProgram ||
-                !g.glGenFramebuffers || !g.glBindFramebuffer || !g.glDeleteFramebuffers ||
-                !g.glGenRenderbuffers || !g.glBindRenderbuffer || !g.glRenderbufferStorage ||
-                !g.glFramebufferRenderbuffer || !g.glDeleteRenderbuffers || !g.glCheckFramebufferStatus ||
-                !g.glGenBuffers || !g.glBindBuffer || !g.glBufferData || !g.glDeleteBuffers ||
-                !g.glGetAttribLocation || !g.glVertexAttribPointer || !g.glEnableVertexAttribArray ||
-                !g.glViewport || !g.glClearColor || !g.glClear || !g.glDrawArrays || !g.glReadPixels ||
-                !g.glFinish || !g.glGetError) {
+                !g.glGenFramebuffers || !g.glBindFramebuffer || !g.glDeleteFramebuffers || !g.glGenRenderbuffers ||
+                !g.glBindRenderbuffer || !g.glRenderbufferStorage || !g.glFramebufferRenderbuffer ||
+                !g.glDeleteRenderbuffers || !g.glCheckFramebufferStatus || !g.glGenBuffers || !g.glBindBuffer ||
+                !g.glBufferData || !g.glDeleteBuffers || !g.glGetAttribLocation || !g.glVertexAttribPointer ||
+                !g.glEnableVertexAttribArray || !g.glViewport || !g.glClearColor || !g.glClear || !g.glDrawArrays ||
+                !g.glReadPixels || !g.glFinish || !g.glGetError) {
                 fail("the render entry points did not resolve through eglGetProcAddress");
                 return;
             }
@@ -868,52 +894,50 @@ namespace MobileGL::MG_Util::SelfTest {
             // same header for consistency.
             const Int esslVer = caps.GLESVersion.Major * 100 + caps.GLESVersion.Minor * 10;
             const String header = format("#version {} es\n", esslVer >= 300 ? esslVer : 300);
-            static const char* const kVsNativeBody =
-                "#extension GL_NV_shader_noperspective_interpolation : require\n"
-                "in vec4 a_pos;\n"
-                "in float a_v;\n"
-                "noperspective out highp float v_out;\n"
-                "void main() { gl_Position = a_pos; v_out = a_v; }\n";
-            static const char* const kFsNativeBody =
-                "#extension GL_NV_shader_noperspective_interpolation : require\n"
-                "precision highp float;\n"
-                "noperspective in highp float v_out;\n"
-                "out vec4 fragColor;\n"
-                "void main() { fragColor = vec4(v_out, 0.0, 0.0, 1.0); }\n";
+            static const char* const kVsNativeBody = "#extension GL_NV_shader_noperspective_interpolation : require\n"
+                                                     "in vec4 a_pos;\n"
+                                                     "in float a_v;\n"
+                                                     "noperspective out highp float v_out;\n"
+                                                     "void main() { gl_Position = a_pos; v_out = a_v; }\n";
+            static const char* const kFsNativeBody = "#extension GL_NV_shader_noperspective_interpolation : require\n"
+                                                     "precision highp float;\n"
+                                                     "noperspective in highp float v_out;\n"
+                                                     "out vec4 fragColor;\n"
+                                                     "void main() { fragColor = vec4(v_out, 0.0, 0.0, 1.0); }\n";
             // Exactly MobileGL's emulation (verified against EmulateNoPerspectivePass output): pre-multiply
             // the varying by clip-w in the vertex stage, recover with gl_FragCoord.w in the fragment stage,
             // no noperspective qualifier (so the driver interpolates it perspective-correct).
-            static const char* const kVsEmuBody =
-                "in vec4 a_pos;\n"
-                "in float a_v;\n"
-                "out highp float v_out;\n"
-                "void main() { gl_Position = a_pos; v_out = a_v * gl_Position.w; }\n";
+            static const char* const kVsEmuBody = "in vec4 a_pos;\n"
+                                                  "in float a_v;\n"
+                                                  "out highp float v_out;\n"
+                                                  "void main() { gl_Position = a_pos; v_out = a_v * gl_Position.w; }\n";
             static const char* const kFsEmuBody =
                 "precision highp float;\n"
                 "in highp float v_out;\n"
                 "out vec4 fragColor;\n"
                 "void main() { fragColor = vec4(v_out * gl_FragCoord.w, 0.0, 0.0, 1.0); }\n";
 
-            while (g.glGetError() != GL_NO_ERROR) {
-            }
+            while (g.glGetError() != GL_NO_ERROR) {}
 
             const String vsSrc = header + (native ? kVsNativeBody : kVsEmuBody);
             const String fsSrc = header + (native ? kFsNativeBody : kFsEmuBody);
             String linkDetail;
             const GLuint prog = CompileLinkProgram(g, vsSrc.c_str(), fsSrc.c_str(), linkDetail);
             if (prog == 0) {
-                fail(native ? "a noperspective program failed to build though the extension is advertised: " +
-                                  linkDetail
-                            : "the emulation program failed to build: " + linkDetail);
+                fail(native
+                         ? "a noperspective program failed to build though the extension is advertised: " + linkDetail
+                         : "the emulation program failed to build: " + linkDetail);
                 return;
             }
             const ScopeGuard delProg([&]() { g.glDeleteProgram(prog); });
 
-            // 9x9 so the centre texel (4,4) sits exactly at NDC (0,0).
+            // 9x9 so the center texel (4,4) sits exactly at NDC (0,0).
             constexpr GLsizei kDim = 9;
             GLuint rbo = 0, fbo = 0, vbo = 0;
             g.glGenRenderbuffers(1, &rbo);
-            const ScopeGuard delRbo([&]() { if (rbo) g.glDeleteRenderbuffers(1, &rbo); });
+            const ScopeGuard delRbo([&]() {
+                if (rbo) g.glDeleteRenderbuffers(1, &rbo);
+            });
             g.glBindRenderbuffer(GL_RENDERBUFFER, rbo);
             g.glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, kDim, kDim);
             g.glGenFramebuffers(1, &fbo);
@@ -939,7 +963,9 @@ namespace MobileGL::MG_Util::SelfTest {
                 8.f,  8.f,  0.f, 8.f, 1.f, //
             };
             g.glGenBuffers(1, &vbo);
-            const ScopeGuard delVbo([&]() { if (vbo) g.glDeleteBuffers(1, &vbo); });
+            const ScopeGuard delVbo([&]() {
+                if (vbo) g.glDeleteBuffers(1, &vbo);
+            });
             g.glBindBuffer(GL_ARRAY_BUFFER, vbo);
             g.glBufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STATIC_DRAW);
 
@@ -977,27 +1003,26 @@ namespace MobileGL::MG_Util::SelfTest {
                 return;
             }
 
-            // At the centre: screen-linear -> 0.5 (~128); perspective-correct -> 1/(8+1) ~= 0.111 (~28).
+            // At the center: screen-linear -> 0.5 (~128); perspective-correct -> 1/(8+1) ~= 0.111 (~28).
             const float observed = static_cast<float>(center[0]) / 255.0f;
             const int observedByte = center[0];
             constexpr float kScreenLinear = 0.5f;
             const bool screenLinear = observed > 0.5f * (kScreenLinear + 1.0f / 9.0f); // midpoint ~= 0.306
             if (!screenLinear) {
-                fail(format("the centre texel read {} (~{:.3f}); expected the screen-linear ~0.5 - "
+                fail(format("the center texel read {} (~{:.3f}); expected the screen-linear ~0.5 - "
                             "interpolation came out perspective-correct, so noperspective does not work here",
                             observedByte, observed));
                 return;
             }
             if (native) {
-                builder.Pass("noperspective interpolation",
-                             pathNote + format("; native noperspective renders screen-linear (centre {} ~= 0.5)",
-                                               observedByte));
+                builder.Pass(
+                    "noperspective interpolation",
+                    pathNote + format("; native noperspective renders screen-linear (center {} ~= 0.5)", observedByte));
             } else {
                 builder.Warn("noperspective interpolation",
-                             pathNote +
-                                 format("; the emulation renders screen-linear correctly (centre {} ~= 0.5), "
-                                        "but this is the fallback path with less driver coverage",
-                                        observedByte));
+                             pathNote + format("; the emulation renders screen-linear correctly (center {} ~= 0.5), "
+                                               "but this is the fallback path with less driver coverage",
+                                               observedByte));
             }
         }
 
@@ -1025,7 +1050,7 @@ namespace MobileGL::MG_Util::SelfTest {
             String nativeList;
             String widenedList;
             String unusableList;
-            // GL_RGB8 is colour-renderable in ES 3.0 CORE. A driver that answers no to it is
+            // GL_RGB8 is color-renderable in ES 3.0 CORE. A driver that answers no to it is
             // broken (or the probe itself is), and that is the ONLY three-channel verdict that
             // deserves a FAIL on its own - see the verdict block below.
             Bool controlFormatBroken = false;
@@ -1051,7 +1076,7 @@ namespace MobileGL::MG_Util::SelfTest {
                     MG_Util::TextureFormatProcessor::NormalizePixelFormat(
                         MG_Util::ConvertTextureInternalFormatToGLEnum(probedFormat), renderTargetOptions,
                         &widenedInternalFormat, nullptr, nullptr);
-                    append(widenedList, name + " -> " + MG_Util::ConvertGLEnumToString(widenedInternalFormat));
+                    append(widenedList, name + " to " + MG_Util::ConvertGLEnumToString(widenedInternalFormat));
                     continue;
                 }
                 append(unusableList, name);
@@ -1065,12 +1090,12 @@ namespace MobileGL::MG_Util::SelfTest {
             }
             if (!unusableList.empty()) {
                 if (!detail.empty()) detail += "; ";
-                detail += "NOT renderable and not substitutable: " + unusableList;
+                detail += "not renderable and no substitute available: " + unusableList;
             }
 
             // The verdict deliberately does NOT track "every probed format came out usable".
             //
-            // GL_RGB32F widens to GL_RGBA32F, and GL_RGBA32F is colour-renderable only under
+            // GL_RGB32F widens to GL_RGBA32F, and GL_RGBA32F is color-renderable only under
             // GL_EXT_color_buffer_float. A perfectly healthy half-float-only driver (the common
             // mobile shape: EXT_color_buffer_half_float and nothing more) therefore reports
             // GL_RGB32F as unusable while every format a shaderpack actually renders into works.
@@ -1087,28 +1112,28 @@ namespace MobileGL::MG_Util::SelfTest {
             // row is for. The "no float render targets at all" case is already a FAIL of its own
             // on the GL_EXT_color_buffer_float row above; repeating it here would only double-count.
             if (controlFormatBroken) {
-                builder.Fail("Three-channel colour attachments",
-                             detail + " - GL_RGB8 is colour-renderable in OpenGL ES 3.0 core, so a driver "
+                builder.Fail("Three-channel color attachments",
+                             detail + " - GL_RGB8 is color-renderable in OpenGL ES 3.0 core, so a driver "
                                       "that refuses it cannot render to ANY three-channel attachment and the "
                                       "capability probe itself is suspect");
             } else if (!unusableList.empty() && caps.SupportsColorBufferFloat) {
-                builder.Fail("Three-channel colour attachments",
+                builder.Fail("Three-channel color attachments",
                              detail + " - GL_EXT_color_buffer_float is supported, so the widened "
                                       "four-channel float targets are required to be renderable; a framebuffer "
                                       "using one of the formats above still reports GL_FRAMEBUFFER_UNSUPPORTED, "
                                       "which Iris turns into a hard load failure");
             } else if (!unusableList.empty()) {
-                builder.Warn("Three-channel colour attachments",
+                builder.Warn("Three-channel color attachments",
                              detail + " - without GL_EXT_color_buffer_float the 32-bit float widening has no "
                                       "renderable target left, so a shaderpack asking for one of the formats "
                                       "above gets GL_FRAMEBUFFER_UNSUPPORTED; the half-float and fixed-point "
                                       "ones above still work");
             } else if (!widenedList.empty()) {
-                builder.Warn("Three-channel colour attachments",
+                builder.Warn("Three-channel color attachments",
                              detail + " - the substitution costs the extra alpha channel's memory and is "
-                                      "hidden from the application by an ALPHA->ONE swizzle");
+                                      "hidden from the application by a swizzle that sets alpha to one");
             } else {
-                builder.Pass("Three-channel colour attachments", detail);
+                builder.Pass("Three-channel color attachments", detail);
             }
         }
 
@@ -1188,9 +1213,18 @@ namespace MobileGL::MG_Util::SelfTest {
             }
             stageDone("eglBindAPI(EGL_OPENGL_ES_API) succeeded");
 
-            const EGLint configAttribs[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
-                                            EGL_RED_SIZE,     8,               EGL_GREEN_SIZE,      8,
-                                            EGL_BLUE_SIZE,    8,               EGL_ALPHA_SIZE,      8,
+            const EGLint configAttribs[] = {EGL_SURFACE_TYPE,
+                                            EGL_PBUFFER_BIT,
+                                            EGL_RENDERABLE_TYPE,
+                                            EGL_OPENGL_ES3_BIT,
+                                            EGL_RED_SIZE,
+                                            8,
+                                            EGL_GREEN_SIZE,
+                                            8,
+                                            EGL_BLUE_SIZE,
+                                            8,
+                                            EGL_ALPHA_SIZE,
+                                            8,
                                             EGL_NONE};
             EGLConfig config = nullptr;
             EGLint numConfigs = 0;
@@ -1239,15 +1273,27 @@ namespace MobileGL::MG_Util::SelfTest {
             EvaluateGlesChecklist(builder, caps, glesFuncs);
             ProbeGlesTimerQuery(builder, caps, glesFuncs);
             ProbeGlesNoperspective(builder, caps, glesFuncs);
+            ReportShaderSubgroups(
+                builder, caps.SupportsShaderSubgroup,
+                caps.SupportsShaderSubgroup
+                    ? format("GL_KHR_shader_subgroup, subgroup size {}, stages 0x{:x}, features 0x{:x} (advertised: "
+                             "0x{:x}, what ESSL output can spell)",
+                             caps.SubgroupSize, caps.SubgroupSupportedStages, caps.SubgroupSupportedFeatures,
+                             caps.SubgroupSupportedFeatures & MG_Backend::DirectGLES::kEsslPrintableSubgroupFeatures)
+                    : String());
             builder.report.formatCapabilities.emplace();
-            MG_Backend::DirectGLES::PopulateFormatCapabilities(
-                glesFuncs, caps, builder.report.formatCapabilities.value());
+            MG_Backend::DirectGLES::PopulateFormatCapabilities(glesFuncs, caps,
+                                                               builder.report.formatCapabilities.value());
             ReportThreeChannelColorAttachments(builder, caps, builder.report.formatCapabilities.value());
             // The "Known Driver Bugs" section. Deliberately last, and deliberately not a
             // builder.Pass/Warn/Fail row: these are not capability checks and they must not move
             // the backend verdict, which is about whether the backend can RUN on this driver.
             // Only bugs the device actually has come back, so a clean driver adds nothing here.
             builder.report.knownDriverBugs = CollectGlesKnownDriverBugs(glesFuncs);
+            // Measured by FillInGLESCapabilities, which already ran SelfTest::ProbeTextureBufferRange.
+            if (Optional<DriverBugFinding> finding = DescribeTextureBufferRangeBug(caps.TextureBufferRangeSupport)) {
+                builder.report.knownDriverBugs.push_back(Move(*finding));
+            }
         } while (false);
     }
 
@@ -1266,11 +1312,16 @@ namespace MobileGL::MG_Util::SelfTest {
         if (summary.capsValid) {
             backendApiVersionString = MG_Backend::DirectGLES::FormatBackendAPIVersionString(
                 summary.caps.GLESRendererString, summary.caps.GLESVersion.Major, summary.caps.GLESVersion.Minor);
-            advertisedExtensions = JoinAdvertisedExtensions(MG_Backend::DirectGLES::BuildAdvertisedExtensions(
+            Vector<GLExtension> extensions = MG_Backend::DirectGLES::BuildAdvertisedExtensions(
                 summary.caps.SupportsDisjointTimerQuery, summary.caps.SupportsTextureFilterAnisotropy,
                 summary.caps.SupportsDrawIndirect,
                 summary.caps.SupportsDrawIndirect && summary.caps.SupportsBaseInstance,
-                summary.caps.SupportsTextureView, summary.caps.SupportsTextureCubeMapArray));
+                summary.caps.SupportsTextureView, summary.caps.SupportsTextureCubeMapArray);
+            if (MG_Backend::DirectGLES::ResolveEsprytSubgroupImplementation(summary.caps) !=
+                MG_Backend::SubgroupImplementation::None) {
+                extensions.push_back(E_GL_KHR_shader_subgroup);
+            }
+            advertisedExtensions = JoinAdvertisedExtensions(extensions);
         }
         AppendMobileGLReportedRows(builder, MG_Backend::DirectGLES::GetRendererIdentity(), backendApiVersionString,
                                    advertisedExtensions);
@@ -1326,8 +1377,7 @@ namespace MobileGL::MG_Util::SelfTest {
         }
 
         String VkApiVersionToString(Uint32 version) {
-            return format("{}.{}.{}", VK_VERSION_MAJOR(version), VK_VERSION_MINOR(version),
-                          VK_VERSION_PATCH(version));
+            return format("{}.{}.{}", VK_VERSION_MAJOR(version), VK_VERSION_MINOR(version), VK_VERSION_PATCH(version));
         }
 
         // Real timestamp-query probe, emitting the backend's single "Timer queries" row:
@@ -1338,8 +1388,7 @@ namespace MobileGL::MG_Util::SelfTest {
         // down from a scope guard before the caller's instance guard runs.
         void ProbeVulkanTimerQuery(ReportBuilder& builder, PFN_vkGetInstanceProcAddr getInstanceProcAddr,
                                    VkInstance instance, VkPhysicalDevice physicalDevice,
-                                   Uint32 graphicsQueueFamilyIndex, Uint32 timestampValidBits,
-                                   Float timestampPeriod) {
+                                   Uint32 graphicsQueueFamilyIndex, Uint32 timestampValidBits, Float timestampPeriod) {
             const String disabledNote = TimerQueryDisabledNote();
             const String timestampFacts =
                 format("timestampValidBits = {} on the graphics queue family; timestampPeriod = {} ns per tick",
@@ -1381,19 +1430,18 @@ namespace MobileGL::MG_Util::SelfTest {
                 reinterpret_cast<PFN_vkWaitForFences>(getInstanceProcAddr(instance, "vkWaitForFences"));
             const auto vkQueueSubmitFn =
                 reinterpret_cast<PFN_vkQueueSubmit>(getInstanceProcAddr(instance, "vkQueueSubmit"));
-            const auto vkGetQueryPoolResultsFn = reinterpret_cast<PFN_vkGetQueryPoolResults>(
-                getInstanceProcAddr(instance, "vkGetQueryPoolResults"));
+            const auto vkGetQueryPoolResultsFn =
+                reinterpret_cast<PFN_vkGetQueryPoolResults>(getInstanceProcAddr(instance, "vkGetQueryPoolResults"));
             const auto vkDeviceWaitIdleFn =
                 reinterpret_cast<PFN_vkDeviceWaitIdle>(getInstanceProcAddr(instance, "vkDeviceWaitIdle"));
 
             if (vkCreateDeviceFn == nullptr || vkDestroyDeviceFn == nullptr || vkGetDeviceQueueFn == nullptr ||
                 vkCreateCommandPoolFn == nullptr || vkDestroyCommandPoolFn == nullptr ||
                 vkAllocateCommandBuffersFn == nullptr || vkBeginCommandBufferFn == nullptr ||
-                vkEndCommandBufferFn == nullptr || vkCreateQueryPoolFn == nullptr ||
-                vkDestroyQueryPoolFn == nullptr || vkCmdResetQueryPoolFn == nullptr ||
-                vkCmdWriteTimestampFn == nullptr || vkCreateFenceFn == nullptr || vkDestroyFenceFn == nullptr ||
-                vkWaitForFencesFn == nullptr || vkQueueSubmitFn == nullptr || vkGetQueryPoolResultsFn == nullptr ||
-                vkDeviceWaitIdleFn == nullptr) {
+                vkEndCommandBufferFn == nullptr || vkCreateQueryPoolFn == nullptr || vkDestroyQueryPoolFn == nullptr ||
+                vkCmdResetQueryPoolFn == nullptr || vkCmdWriteTimestampFn == nullptr || vkCreateFenceFn == nullptr ||
+                vkDestroyFenceFn == nullptr || vkWaitForFencesFn == nullptr || vkQueueSubmitFn == nullptr ||
+                vkGetQueryPoolResultsFn == nullptr || vkDeviceWaitIdleFn == nullptr) {
                 fail("vkGetInstanceProcAddr could not resolve the entry points required for the "
                      "timestamp probe");
                 return;
@@ -1527,21 +1575,19 @@ namespace MobileGL::MG_Util::SelfTest {
                 // Skip the teardown idle wait too (see the scope guard): the
                 // submission is still pending on a possibly-hung GPU.
                 fenceWaitTimedOut = true;
-                fail(format("vkWaitForFences did not signal within 5 s (VkResult = {})",
-                            static_cast<Int>(result)));
+                fail(format("vkWaitForFences did not signal within 5 s (VkResult = {})", static_cast<Int>(result)));
                 return;
             }
 
             Uint64 timestamps[2] = {0, 0};
-            result = vkGetQueryPoolResultsFn(device, queryPool, 0, 2, sizeof(timestamps), timestamps,
-                                             sizeof(Uint64), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            result = vkGetQueryPoolResultsFn(device, queryPool, 0, 2, sizeof(timestamps), timestamps, sizeof(Uint64),
+                                             VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
             if (result != VK_SUCCESS) {
                 fail(format("vkGetQueryPoolResults failed (VkResult = {})", static_cast<Int>(result)));
                 return;
             }
 
-            const Uint64 validMask =
-                timestampValidBits >= 64 ? ~0ull : ((1ull << timestampValidBits) - 1ull);
+            const Uint64 validMask = timestampValidBits >= 64 ? ~0ull : ((1ull << timestampValidBits) - 1ull);
             const Uint64 t0 = timestamps[0] & validMask;
             const Uint64 t1 = timestamps[1] & validMask;
             if (t1 < t0) {
@@ -1572,8 +1618,7 @@ namespace MobileGL::MG_Util::SelfTest {
         // Throwaway device on purpose, like every probe here: the row reports the
         // driver, not the renderer's configuration - MOBILEGL_MAGMA_PRIMGEN_QUERY_REROUTE
         // steers the renderer, never this row.
-        void ProbeVulkanPrimitivesGeneratedNoXfb(ReportBuilder& builder,
-                                                 PFN_vkGetInstanceProcAddr getInstanceProcAddr,
+        void ProbeVulkanPrimitivesGeneratedNoXfb(ReportBuilder& builder, PFN_vkGetInstanceProcAddr getInstanceProcAddr,
                                                  VkInstance instance, VkPhysicalDevice physicalDevice,
                                                  Uint32 graphicsQueueFamilyIndex,
                                                  const Vector<VkExtensionProperties>& deviceExtensions,
@@ -1585,8 +1630,8 @@ namespace MobileGL::MG_Util::SelfTest {
 
             if (!HasVkExtension(deviceExtensions, VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME) ||
                 getFeatures2 == nullptr || getProperties2 == nullptr) {
-                fail("VK_EXT_transform_feedback is unavailable, so the backend has no GPU counter for "
-                     "GL_PRIMITIVES_GENERATED at all - with or without a capture");
+                fail("Without VK_EXT_transform_feedback, the backend has no GPU counter for "
+                     "GL_PRIMITIVES_GENERATED, even during capture.");
                 return;
             }
             VkPhysicalDeviceTransformFeedbackFeaturesEXT xfbFeatures{};
@@ -1602,9 +1647,8 @@ namespace MobileGL::MG_Util::SelfTest {
             properties2.pNext = &xfbProperties;
             getProperties2(physicalDevice, &properties2);
             if (xfbFeatures.transformFeedback != VK_TRUE || xfbProperties.transformFeedbackQueries != VK_TRUE) {
-                fail("the device has VK_EXT_transform_feedback but no usable stream queries "
-                     "(transformFeedbackQueries = false); GL_PRIMITIVES_GENERATED and "
-                     "GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN queries answer 0");
+                fail("VK_EXT_transform_feedback does not provide usable stream queries on this device. "
+                     "GL_PRIMITIVES_GENERATED and GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN return 0.");
                 return;
             }
 
@@ -1644,8 +1688,7 @@ namespace MobileGL::MG_Util::SelfTest {
 
             Bool primitivesGeneratedQueryUsable = false;
             VkPhysicalDevicePrimitivesGeneratedQueryFeaturesEXT enabledPgqFeatures{};
-            enabledPgqFeatures.sType =
-                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVES_GENERATED_QUERY_FEATURES_EXT;
+            enabledPgqFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVES_GENERATED_QUERY_FEATURES_EXT;
             if (HasVkExtension(deviceExtensions, VK_EXT_PRIMITIVES_GENERATED_QUERY_EXTENSION_NAME)) {
                 VkPhysicalDevicePrimitivesGeneratedQueryFeaturesEXT pgqQuery{};
                 pgqQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVES_GENERATED_QUERY_FEATURES_EXT;
@@ -1659,16 +1702,14 @@ namespace MobileGL::MG_Util::SelfTest {
                     enabledPgqFeatures.primitivesGeneratedQuery = VK_TRUE;
                     enabledPgqFeatures.primitivesGeneratedQueryWithRasterizerDiscard = VK_TRUE;
                     enabledPgqFeatures.pNext = &enabledXfbFeatures;
-                    enabledExtensions[enabledExtensionCount++] =
-                        VK_EXT_PRIMITIVES_GENERATED_QUERY_EXTENSION_NAME;
+                    enabledExtensions[enabledExtensionCount++] = VK_EXT_PRIMITIVES_GENERATED_QUERY_EXTENSION_NAME;
                 }
             }
 
             VkDeviceCreateInfo deviceInfo{};
             deviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-            deviceInfo.pNext = primitivesGeneratedQueryUsable
-                                   ? static_cast<const void*>(&enabledPgqFeatures)
-                                   : static_cast<const void*>(&enabledXfbFeatures);
+            deviceInfo.pNext = primitivesGeneratedQueryUsable ? static_cast<const void*>(&enabledPgqFeatures)
+                                                              : static_cast<const void*>(&enabledXfbFeatures);
             deviceInfo.queueCreateInfoCount = 1;
             deviceInfo.pQueueCreateInfos = &queueInfo;
             deviceInfo.enabledExtensionCount = enabledExtensionCount;
@@ -1715,12 +1756,10 @@ namespace MobileGL::MG_Util::SelfTest {
             auto& fns = probeContext.fns;
             const auto resolve = [&](const char* name) { return getInstanceProcAddr(instance, name); };
             fns.vkCreateCommandPool = reinterpret_cast<PFN_vkCreateCommandPool>(resolve("vkCreateCommandPool"));
-            fns.vkDestroyCommandPool =
-                reinterpret_cast<PFN_vkDestroyCommandPool>(resolve("vkDestroyCommandPool"));
+            fns.vkDestroyCommandPool = reinterpret_cast<PFN_vkDestroyCommandPool>(resolve("vkDestroyCommandPool"));
             fns.vkAllocateCommandBuffers =
                 reinterpret_cast<PFN_vkAllocateCommandBuffers>(resolve("vkAllocateCommandBuffers"));
-            fns.vkBeginCommandBuffer =
-                reinterpret_cast<PFN_vkBeginCommandBuffer>(resolve("vkBeginCommandBuffer"));
+            fns.vkBeginCommandBuffer = reinterpret_cast<PFN_vkBeginCommandBuffer>(resolve("vkBeginCommandBuffer"));
             fns.vkEndCommandBuffer = reinterpret_cast<PFN_vkEndCommandBuffer>(resolve("vkEndCommandBuffer"));
             fns.vkCreateQueryPool = reinterpret_cast<PFN_vkCreateQueryPool>(resolve("vkCreateQueryPool"));
             fns.vkDestroyQueryPool = reinterpret_cast<PFN_vkDestroyQueryPool>(resolve("vkDestroyQueryPool"));
@@ -1732,19 +1771,13 @@ namespace MobileGL::MG_Util::SelfTest {
             fns.vkCmdEndQueryIndexedEXT =
                 reinterpret_cast<PFN_vkCmdEndQueryIndexedEXT>(resolve("vkCmdEndQueryIndexedEXT"));
             fns.vkCreateRenderPass = reinterpret_cast<PFN_vkCreateRenderPass>(resolve("vkCreateRenderPass"));
-            fns.vkDestroyRenderPass =
-                reinterpret_cast<PFN_vkDestroyRenderPass>(resolve("vkDestroyRenderPass"));
-            fns.vkCreateFramebuffer =
-                reinterpret_cast<PFN_vkCreateFramebuffer>(resolve("vkCreateFramebuffer"));
-            fns.vkDestroyFramebuffer =
-                reinterpret_cast<PFN_vkDestroyFramebuffer>(resolve("vkDestroyFramebuffer"));
-            fns.vkCmdBeginRenderPass =
-                reinterpret_cast<PFN_vkCmdBeginRenderPass>(resolve("vkCmdBeginRenderPass"));
+            fns.vkDestroyRenderPass = reinterpret_cast<PFN_vkDestroyRenderPass>(resolve("vkDestroyRenderPass"));
+            fns.vkCreateFramebuffer = reinterpret_cast<PFN_vkCreateFramebuffer>(resolve("vkCreateFramebuffer"));
+            fns.vkDestroyFramebuffer = reinterpret_cast<PFN_vkDestroyFramebuffer>(resolve("vkDestroyFramebuffer"));
+            fns.vkCmdBeginRenderPass = reinterpret_cast<PFN_vkCmdBeginRenderPass>(resolve("vkCmdBeginRenderPass"));
             fns.vkCmdEndRenderPass = reinterpret_cast<PFN_vkCmdEndRenderPass>(resolve("vkCmdEndRenderPass"));
-            fns.vkCreateShaderModule =
-                reinterpret_cast<PFN_vkCreateShaderModule>(resolve("vkCreateShaderModule"));
-            fns.vkDestroyShaderModule =
-                reinterpret_cast<PFN_vkDestroyShaderModule>(resolve("vkDestroyShaderModule"));
+            fns.vkCreateShaderModule = reinterpret_cast<PFN_vkCreateShaderModule>(resolve("vkCreateShaderModule"));
+            fns.vkDestroyShaderModule = reinterpret_cast<PFN_vkDestroyShaderModule>(resolve("vkDestroyShaderModule"));
             fns.vkCreatePipelineLayout =
                 reinterpret_cast<PFN_vkCreatePipelineLayout>(resolve("vkCreatePipelineLayout"));
             fns.vkDestroyPipelineLayout =
@@ -1758,43 +1791,40 @@ namespace MobileGL::MG_Util::SelfTest {
             fns.vkDestroyFence = reinterpret_cast<PFN_vkDestroyFence>(resolve("vkDestroyFence"));
             fns.vkQueueSubmit = reinterpret_cast<PFN_vkQueueSubmit>(resolve("vkQueueSubmit"));
             fns.vkWaitForFences = reinterpret_cast<PFN_vkWaitForFences>(resolve("vkWaitForFences"));
-            fns.vkGetQueryPoolResults =
-                reinterpret_cast<PFN_vkGetQueryPoolResults>(resolve("vkGetQueryPoolResults"));
+            fns.vkGetQueryPoolResults = reinterpret_cast<PFN_vkGetQueryPoolResults>(resolve("vkGetQueryPoolResults"));
             fns.vkDeviceWaitIdle = reinterpret_cast<PFN_vkDeviceWaitIdle>(resolve("vkDeviceWaitIdle"));
 
-            const PrimitivesGeneratedNoXfbMeasurement measurement =
-                RunPrimitivesGeneratedNoXfbProbe(probeContext);
+            const PrimitivesGeneratedNoXfbMeasurement measurement = RunPrimitivesGeneratedNoXfbProbe(probeContext);
             // Before any return below: the guard above owns the device and must know.
             probeFenceWaitTimedOut = measurement.fenceWaitTimedOut;
             if (!measurement.ran) {
-                fail(format("the probe could not run ({}); the renderer's bring-up probe decides the "
-                            "reroute independently",
-                            measurement.failureReason));
+                fail(format(
+                    "The probe could not run ({}). The renderer tests independently whether to use a substitute.",
+                    measurement.failureReason));
                 return;
             }
 
-            const auto shapeFacts = [](const char* name,
-                                       const PrimitivesGeneratedNoXfbShapeMeasurement& shape) {
+            const auto shapeFacts = [](const char* name, const PrimitivesGeneratedNoXfbShapeMeasurement& shape) {
                 if (!shape.drawn) {
-                    return format("{} not drawn (no tessellationShader)", name);
+                    return format("The probe skipped {} because tessellationShader is unavailable.", name);
                 }
-                String facts = format("{}: stream answered {} of {} expected", name, shape.streamGenerated,
-                                      shape.expectedPrimitives);
+                String facts = format("For {}, the stream query counted {} of {} expected primitives", name,
+                                      shape.streamGenerated, shape.expectedPrimitives);
                 if (shape.primitivesGeneratedExtMeasured) {
-                    facts += format(", dedicated query answered {}", shape.primitivesGeneratedExt);
+                    facts += format(", and the dedicated query counted {}", shape.primitivesGeneratedExt);
                 }
                 if (shape.statisticsMeasured) {
-                    facts += format(", statistics control answered {}", shape.statisticsClippingInput);
+                    facts += format(", and the statistics query counted {}", shape.statisticsClippingInput);
                 }
                 if (!shape.primitivesGeneratedExtMeasured && !shape.statisticsMeasured) {
-                    facts += ", no control (neither VK_EXT_primitives_generated_query with its "
-                             "discard feature nor pipelineStatisticsQuery is available)";
+                    facts += ". Neither a dedicated query with discard support nor a pipeline statistics query was "
+                             "available";
                 }
-                return facts;
+                return facts + ".";
             };
-            const String facts = shapeFacts("triangles", measurement.trianglesPlain) + "; " +
-                                 shapeFacts("triangles under discard", measurement.trianglesDiscard) +
-                                 "; " + shapeFacts("patches under discard", measurement.patchesDiscard);
+            const String facts = shapeFacts("triangles", measurement.trianglesPlain) + " " +
+                                 shapeFacts("triangles with rasterizer discard", measurement.trianglesDiscard) + " " +
+                                 shapeFacts("patches with rasterizer discard", measurement.patchesDiscard);
 
             const auto statisticsExactOn = [](const PrimitivesGeneratedNoXfbShapeMeasurement& shape) {
                 return shape.statisticsMeasured && shape.statisticsClippingInput == shape.expectedPrimitives;
@@ -1807,8 +1837,7 @@ namespace MobileGL::MG_Util::SelfTest {
             // string printed right after it.
             const auto describeMissedStatisticsShapes = [&]() {
                 String missed;
-                const auto note = [&](const char* name,
-                                      const PrimitivesGeneratedNoXfbShapeMeasurement& shape) {
+                const auto note = [&](const char* name, const PrimitivesGeneratedNoXfbShapeMeasurement& shape) {
                     if (!shape.drawn || statisticsExactOn(shape)) {
                         return;
                     }
@@ -1816,10 +1845,9 @@ namespace MobileGL::MG_Util::SelfTest {
                         missed += " and ";
                     }
                     missed += name;
-                    missed += shape.statisticsMeasured
-                                  ? format(" (read {} of {} expected)", shape.statisticsClippingInput,
-                                           shape.expectedPrimitives)
-                                  : String(" (its statistics slot did not read back)");
+                    missed += shape.statisticsMeasured ? format(" (read {} of {} expected)",
+                                                                shape.statisticsClippingInput, shape.expectedPrimitives)
+                                                       : String(" (its statistics slot did not read back)");
                 };
                 note("the plain draw", measurement.trianglesPlain);
                 note("triangles under rasterizer discard", measurement.trianglesDiscard);
@@ -1830,56 +1858,41 @@ namespace MobileGL::MG_Util::SelfTest {
             // whether THIS driver's substitute covers it instead of assuming it does not.
             const auto describeCtsShape = [&]() -> String {
                 if (!measurement.patchesDiscard.drawn) {
-                    return "the CTS's tessellator-measuring shape (a PATCHES draw under discard) could "
-                           "not be measured here - this device has no tessellationShader - so whether "
-                           "the substitute covers it is unknown";
+                    return "The probe could not verify the CTS tessellation case because tessellationShader is "
+                           "unavailable.";
                 }
                 return statisticsExactOn(measurement.patchesDiscard)
-                           ? "the CTS's tessellator-measuring shape (a PATCHES draw under discard) is "
-                             "NOT among them: the substitute answers it exactly, so those tests are "
-                             "repaired"
-                           : "the CTS's tessellator-measuring shape (a PATCHES draw under discard) is "
-                             "among them, so those tests stay broken on this driver";
+                           ? "The substitute counts the CTS tessellation case correctly."
+                           : "The substitute fails the CTS tessellation probe.";
             };
 
             switch (EvaluatePrimitivesGeneratedNoXfbVerdict(measurement)) {
             case PrimitivesGeneratedNoXfbVerdict::StreamCounts:
-                builder.Pass(RowName,
-                             "the stream query counts a draw made with no capture span open, as "
-                             "VK_EXT_transform_feedback defines (" +
-                                 facts + ")");
+                builder.Pass(RowName, "The stream query counts primitives without active transform feedback, as "
+                                      "VK_EXT_transform_feedback specifies. " +
+                                          facts);
                 return;
             case PrimitivesGeneratedNoXfbVerdict::PrimitivesGeneratedExtSubstitute:
                 builder.Warn(RowName,
-                             "the stream query answers 0 for a draw made with no capture span open - "
-                             "the shape the CTS measures the tessellator with - while a "
-                             "VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT query around an identical replay answers "
-                             "exactly right, rasterizer discard included, so the renderer "
-                             "accumulates GL_PRIMITIVES_GENERATED for such draws through the "
-                             "dedicated query instead (one extra query slot per XFB-inactive draw "
-                             "inside a GENERATED span; " +
-                                 facts + ")");
+                             "The stream query returns 0 without active transform feedback. The renderer uses "
+                             "VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT to count these draws correctly, including "
+                             "draws with rasterizer discard. Each draw counted by GL_PRIMITIVES_GENERATED uses one "
+                             "extra query slot. " +
+                                 facts);
                 return;
             case PrimitivesGeneratedNoXfbVerdict::StatisticsSubstitute:
-                builder.Warn(RowName,
-                             "the stream query answers 0 for a draw made with no capture span open - "
-                             "the shape the CTS measures the tessellator with - while a "
-                             "clipping-invocations statistics query around an identical replay answers exactly "
-                             "right, rasterizer discard included, so the renderer accumulates "
-                             "GL_PRIMITIVES_GENERATED for such draws through a pipeline-statistics "
-                             "pool instead (one extra query slot per XFB-inactive draw inside a "
-                             "GENERATED span; " +
-                                 facts + ")");
+                builder.Warn(RowName, "The stream query returns 0 without active transform feedback. The renderer uses "
+                                      "a clipping-invocations query to count these draws correctly, including draws "
+                                      "with rasterizer discard. Each draw counted by GL_PRIMITIVES_GENERATED uses one "
+                                      "extra query slot. " +
+                                          facts);
                 return;
             case PrimitivesGeneratedNoXfbVerdict::StatisticsSubstitutePlainOnly:
-                fail("the stream query answers 0 for a draw made with no capture span open, and the "
-                     "clipping-invocations statistics substitute counts the plain draw exactly but "
-                     "misses " +
+                fail("The clipping-invocations query counts the plain draw correctly but misses " +
                      describeMissedStatisticsShapes() +
-                     " - each of them a shape the stream query answered 0 for as well, so the renderer "
-                     "reroutes XFB-inactive draws (repairing every shape the substitute answers, at no "
-                     "cost to the rest, which is what the verdict requires); " +
-                     describeCtsShape() + " (" + facts + ")");
+                     ". The stream query also returned 0 for those draws. The renderer uses the substitute without "
+                     "active transform feedback. " +
+                     describeCtsShape());
                 return;
             case PrimitivesGeneratedNoXfbVerdict::Unfixable: {
                 // Two ways to land here, and the report must not conflate them: no
@@ -1890,8 +1903,7 @@ namespace MobileGL::MG_Util::SelfTest {
                 String downgradeShapes;
                 const auto noteDowngrade = [&](const char* name,
                                                const PrimitivesGeneratedNoXfbShapeMeasurement& shape) {
-                    if (!shape.drawn || statisticsExactOn(shape) ||
-                        shape.streamGenerated != shape.expectedPrimitives) {
+                    if (!shape.drawn || statisticsExactOn(shape) || shape.streamGenerated != shape.expectedPrimitives) {
                         return;
                     }
                     if (!downgradeShapes.empty()) {
@@ -1903,44 +1915,37 @@ namespace MobileGL::MG_Util::SelfTest {
                 noteDowngrade("triangles under rasterizer discard", measurement.trianglesDiscard);
                 noteDowngrade("patches under rasterizer discard", measurement.patchesDiscard);
                 if (statisticsExactOn(measurement.trianglesPlain) && !downgradeShapes.empty()) {
-                    fail("the stream query answers 0 for a draw made with no capture span open, and the "
-                         "clipping-invocations statistics substitute repairs the plain draw but is wrong "
-                         "on " +
-                         downgradeShapes +
-                         ", which the stream query answers exactly - rerouting every XFB-inactive draw "
-                         "would trade a correct count for a wrong one, so MobileGL arms nothing and the "
-                         "capture-less query keeps the driver's answers (" +
-                         facts + ")");
+                    fail("The clipping-invocations query would replace correct stream counts for " + downgradeShapes +
+                         " with incorrect counts. MobileGL keeps the stream query, which returns 0 for the plain "
+                         "draw without active transform feedback. " +
+                         facts);
                     return;
                 }
-                fail("the stream query answers 0 for a draw made with no capture span open and the "
-                     "device offers no working statistics substitute; an application sizing a capture "
-                     "buffer from GL_PRIMITIVES_GENERATED gets 0 (" +
-                     facts + ")");
+                fail("The stream query returns 0 without active transform feedback. No statistics substitute passed. " +
+                     facts);
                 return;
             }
             case PrimitivesGeneratedNoXfbVerdict::Inconclusive:
                 break;
             }
-            fail("the probe reached no verdict - the answers fit neither the defect nor health, and "
-                 "MobileGL declines to repair a driver it does not understand (" +
-                 facts + ")");
+            fail("The probe could not determine whether the stream query works without active transform feedback. "
+                 "MobileGL keeps the driver query. " +
+                 facts);
         }
 
         // Native iterationRP compute witness. This deliberately uses a separate
         // throwaway Vulkan device rather than the real renderer's queues, and it
-        // treats MOBILEGL_MAGMA_DISABLE_SUBGROUP as irrelevant: the row reports what the
+        // treats MOBILEGL_SUBGROUP_EMULATION as irrelevant: the row reports what the
         // driver does, not what MobileGL elects to advertise to applications.
         void ProbeVulkanIterationRPWitness(ReportBuilder& builder, PFN_vkGetInstanceProcAddr getInstanceProcAddr,
                                            VkInstance instance, VkPhysicalDevice physicalDevice,
-                                           Uint32 computeQueueFamilyIndex,
-                                           const VkPhysicalDeviceProperties& properties,
+                                           Uint32 computeQueueFamilyIndex, const VkPhysicalDeviceProperties& properties,
                                            Bool subgroupPropertiesAvailable,
                                            const VkPhysicalDeviceSubgroupProperties& subgroupProperties) {
             constexpr const char* RowName = "Subgroup first-reduction witness";
             // FailOptional, not Fail. The witness reports whether the NATIVE subgroup
             // first-reduction works; when it does not, the renderer takes its non-subgroup
-            // iteration path and draws the same image. Both an Adreno 830 and Mesa lavapipe
+            // iteration path and draws the same image. Both an Adreno 830 and lavapipe
             // fail this row's topology check today while running the DirectVulkan backend
             // perfectly well, so a fatal verdict here would have the screen announce that a
             // backend the user is looking at through that very backend cannot run.
@@ -1952,8 +1957,7 @@ namespace MobileGL::MG_Util::SelfTest {
             }
 
             IterationRPWitnessLimits limits{};
-            limits.computeStageSupported =
-                (subgroupProperties.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
+            limits.computeStageSupported = (subgroupProperties.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0;
             limits.basicSubgroupSupported =
                 (subgroupProperties.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT) != 0;
             limits.arithmeticSubgroupSupported =
@@ -1961,8 +1965,8 @@ namespace MobileGL::MG_Util::SelfTest {
             limits.subgroupSize = subgroupProperties.subgroupSize;
             limits.maxComputeWorkGroupInvocations = properties.limits.maxComputeWorkGroupInvocations;
             limits.maxComputeWorkGroupSize = {properties.limits.maxComputeWorkGroupSize[0],
-                                               properties.limits.maxComputeWorkGroupSize[1],
-                                               properties.limits.maxComputeWorkGroupSize[2]};
+                                              properties.limits.maxComputeWorkGroupSize[1],
+                                              properties.limits.maxComputeWorkGroupSize[2]};
             limits.maxComputeSharedMemorySize = properties.limits.maxComputeSharedMemorySize;
             limits.maxPerStageDescriptorStorageBuffers = properties.limits.maxPerStageDescriptorStorageBuffers;
             limits.maxDescriptorSetStorageBuffers = properties.limits.maxDescriptorSetStorageBuffers;
@@ -1974,10 +1978,7 @@ namespace MobileGL::MG_Util::SelfTest {
                 // WARN, not FAIL: there is nothing to witness on a device with no native
                 // subgroup contract, and the renderer takes its non-subgroup iteration path,
                 // which produces the same image.
-                builder.Warn(RowName,
-                             eligibility.detail +
-                                 "; the renderer takes its non-subgroup iteration path instead, which "
-                                 "renders the same thing without the first-reduction shortcut");
+                builder.Warn(RowName, eligibility.detail + ". MobileGL uses its non-subgroup iteration path.");
                 return;
             }
             if (eligibility.eligibility == IterationRPWitnessEligibility::FailInadequateLimits) {
@@ -2010,8 +2011,7 @@ namespace MobileGL::MG_Util::SelfTest {
                 reinterpret_cast<PFN_vkFreeMemory>(getInstanceProcAddr(instance, "vkFreeMemory"));
             const auto vkBindBufferMemoryFn =
                 reinterpret_cast<PFN_vkBindBufferMemory>(getInstanceProcAddr(instance, "vkBindBufferMemory"));
-            const auto vkMapMemoryFn =
-                reinterpret_cast<PFN_vkMapMemory>(getInstanceProcAddr(instance, "vkMapMemory"));
+            const auto vkMapMemoryFn = reinterpret_cast<PFN_vkMapMemory>(getInstanceProcAddr(instance, "vkMapMemory"));
             const auto vkUnmapMemoryFn =
                 reinterpret_cast<PFN_vkUnmapMemory>(getInstanceProcAddr(instance, "vkUnmapMemory"));
             const auto vkCreateDescriptorSetLayoutFn = reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(
@@ -2020,8 +2020,8 @@ namespace MobileGL::MG_Util::SelfTest {
                 getInstanceProcAddr(instance, "vkDestroyDescriptorSetLayout"));
             const auto vkCreateDescriptorPoolFn =
                 reinterpret_cast<PFN_vkCreateDescriptorPool>(getInstanceProcAddr(instance, "vkCreateDescriptorPool"));
-            const auto vkDestroyDescriptorPoolFn = reinterpret_cast<PFN_vkDestroyDescriptorPool>(
-                getInstanceProcAddr(instance, "vkDestroyDescriptorPool"));
+            const auto vkDestroyDescriptorPoolFn =
+                reinterpret_cast<PFN_vkDestroyDescriptorPool>(getInstanceProcAddr(instance, "vkDestroyDescriptorPool"));
             const auto vkAllocateDescriptorSetsFn = reinterpret_cast<PFN_vkAllocateDescriptorSets>(
                 getInstanceProcAddr(instance, "vkAllocateDescriptorSets"));
             const auto vkUpdateDescriptorSetsFn =
@@ -2032,8 +2032,8 @@ namespace MobileGL::MG_Util::SelfTest {
                 reinterpret_cast<PFN_vkDestroyShaderModule>(getInstanceProcAddr(instance, "vkDestroyShaderModule"));
             const auto vkCreatePipelineLayoutFn =
                 reinterpret_cast<PFN_vkCreatePipelineLayout>(getInstanceProcAddr(instance, "vkCreatePipelineLayout"));
-            const auto vkDestroyPipelineLayoutFn = reinterpret_cast<PFN_vkDestroyPipelineLayout>(
-                getInstanceProcAddr(instance, "vkDestroyPipelineLayout"));
+            const auto vkDestroyPipelineLayoutFn =
+                reinterpret_cast<PFN_vkDestroyPipelineLayout>(getInstanceProcAddr(instance, "vkDestroyPipelineLayout"));
             const auto vkCreateComputePipelinesFn = reinterpret_cast<PFN_vkCreateComputePipelines>(
                 getInstanceProcAddr(instance, "vkCreateComputePipelines"));
             const auto vkDestroyPipelineFn =
@@ -2050,8 +2050,8 @@ namespace MobileGL::MG_Util::SelfTest {
                 reinterpret_cast<PFN_vkEndCommandBuffer>(getInstanceProcAddr(instance, "vkEndCommandBuffer"));
             const auto vkCmdBindPipelineFn =
                 reinterpret_cast<PFN_vkCmdBindPipeline>(getInstanceProcAddr(instance, "vkCmdBindPipeline"));
-            const auto vkCmdBindDescriptorSetsFn = reinterpret_cast<PFN_vkCmdBindDescriptorSets>(
-                getInstanceProcAddr(instance, "vkCmdBindDescriptorSets"));
+            const auto vkCmdBindDescriptorSetsFn =
+                reinterpret_cast<PFN_vkCmdBindDescriptorSets>(getInstanceProcAddr(instance, "vkCmdBindDescriptorSets"));
             const auto vkCmdDispatchFn =
                 reinterpret_cast<PFN_vkCmdDispatch>(getInstanceProcAddr(instance, "vkCmdDispatch"));
             const auto vkCmdPipelineBarrierFn =
@@ -2077,10 +2077,10 @@ namespace MobileGL::MG_Util::SelfTest {
                 vkUpdateDescriptorSetsFn == nullptr || vkCreateShaderModuleFn == nullptr ||
                 vkDestroyShaderModuleFn == nullptr || vkCreatePipelineLayoutFn == nullptr ||
                 vkDestroyPipelineLayoutFn == nullptr || vkCreateComputePipelinesFn == nullptr ||
-                vkDestroyPipelineFn == nullptr || vkCreateCommandPoolFn == nullptr || vkDestroyCommandPoolFn == nullptr ||
-                vkAllocateCommandBuffersFn == nullptr || vkBeginCommandBufferFn == nullptr ||
-                vkEndCommandBufferFn == nullptr || vkCmdBindPipelineFn == nullptr ||
-                vkCmdBindDescriptorSetsFn == nullptr || vkCmdDispatchFn == nullptr ||
+                vkDestroyPipelineFn == nullptr || vkCreateCommandPoolFn == nullptr ||
+                vkDestroyCommandPoolFn == nullptr || vkAllocateCommandBuffersFn == nullptr ||
+                vkBeginCommandBufferFn == nullptr || vkEndCommandBufferFn == nullptr ||
+                vkCmdBindPipelineFn == nullptr || vkCmdBindDescriptorSetsFn == nullptr || vkCmdDispatchFn == nullptr ||
                 vkCmdPipelineBarrierFn == nullptr || vkCreateFenceFn == nullptr || vkDestroyFenceFn == nullptr ||
                 vkQueueSubmitFn == nullptr || vkWaitForFencesFn == nullptr || vkDeviceWaitIdleFn == nullptr) {
                 fail("vkGetInstanceProcAddr could not resolve the Vulkan entry points required for the witness");
@@ -2165,8 +2165,8 @@ namespace MobileGL::MG_Util::SelfTest {
             Uint32 memoryTypeIndex = std::numeric_limits<Uint32>::max();
             for (Uint32 index = 0; index < memoryProperties.memoryTypeCount; ++index) {
                 const Bool compatible = (memoryRequirements.memoryTypeBits & (1u << index)) != 0u;
-                const VkMemoryPropertyFlags required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                const VkMemoryPropertyFlags required =
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
                 if (compatible && (memoryProperties.memoryTypes[index].propertyFlags & required) == required) {
                     memoryTypeIndex = index;
                     break;
@@ -2492,12 +2492,11 @@ namespace MobileGL::MG_Util::SelfTest {
         // this used to abort the process instead.
         if (HasVkExtension(instanceExtensions, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME)) {
             builder.Pass("Headless surface",
-                         format("{} present; windowless contexts get a real headless surface",
-                                VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME));
+                         format("Windowless contexts use {}.", VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME));
         } else {
             builder.Warn("Headless surface",
-                         format("{} absent; a windowless (pbuffer) context falls back to an AImageReader "
-                                "ANativeWindow, which needs libmediandk.so and an extra buffer queue",
+                         format("Without {}, pbuffer contexts use an AImageReader ANativeWindow. This requires "
+                                "libmediandk.so and an extra buffer queue.",
                                 VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME));
         }
 
@@ -2533,16 +2532,14 @@ namespace MobileGL::MG_Util::SelfTest {
                 getInstanceProcAddr(instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
         const auto vkGetPhysicalDeviceFeaturesFn = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(
             getInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures"));
-        const auto vkEnumerateDeviceExtensionPropertiesFn =
-            reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
-                getInstanceProcAddr(instance, "vkEnumerateDeviceExtensionProperties"));
+        const auto vkEnumerateDeviceExtensionPropertiesFn = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+            getInstanceProcAddr(instance, "vkEnumerateDeviceExtensionProperties"));
         const auto vkGetPhysicalDeviceFeatures2Fn = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
             getInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2"));
         const auto vkGetPhysicalDeviceProperties2Fn = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
             getInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties2"));
-        const auto vkGetPhysicalDeviceFormatPropertiesFn =
-            reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
-                getInstanceProcAddr(instance, "vkGetPhysicalDeviceFormatProperties"));
+        const auto vkGetPhysicalDeviceFormatPropertiesFn = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
+            getInstanceProcAddr(instance, "vkGetPhysicalDeviceFormatProperties"));
 
         // The instance is destroyed from a scope guard so it is released on every early-return
         // path and even if a String/format allocation throws while report rows are being built.
@@ -2565,8 +2562,8 @@ namespace MobileGL::MG_Util::SelfTest {
         Uint32 deviceCount = 0;
         const VkResult countResult = vkEnumeratePhysicalDevicesFn(instance, &deviceCount, nullptr);
         if (countResult != VK_SUCCESS) {
-            builder.Fail("Graphics device", format("vkEnumeratePhysicalDevices failed (VkResult = {})",
-                                                   static_cast<Int>(countResult)));
+            builder.Fail("Graphics device",
+                         format("vkEnumeratePhysicalDevices failed (VkResult = {})", static_cast<Int>(countResult)));
             return;
         }
         if (deviceCount == 0) {
@@ -2633,14 +2630,12 @@ namespace MobileGL::MG_Util::SelfTest {
 
         // The chosen-device facts (name, enumeration count, graphics queue) ride along
         // on both outcomes so the device API verdict never hides them.
-        const String deviceFacts =
-            format("{} ({} device(s) enumerated, picked the first with a graphics queue); "
-                   "graphics queue family present",
-                   String(properties.deviceName), deviceCount);
+        const String deviceFacts = format("{} ({} device(s) enumerated, picked the first with a graphics queue); "
+                                          "graphics queue family present",
+                                          String(properties.deviceName), deviceCount);
         if (properties.apiVersion >= VK_API_VERSION_1_1) {
             builder.Pass("Graphics device",
-                         deviceFacts +
-                             format("; device API Vulkan {}", VkApiVersionToString(properties.apiVersion)));
+                         deviceFacts + format("; device API Vulkan {}", VkApiVersionToString(properties.apiVersion)));
         } else {
             builder.Fail("Graphics device",
                          deviceFacts + format("; but Device API version: Vulkan {} (< 1.1); the DirectVulkan "
@@ -2708,20 +2703,21 @@ namespace MobileGL::MG_Util::SelfTest {
                 multiDrawExtUsable = multiDrawFeatures.multiDraw == VK_TRUE;
             }
             if (multiDrawExtUsable) {
-                builder.Pass("VK_EXT_multi_draw",
-                             "supported; a glMultiDraw* batch runs as one vkCmdDrawMulti(Indexed)EXT");
+                builder.Pass(
+                    "VK_EXT_multi_draw",
+                    "The backend submits each batch in one vkCmdDrawMultiEXT or vkCmdDrawMultiIndexedEXT call.");
             } else {
-                builder.Warn("VK_EXT_multi_draw",
-                             "unsupported; glMultiDraw* batches take the indirect or unrolled tier "
-                             "instead, with identical output");
+                builder.Warn("VK_EXT_multi_draw", "MobileGL falls back to indirect or individual draws.");
             }
-            const char* resolvedTier = multiDrawExtUsable                    ? "ext"
+            const char* resolvedTier = multiDrawExtUsable                      ? "ext"
                                        : features.multiDrawIndirect == VK_TRUE ? "indirect"
                                                                                : "unroll";
-            String tierDetail = format("default tier \"{}\" (chain: ext -> indirect -> unroll)", resolvedTier);
+            String tierDetail = format("The default tier is {}. MobileGL prefers the extension, then indirect draws, "
+                                       "then individual draws.",
+                                       resolvedTier);
             const MG_Config::MultiDrawMode multiDrawMode = MG_Config::Features.MagmaMultiDrawMode;
             if (multiDrawMode != MG_Config::MultiDrawMode::Auto) {
-                tierDetail += format("; MOBILEGL_MAGMA_MULTIDRAW_MODE={} caps it (clamped to device support)",
+                tierDetail += format(" MOBILEGL_MAGMA_MULTIDRAW_MODE caps the tier at {}, subject to device support.",
                                      multiDrawMode == MG_Config::MultiDrawMode::Ext        ? "ext"
                                      : multiDrawMode == MG_Config::MultiDrawMode::Indirect ? "indirect"
                                                                                            : "unroll");
@@ -2730,9 +2726,7 @@ namespace MobileGL::MG_Util::SelfTest {
             if (multiDrawExtUsable) {
                 builder.Pass("Multi-draw dispatch tier", tierDetail);
             } else {
-                builder.Warn("Multi-draw dispatch tier",
-                             tierDetail + "; the batch is replayed rather than handed over whole, which "
-                                          "renders the same thing for more commands");
+                builder.Warn("Multi-draw dispatch tier", tierDetail + " The fallback can submit more commands.");
             }
         }
         if (features.vertexPipelineStoresAndAtomics == VK_TRUE) {
@@ -2756,17 +2750,20 @@ namespace MobileGL::MG_Util::SelfTest {
             builder.Pass("independentBlend", "per-draw-buffer glColorMaski and indexed blend state supported");
         } else {
             builder.FailOptional("independentBlend",
-                                 "unsupported; every attachment takes draw buffer 0's colour mask and "
+                                 "unsupported; every attachment takes draw buffer 0's color mask and "
                                  "blend state, so an MRT pass that configures them separately writes the "
                                  "wrong channels to all but one attachment");
         }
         if (features.dualSrcBlend == VK_TRUE) {
             builder.Pass("dualSrcBlend", "GL_SRC1_* dual-source blend factors supported");
         } else {
-            builder.FailOptional("dualSrcBlend",
-                                 "unsupported; a draw using a GL_SRC1_* blend factor hard-fails, and a "
-                                 "second fragment output cannot be produced any other way");
+            builder.FailOptional("dualSrcBlend", "unsupported; a draw using a GL_SRC1_* blend factor hard-fails, and a "
+                                                 "second fragment output cannot be produced any other way");
         }
+        EmitClipDistanceRows(builder, VulkanClipDistancePostRows(features.shaderClipDistance == VK_TRUE,
+                                                                 features.shaderCullDistance == VK_TRUE,
+                                                                 properties.limits.maxClipDistances,
+                                                                 properties.limits.maxCullDistances));
         // The Magma counterpart of the GLES "Buffer textures" row, so the two sections can be
         // read side by side. Vulkan has no optional-feature bit here: a uniform texel buffer is
         // core, and maxTexelBufferElements has a spec floor of 65536 - exactly the GL 3.1 floor
@@ -2795,18 +2792,18 @@ namespace MobileGL::MG_Util::SelfTest {
             const Bool sliceCapable =
                 vkGetPhysicalDeviceImageFormatProperties(
                     physicalDevice, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_OPTIMAL,
-                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                     VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, &sliceProbe) == VK_SUCCESS;
             if (sliceCapable) {
                 builder.Pass("2D-array-compatible 3D images",
-                             "supported for the common colour attachment formats (one z slice of a "
+                             "supported for the common color attachment formats (one z slice of a "
                              "GL_TEXTURE_3D texture can be attached to a framebuffer and cleared and read "
                              "back on its own; a format that refuses the flag is detected at image "
                              "creation and declines per-slice attachment)");
             } else {
                 builder.FailOptional("2D-array-compatible 3D images",
-                                     "VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT unavailable for colour "
+                                     "VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT unavailable for color "
                                      "attachments; glFramebufferTextureLayer on a GL_TEXTURE_3D texture "
                                      "is declined for every slice past the first, and a 3D slice cannot "
                                      "be rendered into any other way");
@@ -2827,33 +2824,22 @@ namespace MobileGL::MG_Util::SelfTest {
         // and Mali both report VK_FALSE, so the demoted row is what a real phone prints; lavapipe
         // reports VK_TRUE and gets real doubles.
         if (features.shaderFloat64 == VK_TRUE) {
-            builder.Pass("fp64", AppendFp64AdvertisementNote(
-                                     "native (device shaderFloat64 = supported) - every double / dvec / dmat in "
-                                     "a shader keeps its declared width, blocks keep the layout glslang computed "
-                                     "for them, and glUniform*d stores 8-byte components. The one exception is a "
-                                     "VERTEX stage that declares a 64-bit float INPUT: there is no 64-bit vertex "
-                                     "FETCH here, so such a program is narrowed whole exactly as it would be on a "
-                                     "device without the feature"));
+            builder.Pass("fp64",
+                         AppendFp64AdvertisementNote(
+                             "The device supports shaderFloat64. MobileGL preserves fp64 unless the vertex stage "
+                             "declares a 64-bit floating-point input, which triggers program-wide demotion."));
         } else {
             // WARN rather than PASS: the device does not support fp64 at all here, and what
             // stands in for it is a MobileGL pass that narrows the shader. It runs, at single
             // precision - the definition of a substitute.
-            builder.Warn("fp64", AppendFp64AdvertisementNote(
-                                     "demoted to fp32 (device shaderFloat64 = unsupported) - every double / dvec "
-                                     "/ dmat in a shader is narrowed to 32 bits before pipeline creation, so such "
-                                     "shaders BUILD AND RUN at single precision instead of failing to create a "
-                                     "shader module. A block containing a double is re-laid-out for the narrowed "
-                                     "members, so an application that hard-codes std140 offsets computed for "
-                                     "doubles must query them instead"));
+            builder.Warn("fp64",
+                         AppendFp64AdvertisementNote(
+                             "The device does not support shaderFloat64. MobileGL narrows shader values to fp32 "
+                             "before pipeline creation and recalculates buffer block layouts."));
         }
         builder.Warn("64-bit vertex attributes",
-                     "narrowed to float32 on every device, whatever the row above says: there is no "
-                     "VK_FORMAT_R64*_SFLOAT vertex fetch here, and the format is chosen from the VAO "
-                     "attribute, which does not know what type the shader declared - which is why a "
-                     "vertex stage with a 64-bit float INPUT is narrowed whole even where fp64 is native. "
-                     "glVertexAttribLFormat succeeds, its state is queryable, and an ENABLED 64-bit array "
-                     "IS fetched - the source doubles are deinterleaved into a float32 stream at draw, so "
-                     "values outside float32's range or precision are rounded rather than exact");
+                     "MobileGL converts 64-bit vertex arrays to float32 at draw time, including on devices with "
+                     "shaderFloat64. A 64-bit floating-point vertex input triggers program-wide fp64 demotion.");
 
         Bool shaderDrawParameters = false;
         if (vkGetPhysicalDeviceFeatures2Fn != nullptr && properties.apiVersion >= VK_API_VERSION_1_1) {
@@ -2869,7 +2855,7 @@ namespace MobileGL::MG_Util::SelfTest {
             shaderDrawParameters = true;
         }
         if (shaderDrawParameters) {
-            builder.Pass("shaderDrawParameters", "gl_DrawID/gl_BaseVertex/gl_BaseInstance shaders supported");
+            builder.Pass("shaderDrawParameters", "Shaders can read gl_DrawID, gl_BaseVertex, and gl_BaseInstance.");
         } else {
             builder.FailOptional("shaderDrawParameters",
                                  "unavailable; a shader reading gl_DrawID, gl_BaseVertex or "
@@ -2900,8 +2886,7 @@ namespace MobileGL::MG_Util::SelfTest {
                 properties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
                 properties2.pNext = &provokingVertexProperties;
                 vkGetPhysicalDeviceProperties2Fn(physicalDevice, &properties2);
-                provokingVertexModePerPipeline =
-                    provokingVertexProperties.provokingVertexModePerPipeline == VK_TRUE;
+                provokingVertexModePerPipeline = provokingVertexProperties.provokingVertexModePerPipeline == VK_TRUE;
                 transformFeedbackPreservesTriangleFanProvokingVertex =
                     provokingVertexProperties.transformFeedbackPreservesTriangleFanProvokingVertex == VK_TRUE;
             }
@@ -2999,36 +2984,28 @@ namespace MobileGL::MG_Util::SelfTest {
                                         (subgroupProperties.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
                                         (subgroupProperties.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT) != 0;
             // Same usability rule as the Vulkan capability loader's
-            // HasUsableShaderSubgroupSupport, which feeds the GL_KHR_shader_subgroup
-            // advertisement of the real backend.
-            summary.shaderSubgroupUsable = subgroupUsable;
-            if (subgroupUsable) {
-                builder.Pass("Compute shader subgroup",
-                             format("basic subgroup operations in compute, subgroup size {}",
-                                    subgroupProperties.subgroupSize));
-            } else {
-                builder.FailOptional("Compute shader subgroup",
-                                     "basic subgroup operations are not usable from compute shaders, so "
-                                     "MobileGL withholds GL_KHR_shader_subgroup and the subgroup "
-                                     "iteration-render-pass path cannot run; there is no scalar rewrite "
-                                     "that stands in for a subgroup reduction");
-            }
+            // HasUsableShaderSubgroupSupport, which decides native vs emulated in the real backend.
+            ReportShaderSubgroups(builder, subgroupUsable,
+                                  subgroupUsable
+                                      ? format("subgroup size {}, stages 0x{:x}, operations 0x{:x}",
+                                               subgroupProperties.subgroupSize, subgroupProperties.supportedStages,
+                                               subgroupProperties.supportedOperations)
+                                      : String());
+            summary.shaderSubgroupUsable =
+                MG_Backend::ResolveSubgroupImplementation(subgroupUsable) != MG_Backend::SubgroupImplementation::None;
         } else {
-            builder.FailOptional("Compute shader subgroup",
-                                 "subgroup properties could not be queried (no "
-                                 "vkGetPhysicalDeviceProperties2, or a pre-1.1 device), so MobileGL "
-                                 "withholds GL_KHR_shader_subgroup and the subgroup paths are "
-                                 "unavailable whatever the hardware can actually do");
+            ReportShaderSubgroups(builder, false, String());
+            summary.shaderSubgroupUsable =
+                MG_Backend::ResolveSubgroupImplementation(false) != MG_Backend::SubgroupImplementation::None;
         }
 
         ProbeVulkanIterationRPWitness(builder, getInstanceProcAddr, instance, physicalDevice, computeQueueFamilyIndex,
-                                     properties, subgroupPropertiesAvailable, subgroupProperties);
+                                      properties, subgroupPropertiesAvailable, subgroupProperties);
 
         ProbeVulkanPrimitivesGeneratedNoXfb(builder, getInstanceProcAddr, instance, physicalDevice,
                                             graphicsQueueFamilyIndex, deviceExtensions, features,
                                             vkGetPhysicalDeviceFeatures2Fn, vkGetPhysicalDeviceProperties2Fn);
 
-#if MOBILEGL_BUILD_DISAGGREGATED
         // The "Known Driver Bugs" section's Vulkan table (DriverBugProbes.h): each probe makes its
         // own throwaway device on the physical device picked above.
         {
@@ -3040,12 +3017,10 @@ namespace MobileGL::MG_Util::SelfTest {
             bugContext.deviceExtensions = &deviceExtensions;
             builder.report.knownDriverBugs = CollectVulkanKnownDriverBugs(bugContext);
         }
-#endif
 
         if (HasVkExtension(deviceExtensions, VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME)) {
-            builder.Pass("VK_KHR_draw_indirect_count",
-                         "supported (count-buffer indirect draws run as single native "
-                         "vkCmdDraw*IndirectCount commands)");
+            builder.Pass("VK_KHR_draw_indirect_count", "supported (count-buffer indirect draws run as single native "
+                                                       "vkCmdDraw*IndirectCount commands)");
         } else {
             builder.Warn("VK_KHR_draw_indirect_count",
                          "not supported; count-buffer indirect draws (glMultiDraw*IndirectCount) fall "
@@ -3073,25 +3048,24 @@ namespace MobileGL::MG_Util::SelfTest {
         // the graphics queue family and a non-zero tick period.
         summary.timerQueriesSupported = graphicsQueueTimestampValidBits > 0 && timestampPeriod > 0.0f;
         if (graphicsQueueTimestampValidBits > 0) {
-            ProbeVulkanTimerQuery(builder, getInstanceProcAddr, instance, physicalDevice,
-                                  graphicsQueueFamilyIndex, graphicsQueueTimestampValidBits, timestampPeriod);
+            ProbeVulkanTimerQuery(builder, getInstanceProcAddr, instance, physicalDevice, graphicsQueueFamilyIndex,
+                                  graphicsQueueTimestampValidBits, timestampPeriod);
         } else {
-            builder.FailOptional(
-                "Timer queries",
-                format("timestampValidBits = 0 on the graphics queue family; timestampPeriod = {} ns "
-                       "per tick; the graphics queue cannot write a timestamp at all, so there is "
-                       "nothing to time GPU work with and glBeginQuery(GL_TIME_ELAPSED) has no "
-                       "substitute",
-                       timestampPeriod) +
-                    TimerQueryDisabledNote());
+            builder.FailOptional("Timer queries",
+                                 format("timestampValidBits = 0 on the graphics queue family; timestampPeriod = {} ns "
+                                        "per tick; the graphics queue cannot write a timestamp at all, so there is "
+                                        "nothing to time GPU work with and glBeginQuery(GL_TIME_ELAPSED) has no "
+                                        "substitute",
+                                        timestampPeriod) +
+                                     TimerQueryDisabledNote());
         }
         if (vkGetPhysicalDeviceFormatPropertiesFn != nullptr) {
             MG_External::VulkanCapabilities formatProbeCapabilities{};
             BackendLoader::FillInVulkanCapabilities(formatProbeCapabilities, properties);
             builder.report.formatCapabilities.emplace();
-            MG_Backend::DirectVulkan::PopulateFormatCapabilities(
-                physicalDevice, vkGetPhysicalDeviceFormatPropertiesFn, formatProbeCapabilities,
-                builder.report.formatCapabilities.value());
+            MG_Backend::DirectVulkan::PopulateFormatCapabilities(physicalDevice, vkGetPhysicalDeviceFormatPropertiesFn,
+                                                                 formatProbeCapabilities,
+                                                                 builder.report.formatCapabilities.value());
         }
     }
 

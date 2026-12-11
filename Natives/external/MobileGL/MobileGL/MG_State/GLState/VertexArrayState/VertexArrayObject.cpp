@@ -38,7 +38,6 @@ namespace MobileGL::MG_State::GLState {
         }
     }
 
-#if MOBILEGL_PIPE_PUSH
     VertexArrayObject::~VertexArrayObject() {
         // P2 step e2 / P3a C-1: ANNOUNCE the death instead of leaving the backend to discover
         // it in a garbage sweep, and RETURN THE CLIENT'S OWN SLOT while doing it. This is the
@@ -62,7 +61,6 @@ namespace MobileGL::MG_State::GLState {
         // (BufferObject.cpp -> MGPipeEmitResourceDestroyAndFree).
         MG_Pipe::MGPipeEmitVertexElementsDestroyAndFree(m_lifetimeId);
     }
-#endif
 
     void VertexArrayObject::EnableAttribute(Uint index) {
         if (index >= MAX_VERTEX_ATTRIBS) return;
@@ -162,8 +160,9 @@ namespace MobileGL::MG_State::GLState {
 
         if (m_attributes[index].Buffer == buffer) return;
 
+        const Bool presenceChanged = static_cast<Bool>(m_attributes[index].Buffer) != static_cast<Bool>(buffer);
         m_attributes[index].Buffer = buffer;
-        BumpAttributeBufferVersion(index);
+        BumpAttributeBufferVersion(index, presenceChanged);
     }
 
     BindingSlot<BufferObject>& VertexArrayObject::GetIndexBufferBindingSlot() {
@@ -173,7 +172,6 @@ namespace MobileGL::MG_State::GLState {
     const BindingSlot<BufferObject>& VertexArrayObject::GetIndexBufferBindingSlot() const {
         return m_indexBufferBindingSlot;
     }
-
 
     const VertexAttribute& VertexArrayObject::GetAttribute(Uint index) const {
         static VertexAttribute emptyAttr;
@@ -251,8 +249,9 @@ namespace MobileGL::MG_State::GLState {
         }
 
         if (attr.Buffer != binding.Buffer) {
+            const Bool presenceChanged = static_cast<Bool>(attr.Buffer) != static_cast<Bool>(binding.Buffer);
             attr.Buffer = binding.Buffer;
-            BumpAttributeBufferVersion(attribIndex);
+            BumpAttributeBufferVersion(attribIndex, presenceChanged);
         }
     }
 
@@ -297,8 +296,7 @@ namespace MobileGL::MG_State::GLState {
     }
 
     void VertexArrayObject::SetAttributeFormatSeparate(Uint attribIndex, int size, DataType type, Bool normalized,
-                                                       Bool isInteger, Uint relativeOffset, Bool isBgra,
-                                                       Bool isLong) {
+                                                       Bool isInteger, Uint relativeOffset, Bool isBgra, Bool isLong) {
         if (attribIndex >= MAX_VERTEX_ATTRIBS) return;
         if (size < 1 || size > 4) return;
 
@@ -324,13 +322,17 @@ namespace MobileGL::MG_State::GLState {
         if (index >= MAX_VERTEX_ATTRIBS) return;
         ++m_attributeVersions[index].FormatVersion;
         ++m_configVersion;
+        ++m_elementsVersion;
         MGP_NOTE_AGGREGATE(VaoAttribute);
     }
 
-    void VertexArrayObject::BumpAttributeBufferVersion(Uint index) {
+    void VertexArrayObject::BumpAttributeBufferVersion(Uint index, Bool presenceChanged) {
         if (index >= MAX_VERTEX_ATTRIBS) return;
         ++m_attributeVersions[index].BufferVersion;
         ++m_configVersion;
+        // The record zeroes an attribute's offset when it has no buffer, so presence is part
+        // of what it says; which buffer is not.
+        if (presenceChanged) ++m_elementsVersion;
         MGP_NOTE_AGGREGATE(VaoAttribute);
     }
 
@@ -338,6 +340,7 @@ namespace MobileGL::MG_State::GLState {
         if (index >= MAX_VERTEX_ATTRIBS) return;
         ++m_attributeVersions[index].SwitchVersion;
         ++m_configVersion;
+        ++m_elementsVersion;
         MGP_NOTE_AGGREGATE(VaoAttribute);
     }
 

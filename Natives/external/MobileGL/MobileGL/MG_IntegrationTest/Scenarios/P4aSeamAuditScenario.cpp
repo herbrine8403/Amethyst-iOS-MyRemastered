@@ -95,7 +95,7 @@ void main() { oColor = uColor; }
 )";
 
         // texelFetch, so WHICH image the unit holds is the whole answer and no filter, wrap or
-        // completeness rule can explain a colour away.
+        // completeness rule can explain a color away.
         constexpr const char* kFetchFS = R"(#version 330 core
 uniform sampler2D uTex;
 out vec4 oColor;
@@ -104,7 +104,7 @@ void main() { oColor = texelFetch(uTex, ivec2(0, 0), 0); }
 
         // texture() at (1.5, 1.5): outside the image on both axes, so the WRAP mode of whichever
         // sampler applies - the unit's sampler object or the texture's built-in one - decides
-        // whether the texel or the border colour comes back.
+        // whether the texel or the border color comes back.
         constexpr const char* kOutsideSampleFS = R"(#version 330 core
 uniform sampler2D uTex;
 out vec4 oColor;
@@ -139,8 +139,7 @@ void main() { imageStore(i1, 0, imageLoad(i0, 0) + uvec4(2u, 0u, 0u, 0u)); }
                 glDisable(GL_SCISSOR_TEST);
                 glDisable(GL_DEPTH_TEST);
                 glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-                while (glGetError() != GL_NO_ERROR) {
-                }
+                while (glGetError() != GL_NO_ERROR) {}
             }
 
             void TearDown() override {
@@ -149,8 +148,7 @@ void main() { imageStore(i1, 0, imageLoad(i0, 0) + uvec4(2u, 0u, 0u, 0u)); }
                 glBindVertexArray(0);
                 if (m_vao != 0) glDeleteVertexArrays(1, &m_vao);
                 glBindFramebuffer(GL_FRAMEBUFFER, 0);
-                while (glGetError() != GL_NO_ERROR) {
-                }
+                while (glGetError() != GL_NO_ERROR) {}
             }
 
             // The F-3 cases are about Espryt's four cross-object masks, which are its own
@@ -193,7 +191,7 @@ void main() { imageStore(i1, 0, imageLoad(i0, 0) + uvec4(2u, 0u, 0u, 0u)); }
                 return false;
             }
 
-            // A 2x2 RGBA8 texture filled with one colour, NEAREST, single level - complete under
+            // A 2x2 RGBA8 texture filled with one color, NEAREST, single level - complete under
             // every rule, so nothing about completeness can enter the F-1 and F-4 sequences.
             static GLuint MakeSolidTexture2D(std::uint8_t r, std::uint8_t g, std::uint8_t b) {
                 std::uint8_t texels[2 * 2 * 4];
@@ -219,8 +217,7 @@ void main() { imageStore(i1, 0, imageLoad(i0, 0) + uvec4(2u, 0u, 0u, 0u)); }
                 glGetIntegerv(GL_MAX_COMPUTE_IMAGE_UNIFORMS, &maxComputeImageUniforms);
                 GLint maxBufferSize = 0;
                 glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &maxBufferSize);
-                while (glGetError() != GL_NO_ERROR) {
-                }
+                while (glGetError() != GL_NO_ERROR) {}
                 return maxImageUnits >= 2 && maxComputeImageUniforms >= 2 && maxBufferSize >= 4;
             }
 
@@ -314,7 +311,7 @@ void main() { imageStore(i1, 0, imageLoad(i0, 0) + uvec4(2u, 0u, 0u, 0u)); }
             glBindFramebuffer(GL_FRAMEBUFFER, fbo);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
             ASSERT_EQ(glCheckFramebufferStatus(GL_FRAMEBUFFER), static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE))
-                << "an SRGB8 colour attachment must be complete (natively or through the widening)";
+                << "an SRGB8 color attachment must be complete (natively or through the widening)";
             glViewport(0, 0, kSize, kSize);
             glUseProgram(program);
             glUniform4f(colorLocation, 0.0f, 1.0f, 0.0f, 0.25f);
@@ -500,7 +497,7 @@ void main() { imageStore(i1, 0, imageLoad(i0, 0) + uvec4(2u, 0u, 0u, 0u)); }
             glUniform4f(colorLocation, 0.0f, 1.0f, 0.0f, 0.25f);
             DrawQuad();
             // dst = stored alpha; src factor GL_DST_ALPHA, dst factor GL_ZERO, source white =>
-            // the colour becomes (storedAlpha, storedAlpha, storedAlpha) - ThreeChannelAttachment's
+            // the color becomes (storedAlpha, storedAlpha, storedAlpha) - ThreeChannelAttachment's
             // own probe, which nothing on the readback path can doctor.
             glEnable(GL_BLEND);
             glBlendFunc(GL_DST_ALPHA, GL_ZERO);
@@ -571,7 +568,7 @@ void main() { imageStore(i1, 0, imageLoad(i0, 0) + uvec4(2u, 0u, 0u, 0u)); }
             glGenTextures(1, &touch3D);
             glBindTexture(GL_TEXTURE_3D, touch3D);
             const std::uint8_t blue[2 * 2 * 2 * 4] = {0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255,
-                                                     0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255};
+                                                      0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255};
             glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA8, 2, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, blue);
             glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
             glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -740,7 +737,7 @@ void main() { imageStore(i1, 0, imageLoad(i0, 0) + uvec4(2u, 0u, 0u, 0u)); }
 
             // The texture's built-in sampler REPEATS, so (1.5, 1.5) reads the red texel through it;
             // the sampler object CLAMPS TO A WHITE BORDER, so the same coordinate reads white
-            // through it. White is a Vulkan palette border colour, so Magma needs no extension.
+            // through it. White is a Vulkan palette border color, so Magma needs no extension.
             const GLuint red = MakeSolidTexture2D(255, 0, 0);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);

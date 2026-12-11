@@ -26,8 +26,8 @@
 // "this record does not declare its blob" - and MGPipeApplyCreateShaderState takes the two
 // structs by pointer beside the record, so the applier reads the frontend's own archive and
 // this codec is never called. The VERIFY build is where it is exercised, and it is exercised
-// as LIVE CODE WITH A GATE rather than as dead code with a unit test: the applier serialises,
-// deserialises and field-compares before storing, and a mismatch is
+// as LIVE CODE WITH A GATE rather than as dead code with a unit test: the applier serializes,
+// deserializes and field-compares before storing, and a mismatch is
 // Fatal{PipeVerifyDiffer, "program-archive"}. Under split, P5 is what makes it the transport's
 // path.
 //
@@ -60,7 +60,6 @@ namespace MobileGL::MG_State::GLState {
 
     // Bumped whenever the byte format changes in a way a previous reader would misread. A
     // reader that sees a different word REFUSES; it never tries to guess a layout.
-#if MOBILEGL_BUILD_DISAGGREGATED
     // 3 since P7 wave 2 package C (OQ-8): LinkArtifacts gained `storageBlocks`, so a v2 reader
     // would run out of bytes in the middle of the stream rather than notice. The schema
     // fingerprint beside the version would catch it on its own - it is derived from the
@@ -68,25 +67,21 @@ namespace MobileGL::MG_State::GLState {
     // reader checks FIRST and what the refusal names, and CONTRACT-P7 §5.3 asks for the bump
     // explicitly. `wireFingerprint` moves with both, which is expected and is what makes a
     // mixed-version pair refuse at the handshake instead of at the first program.
-    inline constexpr Uint32 kProgramArtifactsCodecVersion = 3;
+    // 4: LinkArtifacts gained `vsNumViews` (GL_OVR_multiview), for the same reason.
+    inline constexpr Uint32 kProgramArtifactsCodecVersion = 4;
     // Derived from the actual VisitFields order/names, container element schemas and scalar
     // representations. No native container size/offset is included. Also checked in Hello.
     Uint64 ProgramArtifactsSchemaFingerprint();
-#else
-    inline constexpr Uint32 kProgramArtifactsCodecVersion = 1;
-#endif
 
     // Appends the archive to `out` (which is not cleared, so a caller may frame it). Never
     // fails: everything it walks is owned plain data.
-    void EncodeProgramArtifacts(const LinkArtifacts& link, const SpirvArtifacts& spirv,
-                                Vector<Uint8>& out);
+    void EncodeProgramArtifacts(const LinkArtifacts& link, const SpirvArtifacts& spirv, Vector<Uint8>& out);
 
     // Replaces `link` and `spirv` with what `bytes` describes. Returns false - with both
     // outputs left in a defined, default state - for a truncated stream, a version mismatch, a
     // wire-schema mismatch (native-size echo for local v1), or trailing bytes. `link.program`
     // is always null on return.
-    Bool DecodeProgramArtifacts(const Uint8* bytes, SizeT size, LinkArtifacts& link,
-                                SpirvArtifacts& spirv);
+    Bool DecodeProgramArtifacts(const Uint8* bytes, SizeT size, LinkArtifacts& link, SpirvArtifacts& spirv);
 
     // ---- P5e (pg): the archive as the SERVER OWNS it -------------------------------------
     //

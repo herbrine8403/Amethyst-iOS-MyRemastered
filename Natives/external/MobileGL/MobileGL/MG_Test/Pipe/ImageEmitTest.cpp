@@ -12,7 +12,7 @@
 // WHAT THIS SUITE IS FOR. The image set is the one whose ContentHash has to cover more than
 // the binding: InternalFormat and Access are live glBindImageTexture state that the
 // format-less image bake keys on, so a set whose only movement is an access mode still has to
-// go out. And the zero early-out is the property an optimisation deletes by accident - it is
+// go out. And the zero early-out is the property an optimization deletes by accident - it is
 // what makes every draw of every application that never binds an image pay one integer test.
 //
 // THE SUITE IS `ImageEmit`, not `ImageEmitTest`: the file is XTest.cpp and the suite is X.
@@ -44,9 +44,8 @@
 
 #include "Includes.h"
 #include <MG_Pipe/MGPipe.h>
-#if MOBILEGL_PIPE_PUSH
 #include "Init.h"
-// MOBILEGL_PIPE_POISON is DERIVED in the header below (PipeInputs.h:20-26) and nowhere
+// MOBILEGL_PIPE_POISON is DERIVED in the header below (PipeInputs.h) and nowhere
 // else, so a TU that tests it without this include silently reads it as 0. That is
 // invisible in a push build (where it really is 0) and in a verify build (where
 // -DMOBILEGL_PIPE_VERIFY=1 is on the command line); MOBILEGL_BUILD_DISAGGREGATED is the
@@ -61,7 +60,6 @@
 #include <MG_Impl/Pipe/SlotAllocator.h>
 #include <MG_Pipe/PipeApply.h>
 #include <MG_State/GLState/Core.h>
-#endif
 
 using namespace MobileGL;
 using namespace MobileGL::MG_Pipe;
@@ -77,7 +75,6 @@ namespace {
 #endif
     }
 
-#if MOBILEGL_PIPE_PUSH
     // `from` is a byte offset, and it exists because of the fork below: the library's log file
     // is already open by the time a case runs, so the child's lines are APPENDED to it rather
     // than written to a fresh file, and only what the child appended is this drive's evidence.
@@ -143,7 +140,9 @@ namespace {
         return result;
     }
 
-    Bool DiedOfAbort(const ChildResult& r) { return WIFSIGNALED(r.Status) && WTERMSIG(r.Status) == SIGABRT; }
+    Bool DiedOfAbort(const ChildResult& r) {
+        return WIFSIGNALED(r.Status) && WTERMSIG(r.Status) == SIGABRT;
+    }
     std::string DescribeStatus(const ChildResult& r) {
         if (r.Status < 0) return "fork/waitpid failed";
         if (WIFEXITED(r.Status)) return "exited " + std::to_string(WEXITSTATUS(r.Status));
@@ -178,20 +177,15 @@ namespace {
             << "the gate refused without saying what it refused; wanted \"" << tagged << "\"";
 #endif
     }
-#endif // MOBILEGL_PIPE_PUSH
 } // namespace
 
 // See FramebufferEmitTest's twin for why this is a shape pin rather than a placeholder.
 TEST(ImageEmit, TheEmitterIsOneNeverDestroyedProcessSingleton) {
-#if MOBILEGL_PIPE_PUSH
     EXPECT_EQ(&MGPipeImageEmitterInstance(), &MGPipeImageEmitterInstance());
     // The image set has no bit of its own: set_shader_images rides the SAMPLER subsystem,
     // because the three unit sets are one family and an operator switching them off has to get
     // the whole family's legacy arm.
     EXPECT_EQ(kMGPipeMaxImageUnits, kMGPipeMaxTextureUnits);
-#else
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no client emitter in a pull build";
-#endif
 }
 
 // =========================================================================================
@@ -200,7 +194,6 @@ TEST(ImageEmit, TheEmitterIsOneNeverDestroyedProcessSingleton) {
 // keyed on the FRONTEND sampling-resolution generation - is the client package's.
 // =========================================================================================
 
-#if MOBILEGL_PIPE_PUSH
 namespace {
     // Every field carries a value of its own, and two of them are the point: InternalFormat and
     // Access are live glBindImageTexture state that the format-less image bake keys on, so a
@@ -218,15 +211,11 @@ namespace {
         return view;
     }
 } // namespace
-#endif
 
 // The window rule, one field at a time: the entries land where the header says and nowhere
 // else, and every field of an entry survives. Deleting the copy loop, the two window
 // assignments or the serial bump leaves this red.
 TEST(ImageEmit, TheImageSetLandsInItsWindowWithEveryFieldTheShaderWasBuiltAgainst) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     // Access is a Uint8 on the wire - the client's own read/write/read-write encoding, not a
     // GL enum - and InternalFormat is the application's, which the server recasts.
@@ -267,15 +256,11 @@ TEST(ImageEmit, TheImageSetLandsInItsWindowWithEveryFieldTheShaderWasBuiltAgains
         << "the entry outside the new window was cleared";
     EXPECT_EQ(MGPipeApplier().SamplerViewsSerial, samplerViewsSerial)
         << "the image set moved another set's serial; the three are independent";
-#endif
 }
 
 // The window gate, at the bound and one past it, and the null-tail arm. The image-unit space
 // is the same merged 192 the sampler units are.
 TEST(ImageEmit, AnImageWindowPastTheImageUnitSpaceIsRefusedRatherThanTruncated) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const MGPImageView entry = ImageAt(0, 0x8058u, 2);
 
@@ -302,15 +287,11 @@ TEST(ImageEmit, AnImageWindowPastTheImageUnitSpaceIsRefusedRatherThanTruncated) 
 
     EXPECT_EQ(MGPipeApplier().ShaderImagesSerial, serialBefore) << "a refused set moved the serial";
     EXPECT_EQ(MGPipeApplier().ShaderImageStart, kMGPipeMaxImageUnits - 1);
-#endif
 }
 
 // An EMPTY set is not a refusal: it is what a program with no image uniforms publishes, and it
 // still moves the serial, because "no images" is a state the twin has to hear about.
 TEST(ImageEmit, AnEmptySetIsAppliedRatherThanRefusedAndStillMovesTheSerial) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const MGPImageView entry = ImageAt(0, 0x8058u, 1);
     MGPShaderImages filled{};
@@ -324,15 +305,11 @@ TEST(ImageEmit, AnEmptySetIsAppliedRatherThanRefusedAndStillMovesTheSerial) {
     EXPECT_GT(MGPipeApplier().ShaderImagesSerial, serialBefore);
     EXPECT_EQ(MGPipeApplier().BoundShaderImages[0].InternalFormat, 0x8058u)
         << "an empty window cleared entries it never named";
-#endif
 }
 
 // D-J4: the image set is per-context WORKING state, so a make-current takes it and ADVANCES
 // its serial rather than restarting it.
 TEST(ImageEmit, AMakeCurrentClearsTheImageSetAndAdvancesItsSerial) {
-#if !MOBILEGL_PIPE_PUSH
-    GTEST_SKIP() << "MOBILEGL_PIPE_PUSH is off: there is no applier in this build";
-#else
     ApplierGuard guard;
     const MGPImageView entry = ImageAt(1, 0x8058u, 1);
     MGPShaderImages header{};
@@ -347,25 +324,7 @@ TEST(ImageEmit, AMakeCurrentClearsTheImageSetAndAdvancesItsSerial) {
     EXPECT_EQ(MGPipeApplier().ShaderImageStart, 0u);
     EXPECT_TRUE(MGPipeHandleIsNull(MGPipeApplier().BoundShaderImages[1].Res));
     EXPECT_GT(MGPipeApplier().ShaderImagesSerial, serialBefore);
-#endif
 }
-
-#if !MOBILEGL_PIPE_PUSH
-// G2 requires the pull and push ctest name sets to be identical, name for name.
-#define MGL_IMAGE_EMIT_TEST_LIST(X)                                                                \
-    X(ImageEmit, AZeroHighWaterMarkEmitsNothingWithoutHashing)                                      \
-    X(ImageEmit, AnAccessModeChangeAloneStillEmitsTheSet)                                           \
-    X(ImageEmit, AnInternalFormatChangeAloneStillEmitsTheSet)                                       \
-    X(ImageEmit, TheApplicationsFormatAndAccessTravelUnrecast)                                    \
-    X(ImageEmit, AnImageBoundTextureIsMarkedShaderImageBoundAtTheBind)                            \
-    X(ImageEmit, TheBindFeedsTheImageUnitHighWaterMark)                                          \
-    X(ImageEmit, TheThreeAccessConstantsArePinnedOnBothSidesOfTheWire)
-
-#define MGL_DECLARE_PULL_SKIP(Suite, Name)                                                         \
-    TEST(Suite, Name) { GTEST_SKIP() << "compiled only under MOBILEGL_PIPE_PUSH"; }
-MGL_IMAGE_EMIT_TEST_LIST(MGL_DECLARE_PULL_SKIP)
-#undef MGL_DECLARE_PULL_SKIP
-#else
 
 namespace {
     namespace GL = MobileGL::MG_Impl::GLImpl;
@@ -385,8 +344,12 @@ namespace {
         }
     };
 
-    GLContext& Ctx() { return *MG_State::pGLContext; }
-    MGPipeImageEmitter& Emitter() { return MGPipeImageEmitterInstance(); }
+    GLContext& Ctx() {
+        return *MG_State::pGLContext;
+    }
+    MGPipeImageEmitter& Emitter() {
+        return MGPipeImageEmitterInstance();
+    }
 
     GLuint MakeComputeProgram(const char* source) {
         const GLuint shader = GL::CreateShader(GL_COMPUTE_SHADER);
@@ -409,7 +372,7 @@ namespace {
         return name;
     }
 
-    // PROPERTY 1 OF D-G4, and it is the one an optimisation deletes: an application that never
+    // PROPERTY 1 OF D-G4, and it is the one an optimization deletes: an application that never
     // binds an image pays one integer test per draw, taken BEFORE any hash and before any
     // 192-entry walk.
     //
@@ -467,8 +430,7 @@ void main() { imageStore(img, ivec2(0), vec4(1.0)); }
         const auto& resolution = MGPipeProgramOpaqueUnitsShared().For(object.get());
         ASSERT_EQ(resolution.MaxImageUnit, 1)
             << "maxUniformLocation=" << object->GetMaxUniformLocation()
-            << " unit@0=" << object->GetUniformSamplerOrImageUnitIndex(0)
-            << " linked=" << object->GetLinkStatus();
+            << " unit@0=" << object->GetUniformSamplerOrImageUnitIndex(0) << " linked=" << object->GetLinkStatus();
 
         // ASSERTED ON THE COUNTER, NOT ON THIS CALL'S RETURN VALUE, and the reason is worth
         // writing down because it surprised this suite: the glBindImageTexture above ALREADY
@@ -560,9 +522,8 @@ void main() { imageStore(img, ivec2(0), vec4(1.0)); }
             ASSERT_GE(Emitter().ImageSetCount(), 1u);
             ASSERT_GE(Emitter().LastShaderImages().Count, 2u);
             const MGPImageView& view = Emitter().LastImageViews()[1];
-            EXPECT_EQ(view.Access, c.encoded)
-                << "glBindImageTexture(access=0x" << std::hex << static_cast<Uint>(c.gl) << std::dec
-                << ") did not travel as the shared constant";
+            EXPECT_EQ(view.Access, c.encoded) << "glBindImageTexture(access=0x" << std::hex << static_cast<Uint>(c.gl)
+                                              << std::dec << ") did not travel as the shared constant";
             ASSERT_TRUE(MGPipeImageAccessIsValid(view.Access));
             EXPECT_EQ(MGPipeDecodeImageAccess(view.Access), c.decoded)
                 << "the server's decode does not invert the client's encode";
@@ -614,13 +575,13 @@ void main() { imageStore(img, ivec2(0), vec4(1.0)); }
 
     // FINAL REVIEW M-A: glBindImageTexture IS THE EARLIEST PRODUCER OF kMGPipeBindShaderImage -
     // the bit the ImageBindableHint is derived from - and the emitted image set's walk is D-A4's
-    // (any texture named in an emitted MGPImageView). The hint is the PREVENTION half of the
-    // texture-remint stall class: a texture the server knows may be image-bound is allocated
+    // (any texture named in an emitted MGPImageView). The hint PREVENTS the texture re-mint
+    // (P9 W2): a texture the server knows may be image-bound is allocated
     // image-bindable up front, so it has to arrive before the first sync, i.e. at the bind.
     // Nothing produced the bit before the fix round.
     TEST(ImageEmit, AnImageBoundTextureIsMarkedShaderImageBoundAtTheBind) {
         EmitterScope scope;
-        MGPipeTextureEmitterInstance().ResetForTest();
+        MGPipeTextureEmitterInstance().ForgetSession();
         const GLuint name = MakeImageTexture();
         const auto& texture = Ctx().GetTextureObject(name);
         ASSERT_TRUE(texture);
@@ -649,6 +610,36 @@ void main() { imageStore(img, ivec2(0, 0), vec4(1.0)); }
         GL::BindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
     }
 
+    // GL 4.6 core 8.26: a level the texture does not have as a complete image - here a mutable
+    // texture with only level 0 defined and the default MAX_LEVEL, bound at level 2 - is an
+    // invalid access, so the unit travels with level kMGPipeImageLevelNone and the backend binds
+    // a stand-in (loads read zero, stores are dropped). The same texture bound at its base level
+    // stays a real binding.
+    TEST(ImageEmit, AnIncompleteLevelTravelsWithNoLevel) {
+        EmitterScope scope;
+        const GLuint program = MakeComputeProgram(kImageCompute);
+        GL::UseProgram(program);
+        GLuint name = 0;
+        GL::GenTextures(1, &name);
+        GL::BindTexture(GL_TEXTURE_2D, name);
+        GL::TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+
+        GL::BindImageTexture(1, name, 2, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8);
+        ASSERT_TRUE(Ctx().GetImageTextureBinding(1).Texture != nullptr) << "the bind itself is legal";
+        Emitter().EmitShaderImages(Ctx());
+        ASSERT_GE(Emitter().Window(), 2u);
+        EXPECT_FALSE(MGPipeHandleIsNull(Emitter().LastImageViews()[1].Res))
+            << "the texture still names the stand-in's shape";
+        EXPECT_EQ(Emitter().LastImageViews()[1].Level, kMGPipeImageLevelNone)
+            << "an undefined, mip-incomplete level must not reach the backend as an image";
+
+        GL::BindImageTexture(1, name, 0, GL_FALSE, 0, GL_READ_WRITE, GL_RGBA8);
+        Emitter().EmitShaderImages(Ctx());
+        EXPECT_EQ(Emitter().LastImageViews()[1].Level, 0u) << "the base level is base-complete and must stay bound";
+        GL::UseProgram(0);
+        GL::BindImageTexture(1, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
+    }
+
     // P5d round 3, package C: glBindImageTexture IS THE PRODUCER OF THE IMAGE-UNIT HIGH-WATER
     // MARK, and this case is the reason a reader may bound a walk with it. The split client's
     // per-draw GPU-write sweep (MG_Remote/Client/GpuWritePending.cpp) stops at the mark instead
@@ -673,8 +664,8 @@ void main() { imageStore(img, ivec2(0, 0), vec4(1.0)); }
         // And the bind is checked before the mark is, so a REFUSED bind says so rather than
         // reading as a missing NoteImageUnitTouched.
         ASSERT_TRUE(Ctx().GetImageTextureBinding(kUnit).Texture != nullptr)
-            << "glBindImageTexture did not take: this lane's backend advertises fewer than "
-            << (kUnit + 1) << " image units, so the case cannot observe the mark at all";
+            << "glBindImageTexture did not take: this lane's backend advertises fewer than " << (kUnit + 1)
+            << " image units, so the case cannot observe the mark at all";
         EXPECT_GE(Ctx().GetMaxTouchedImageUnit(), kUnit)
             << "glBindImageTexture did not move the image-unit high-water mark, so every reader "
                "that bounds a per-draw walk with it now walks past this binding";
@@ -685,7 +676,6 @@ void main() { imageStore(img, ivec2(0, 0), vec4(1.0)); }
                "over-approximation";
     }
 } // namespace
-#endif // MOBILEGL_PIPE_PUSH
 
 int main(int argc, char** argv) {
     namespace fs = std::filesystem;
@@ -704,11 +694,8 @@ int main(int argc, char** argv) {
     // raised by the encoder on THIS thread - the client role. So g_logPath, which is the read
     // path from here on, becomes the client-derived name; the env keeps the base. The rule is
     // the library's own, not a copy.
-    g_logPath = MobileGL::MG_Util::Debug::RoleLogPath(g_logPath.c_str(),
-                                                      MobileGL::MG_Util::Debug::LogRole::Client);
-#if MOBILEGL_PIPE_PUSH
+    g_logPath = MobileGL::MG_Util::Debug::RoleLogPath(g_logPath.c_str(), MobileGL::MG_Util::Debug::LogRole::Client);
     MobileGL::Initialize();
-#endif
     ::testing::InitGoogleTest(&argc, argv);
     const int rc = RUN_ALL_TESTS();
     fs::remove(path, ec);
