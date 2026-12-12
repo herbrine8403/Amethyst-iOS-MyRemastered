@@ -1,16 +1,16 @@
 -- SPIRV-Cross: Finding Git version for SPIRV-Cross.
--- SPIRV-Cross: Git hash: cb279a24+
--- Configuring done (0.3s)
--- Generating done (0.1s)
+-- SPIRV-Cross: Git hash: 98a86086+
+-- Configuring done (0.2s)
+-- Generating done (0.2s)
 -- Build files have been written to: /Users/runner/work/Amethyst-iOS-MyRemastered/Amethyst-iOS-MyRemastered/Natives/build/sfpew
 gmake[2]: Entering directory '/Users/runner/work/Amethyst-iOS-MyRemastered/Amethyst-iOS-MyRemastered/Natives/build/sfpew'
 gmake[2]: warning: -j3 forced in submake: resetting jobserver mode.
 [  2%] Built target SPIRV
-[  7%] Built target spirv-cross-core
-[ 10%] Built target glslang-default-resource-limits
+[  5%] Built target glslang-default-resource-limits
+[ 10%] Built target spirv-cross-core
 [ 12%] Built target spirv-cross-glsl
-[ 15%] Building CXX object glslang/glslang/CMakeFiles/glslang.dir/MachineIndependent/ParseHelper.cpp.o
 [ 15%] Building CXX object glslang/glslang/CMakeFiles/glslang.dir/MachineIndependent/PoolAlloc.cpp.o
+[ 15%] Building CXX object glslang/glslang/CMakeFiles/glslang.dir/MachineIndependent/ParseHelper.cpp.o
 [ 16%] Building CXX object glslang/glslang/CMakeFiles/glslang.dir/Users/runner/work/Amethyst-iOS-MyRemastered/Amethyst-iOS-MyRemastered/Natives/external/MobileGlues/src/main/cpp/3rdparty/glslang/SPIRV/GlslangToSpv.cpp.o
 [ 17%] Linking CXX static library libglslang.a
 [ 56%] Built target glslang
