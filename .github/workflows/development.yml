@@ -128,6 +128,15 @@ jobs:
           GIT_LFS_SKIP_SMUDGE: "1"
         run: git submodule update --init --recursive
 
+      - name: Verify 26.4 SPV shim (coverage / ABI / zero-deref)
+        # [26.4-SPV] 两次装机病历的回归护栏：
+        #   599db03  SPV.Functions.<clinit> requiredFunctionMissing（缺符号）
+        #   b09c989  SIGSEGV spvContextCreate+0x1c（符号齐了但 ABI 猜错）
+        # 脚本直接从 lwjgl-shaderc.jar 的 class 读 required 符号表与方法描述符，
+        # 与 Natives/spirv_tools_shim.c 对账；LWJGL 升级或手改即在此处失败，
+        # 不再等到用户设备上崩。纯标准库，CI 其余步骤已依赖 python3。
+        run: python3 scripts/verify_264_spv_shim.py
+
       # ===== 以下 4 步由协作者贡献（吸收其缓存/校验优化）=====
       # ★ 合并顺序修正：先「清 CMake 缓存」，再「恢复依赖缓存」。
       #   （协作者原版把 Purge 放在 Cache 之后，会把刚恢复的

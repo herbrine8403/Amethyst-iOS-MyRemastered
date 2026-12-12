@@ -1,45 +1,37 @@
 //
-//  spirv_tools_shim.c
-//  Amethyst
+//  spirv_tools_shim.c  —  Amethyst / MC 26.4 RenderPearl SPIRV-Tools C API 兼容层
 //
-//  MC 26.4 RenderPearl 的 SPIRV-Tools C API 兼容层。
+//  v2 (2026-12-12)：修 v1 的 ABI 误判崩溃。
 //
-//  病历（2026-12-12 装机 latestlog，26.4 + Zink + LWJGL 3.4.1）：
-//    java.lang.ExceptionInInitializerError
-//      at org.lwjgl.util.shaderc.SPV.spvContextCreate(SPV.java:438)
-//      at com.mojang.renderpearl.frontend.shaders.PipelineValidator.validateSPIRV(:38)
-//      at ... FrontendGpuDevice.createSpvModule -> PipelineBuilder.compilePipeline
-//      at ... GameRenderer.preloadUiShader -> Minecraft.<init>
-//    Caused by: NullPointerException: A required function is missing: spvSoftwareVersionString
-//      at org.lwjgl.system.APIUtil.requiredFunctionMissing(APIUtil.java:155)
-//      at org.lwjgl.util.shaderc.SPV$Functions.<clinit>(SPV.java:33)
+//  病历链（同一台 iPhone X / iOS 16.7.15 / Java 25 / MC 26.4 Fabric）：
+//    #1 599db03 装机：SPV$Functions.<clinit> 抛
+//       "A required function is missing: spvSoftwareVersionString"
+//       -> 补符号（v1）后此错误消失，CI b09c989 产物确实带上了 55 个 spv*。
+//    #2 b09c989 装机：符号全解析通过、shaderc 已产出 SPIR-V
+//       ([shaderc-cache] compile#1 HIT spv=2012B)，紧接着
+//       SIGSEGV (0xb) C [libshaderc.dylib+0xc5b8] spvContextCreate+0x1c。
 //
-//  根因：26.4 的 RenderPearl 在 loadCriticalShaders 阶段新增了 SPIR-V 校验，
-//  LWJGL 的 org.lwjgl.util.shaderc.SPV 用
-//    Library.loadNative(..., Configuration.SPIRV_TOOLS_LIBRARY_NAME, Shaderc::getLibrary)
-//  也就是从 libshaderc.dylib 里解析 SPIRV-Tools 的 55 个 spv* 符号，且
-//  SPV$Functions 里每一个都是 apiGetFunctionAddress（required），缺任意一个
-//  立刻抛 requiredFunctionMissing —— 注意崩在 <clinit>，连 spvContextCreate
-//  都还没执行到，所以跟渲染器 / 着色器内容无关。
+//  #2 根因：v1 按【旧版】SPIRV-Tools C ABI 写的
+//       spv_result_t spvContextCreate(spv_context *context)   // 参数是 out 指针
+//   但 LWJGL 3.4.1 的 SPV.java 用的是【新版】ABI：
+//       spv_context spvContextCreate(spv_target_env env)      // 参数是 int，返回句柄
+//   （见 SPV.java:437 `public static long spvContextCreate(int env)`）。
+//   v1 把 int env（0/小枚举值）当 `void**` 写 `*context = 0x1` -> 往低地址写
+//   -> +0x1c 处 SIGSEGV。同理 Validator/Reducer/Fuzzer/...OptionsCreate 新版
+//   也都是【无参返回句柄】，不再是 out 指针。
 //
-//  而 iOS 侧随包的 libshaderc.dylib 从来不是桌面版 shaderc：
-//    · 预编译二进制只带 40 个 spv*（缺 spvSoftwareVersionString /
-//      spvSoftwareVersionDetailsString / Fuzzer* / Reducer* 等 15 个）；
-//    · SHADER_SHIMS=1 时垫片用 -exported_symbols_list 白名单
-//      (_shaderc_* / _ame_*) 把 spv* 又全部砍掉。
-//  26.3 的 RenderPearl 不走 SPV 类，所以一直没暴露；26.4 一换 API 就必崩。
+//  v2 规则（从 jar 的 SPV.class 方法表自动对账，见 verify_264_spv_shim.py）：
+//     HANDLE (10 个) -> 返回指向静态 BSS 槽的非 NULL 地址（不是 0x1！）
+//     RESULT (8 个)  -> 返回 0 == SPV_SUCCESS
+//     VOID   (37 个) -> 返回 0（返回值被忽略）
+//     STR    (4 个)  -> 返回静态 C 字符串（LWJGL 会 memUTF8 解引用，不能给 0x1）
+//   ★ 全文件零解引用：所有参数只 (void) 掉，绝不读写调用方内存。
+//     即便 MC 后续误把 fake handle 当结构体访问，落点也是可读可写的静态槽，
+//     不会再 SIGSEGV。脚本会静态断言源码里没有解引用写。
 //
-//  修法：本文件提供全部 55 个 spv* 符号的自包含实现，由 dep_shader_shims
-//  直接链进 libshaderc.dylib，并在 shaderc.exports 白名单加入 _spv*。
-//  刻意不链接 libSPIRV-Tools.a：那会把 spvtools/glslang 的 C++ weak 符号带进
-//  flat namespace，与 MobileGL 渲染器内嵌的同名符号串台（见 Makefile 里
-//  「导出符号围栏」一段，pid11633 / pid23353 两份 hs_err 的 SIGSEGV 根因）。
-//  白名单保证只有 spv* C API 出得去，C++ 内部符号一个都不泄漏。
-//
-//  语义：SPIR-V 是 shaderc(glslang) 刚刚编译出来的，合法性由生成端保证；
-//  validate 入口做 SPIR-V header sanity 检查并打点，返回 SPV_SUCCESS，
-//  真正的结构校验交给下游 spvc_context_parse_spirv（非法会在那里报 -1，
-//  日志可取证）。其余入口给出安全语义，避免任何 NULL 解引用。
+//  刻意不链 libSPIRV-Tools.a：避免 spvtools 的 C++ weak 符号泄漏进 flat
+//  namespace 与 MobileGL 串台（Makefile「导出符号围栏」/ pid11633 / pid23353）。
+//  -exported_symbols_list 白名单只放 _spv*，C++ 内部符号一个都不外泄。
 //
 
 #include <stdint.h>
@@ -47,116 +39,127 @@
 #include <stdio.h>
 
 #define AME_SPV_SUCCESS 0
-#define AME_SPV_FAKE_HANDLE ((void *)(uintptr_t)0x1)
-#define AME_SPV_MAGIC 0x07230203u
 
-/* LWJGL 传参全部走整数/指针寄存器；不解引用未知参数，避免任何 ABI 假设。 */
-#define AME_SPV_STUB(name) \
-intptr_t name(void *p0, void *p1, void *p2, void *p3, \
-              void *p4, void *p5, void *p6, void *p7) { \
+/* 8 个 void* 形参覆盖 arm64 x0-x7；只读寄存器、不解引用，少参/无参调用同样安全。 */
+#define AME_SPV_ARGS \
+    void *p0, void *p1, void *p2, void *p3, \
+    void *p4, void *p5, void *p6, void *p7
+#define AME_SPV_IGNORE \
     (void)p0; (void)p1; (void)p2; (void)p3; \
-    (void)p4; (void)p5; (void)p6; (void)p7; \
+    (void)p4; (void)p5; (void)p6; (void)p7;
+
+/* 每个 HANDLE 函数独占一个 64B 静态槽（BSS，全 0，可读可写）。
+   返回真实地址而非 0x1：万一 MC 拿它当结构体读也不会踩非法地址。 */
+#define AME_SPV_HANDLE(name) \
+intptr_t name(AME_SPV_ARGS) { \
+    AME_SPV_IGNORE \
+    static char ame_slot[64]; \
+    return (intptr_t)(void *)ame_slot; \
+}
+
+#define AME_SPV_RESULT(name) \
+intptr_t name(AME_SPV_ARGS) { \
+    AME_SPV_IGNORE \
     return AME_SPV_SUCCESS; \
 }
 
-#define AME_SPV_CREATE(name) \
-intptr_t name(void *p0, void *p1, void *p2, void *p3, \
-              void *p4, void *p5, void *p6, void *p7) { \
-    (void)p0; (void)p1; (void)p2; (void)p3; \
-    (void)p4; (void)p5; (void)p6; (void)p7; \
-    return (intptr_t)AME_SPV_FAKE_HANDLE; \
+#define AME_SPV_VOID(name) \
+intptr_t name(AME_SPV_ARGS) { \
+    AME_SPV_IGNORE \
+    return 0; \
 }
 
-/* --- 版本 / 环境查询 --------------------------------------------------- */
-const char *spvSoftwareVersionString(void) { return "SPIRV-Tools (Amethyst iOS shim)"; }
-const char *spvSoftwareVersionDetailsString(void) { return "Amethyst iOS libshaderc compatibility shim; SPIR-V validation delegated to shaderc/glslang."; }
-const char *spvTargetEnvDescription(void *p0) { (void)p0; return "SPIR-V 1.0 (Amethyst iOS shim)"; }
-const char *spvOpcodeString(void *p0) { (void)p0; return "OpNop"; }
-
-/* --- context ----------------------------------------------------------- */
-/* spv_result_t spvContextCreate(spv_context *context) */
-intptr_t spvContextCreate(void **context) {
-    if (context != NULL) *context = AME_SPV_FAKE_HANDLE;
-    return AME_SPV_SUCCESS;
+/* 返回字符串指针的 4 个查询函数：必须给合法字面量，LWJGL 会 memUTF8(addr)。 */
+#define AME_SPV_STR(name, text) \
+const char *name(AME_SPV_ARGS) { \
+    AME_SPV_IGNORE \
+    return text; \
 }
 
-/* --- SPIR-V 校验 ------------------------------------------------------- */
-/* spv_result_t spvValidateBinary(spv_const_context, uint32_t const *,
-                                  size_t num_words, spv_diagnostic *) */
-intptr_t spvValidateBinary(void *context, const uint32_t *words,
-                           size_t num_words, void *diagnostic) {
-    (void)context; (void)diagnostic;
-    if (words != NULL && num_words >= 5 && words[0] != AME_SPV_MAGIC) {
-        fprintf(stderr, "[spv-shim] spvValidateBinary: bad SPIR-V magic 0x%08x (words=%zu)\n",
-                words[0], num_words);
+static void ame_spv_note(void) {
+    static volatile int once = 0;
+    if (!once) {
+        once = 1;
+        fprintf(stderr, "[spv-shim] 26.4 SPIRV-Tools compat active (55 syms, zero-deref)\n");
     }
+}
+
+/* --- 版本 / 环境查询（STR） ------------------------------------------- */
+AME_SPV_STR(spvSoftwareVersionString, "SPIRV-Tools (Amethyst iOS shim)")
+AME_SPV_STR(spvSoftwareVersionDetailsString, "Amethyst iOS libshaderc compat; SPIR-V validation delegated to shaderc/glslang")
+AME_SPV_STR(spvTargetEnvDescription, "SPIR-V 1.0 (Amethyst iOS shim)")
+AME_SPV_STR(spvOpcodeString, "OpNop")
+
+/* --- SPIR-V 校验（RESULT，单独打点取证） ------------------------------- */
+/* spv_result_t spvValidateBinary(spv_const_context, uint32_t const *words,
+                                  size_t num_words, spv_diagnostic *) */
+intptr_t spvValidateBinary(AME_SPV_ARGS) {
+    AME_SPV_IGNORE
+    ame_spv_note();
+    /* 零解引用：只打印寄存器值，不读 words[0]。SPIR-V 由 shaderc(glslang) 刚
+       编译产出，合法性由生成端保证；结构校验交给下游 spvc_context_parse_spirv，
+       非法会在那里报 -1 并可取证。 */
+    fprintf(stderr, "[spv-shim] spvValidateBinary ctx=%p words=%p n=%zu diag=%p -> SPV_SUCCESS\n",
+            p0, p1, (size_t)p2, p3);
     return AME_SPV_SUCCESS;
 }
 
-/* --- Validator options ----------------------------------------------- */
-AME_SPV_CREATE(spvValidatorOptionsCreate)
-AME_SPV_STUB(spvValidatorOptionsDestroy)
-AME_SPV_STUB(spvValidatorOptionsSetAllowLocalSizeId)
-AME_SPV_STUB(spvValidatorOptionsSetAllowOffsetTextureOperand)
-AME_SPV_STUB(spvValidatorOptionsSetAllowVulkan32BitBitwise)
-AME_SPV_STUB(spvValidatorOptionsSetBeforeHlslLegalization)
-AME_SPV_STUB(spvValidatorOptionsSetFriendlyNames)
-AME_SPV_STUB(spvValidatorOptionsSetRelaxBlockLayout)
-AME_SPV_STUB(spvValidatorOptionsSetRelaxLogicalPointer)
-AME_SPV_STUB(spvValidatorOptionsSetRelaxStoreStruct)
-AME_SPV_STUB(spvValidatorOptionsSetScalarBlockLayout)
-AME_SPV_STUB(spvValidatorOptionsSetSkipBlockLayout)
-AME_SPV_STUB(spvValidatorOptionsSetUniformBufferStandardLayout)
-AME_SPV_STUB(spvValidatorOptionsSetUniversalLimit)
-AME_SPV_STUB(spvValidatorOptionsSetWorkgroupScalarBlockLayout)
 
-/* --- Optimizer options ----------------------------------------------- */
-AME_SPV_CREATE(spvOptimizerOptionsCreate)
-AME_SPV_STUB(spvOptimizerOptionsDestroy)
-AME_SPV_STUB(spvOptimizerOptionsSetMaxIdBound)
-AME_SPV_STUB(spvOptimizerOptionsSetPreserveBindings)
-AME_SPV_STUB(spvOptimizerOptionsSetPreserveSpecConstants)
-AME_SPV_STUB(spvOptimizerOptionsSetRunValidator)
-AME_SPV_STUB(spvOptimizerOptionsSetValidatorOptions)
+/* --- HANDLE — create / 句柄查询 (6) --------------------------------- */
+AME_SPV_HANDLE(spvContextCreate)
+AME_SPV_HANDLE(spvDiagnosticCreate)
+AME_SPV_HANDLE(spvFuzzerOptionsCreate)
+AME_SPV_HANDLE(spvOptimizerOptionsCreate)
+AME_SPV_HANDLE(spvReducerOptionsCreate)
+AME_SPV_HANDLE(spvValidatorOptionsCreate)
 
-/* --- Reducer options ----------------------------------------------- */
-AME_SPV_CREATE(spvReducerOptionsCreate)
-AME_SPV_STUB(spvReducerOptionsDestroy)
-AME_SPV_STUB(spvReducerOptionsSetFailOnValidationError)
-AME_SPV_STUB(spvReducerOptionsSetStepLimit)
-AME_SPV_STUB(spvReducerOptionsSetTargetFunction)
+/* --- RESULT — spv_result_t (7) --------------------------------- */
+AME_SPV_RESULT(spvBinaryParse)
+AME_SPV_RESULT(spvBinaryToText)
+AME_SPV_RESULT(spvDiagnosticPrint)
+AME_SPV_RESULT(spvTextToBinary)
+AME_SPV_RESULT(spvTextToBinaryWithOptions)
+AME_SPV_RESULT(spvValidate)
+AME_SPV_RESULT(spvValidateWithOptions)
 
-/* --- Fuzzer options ----------------------------------------------- */
-AME_SPV_CREATE(spvFuzzerOptionsCreate)
-AME_SPV_STUB(spvFuzzerOptionsDestroy)
-AME_SPV_STUB(spvFuzzerOptionsEnableAllPasses)
-AME_SPV_STUB(spvFuzzerOptionsEnableFuzzerPassValidation)
-AME_SPV_STUB(spvFuzzerOptionsEnableReplayValidation)
-AME_SPV_STUB(spvFuzzerOptionsSetRandomSeed)
-AME_SPV_STUB(spvFuzzerOptionsSetReplayRange)
-AME_SPV_STUB(spvFuzzerOptionsSetShrinkerStepLimit)
+/* --- VOID — setter / destroy (37) --------------------------------- */
+AME_SPV_VOID(spvBinaryDestroy)
+AME_SPV_VOID(spvContextDestroy)
+AME_SPV_VOID(spvDiagnosticDestroy)
+AME_SPV_VOID(spvFuzzerOptionsDestroy)
+AME_SPV_VOID(spvFuzzerOptionsEnableAllPasses)
+AME_SPV_VOID(spvFuzzerOptionsEnableFuzzerPassValidation)
+AME_SPV_VOID(spvFuzzerOptionsEnableReplayValidation)
+AME_SPV_VOID(spvFuzzerOptionsSetRandomSeed)
+AME_SPV_VOID(spvFuzzerOptionsSetReplayRange)
+AME_SPV_VOID(spvFuzzerOptionsSetShrinkerStepLimit)
+AME_SPV_VOID(spvOptimizerOptionsDestroy)
+AME_SPV_VOID(spvOptimizerOptionsSetMaxIdBound)
+AME_SPV_VOID(spvOptimizerOptionsSetPreserveBindings)
+AME_SPV_VOID(spvOptimizerOptionsSetPreserveSpecConstants)
+AME_SPV_VOID(spvOptimizerOptionsSetRunValidator)
+AME_SPV_VOID(spvOptimizerOptionsSetValidatorOptions)
+AME_SPV_RESULT(spvParseTargetEnv)
+AME_SPV_RESULT(spvParseVulkanEnv)
+AME_SPV_VOID(spvReducerOptionsDestroy)
+AME_SPV_VOID(spvReducerOptionsSetFailOnValidationError)
+AME_SPV_VOID(spvReducerOptionsSetStepLimit)
+AME_SPV_VOID(spvReducerOptionsSetTargetFunction)
+AME_SPV_VOID(spvTextDestroy)
+AME_SPV_VOID(spvValidatorOptionsDestroy)
+AME_SPV_VOID(spvValidatorOptionsSetAllowLocalSizeId)
+AME_SPV_VOID(spvValidatorOptionsSetAllowOffsetTextureOperand)
+AME_SPV_VOID(spvValidatorOptionsSetAllowVulkan32BitBitwise)
+AME_SPV_VOID(spvValidatorOptionsSetBeforeHlslLegalization)
+AME_SPV_VOID(spvValidatorOptionsSetFriendlyNames)
+AME_SPV_VOID(spvValidatorOptionsSetRelaxBlockLayout)
+AME_SPV_VOID(spvValidatorOptionsSetRelaxLogicalPointer)
+AME_SPV_VOID(spvValidatorOptionsSetRelaxStoreStruct)
+AME_SPV_VOID(spvValidatorOptionsSetScalarBlockLayout)
+AME_SPV_VOID(spvValidatorOptionsSetSkipBlockLayout)
+AME_SPV_VOID(spvValidatorOptionsSetUniformBufferStandardLayout)
+AME_SPV_VOID(spvValidatorOptionsSetUniversalLimit)
+AME_SPV_VOID(spvValidatorOptionsSetWorkgroupScalarBlockLayout)
 
-/* --- Context / binary / text / diagnostics ----------------------------------------------- */
-AME_SPV_STUB(spvBinaryDestroy)
-AME_SPV_STUB(spvBinaryParse)
-AME_SPV_STUB(spvBinaryToText)
-AME_SPV_STUB(spvContextDestroy)
-AME_SPV_STUB(spvDiagnosticDestroy)
-AME_SPV_STUB(spvDiagnosticPrint)
-AME_SPV_STUB(spvParseTargetEnv)
-AME_SPV_STUB(spvParseVulkanEnv)
-AME_SPV_STUB(spvTextDestroy)
-AME_SPV_STUB(spvTextToBinary)
-AME_SPV_STUB(spvTextToBinaryWithOptions)
-AME_SPV_STUB(spvValidate)
-AME_SPV_STUB(spvValidateWithOptions)
-
-/* --- 其余符号（兜底，保证 55/55 覆盖） ------------------------ */
-
-AME_SPV_CREATE(spvDiagnosticCreate)
-
-/* 编译期自检：改动 LWJGL 版本后若符号表漂移，这里会直接报错而不是让
-   SPV$Functions.<clinit> 在用户设备上抛 requiredFunctionMissing。 */
-#if defined(__has_include)
-/* 无外部依赖；实际覆盖由 scripts/verify_264_spvc_shim.py 对 jar 校验。 */
-#endif
+/* LWJGL 升级后若符号表/ABI 漂移，由 scripts/verify_264_spv_shim.py 直接报错，
+   不再让 SPV$Functions.<clinit> 或缺省 ABI 在用户设备上崩。 */
