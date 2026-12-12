@@ -753,16 +753,28 @@ endif
 # SHADER_SHIMS=0 : dep_shader_shims 整体停用，Frameworks 下直接随包携带
 #                  Natives/resources/Frameworks/ 里的原始预提交二进制 —— 即
 #                  3bed818be0 引入垫片之前的状态（26.3 + MG 黑屏但不闪退）。
+#                  [26.4-SPV] 该路径的预编译 libshaderc.dylib 只带 40/55 个 spv*
+#                  符号，26.4 会在 SPV.Functions 初始化时必崩；仅作 A/B 对照。
 #                  payload 的 "cp -R Natives/resources/*" 负责把它们放进 app，
 #                  本目标不产出任何同名 dylib，故不会发生覆盖。
 SHADER_SHIMS ?= 1
 
+# --- 26.4 RenderPearl: SPIRV-Tools C API 兼容层 ---------------------------
+# MC 26.4 在 loadCriticalShaders 阶段新增 PipelineValidator.validateSPIRV ->
+# org.lwjgl.util.shaderc.SPV.spvContextCreate。LWJGL 的 SPV.Functions 把 55 个
+# spv* 全部按 required 从 libshaderc.dylib 解析，缺任意一个立刻抛
+# requiredFunctionMissing("spvSoftwareVersionString")，类初始化即崩。
+# iOS 随包的 shaderc 不是桌面版：预编译二进制只带 40 个 spv*，垫片白名单
+# 又把 spv* 全砍了；26.3 不走 SPV 类所以一直没暴露。
+# Natives/spirv_tools_shim.c 补齐全部符号，链进 libshaderc.dylib，白名单加 _spv*。
+# 刻意不链 libSPIRV-Tools.a：避免 spvtools 的 C++ weak 符号泄漏进 flat namespace
+# 与 MobileGL 串台（见上方「导出符号围栏」）。26.4 依赖 SHADER_SHIMS=1（默认）。
 ifeq ($(SHADER_SHIMS),1)
 dep_shader_shims: dep_shaderc_impl dep_mg
 	echo '[Amethyst v$(VERSION)] dep_shader_shims - start'
 	cp $(SOURCEDIR)/Natives/resources/Frameworks/libspirv-cross-c-shared.0.dylib $(WORKINGDIR)/libspirv-cross-c-shared.0.impl.dylib || exit 1
 	install_name_tool -id @rpath/libspirv-cross-c-shared.0.impl.dylib $(WORKINGDIR)/libspirv-cross-c-shared.0.impl.dylib || exit 1
-	printf '_shaderc_*\n_ame_*\n' > $(WORKINGDIR)/shaderc.exports; \
+	printf '_shaderc_*\n_ame_*\n_spv*\n' > $(WORKINGDIR)/shaderc.exports; \
 	xcrun -sdk iphoneos clang -arch arm64 -dynamiclib \
 		-install_name @rpath/libshaderc.dylib \
 		$(FENCE_SHADERC) \
@@ -770,7 +782,8 @@ dep_shader_shims: dep_shaderc_impl dep_mg
 		-o $(WORKINGDIR)/libshaderc.dylib \
 		$(SOURCEDIR)/Natives/shaderc_shim.c \
 		$(SOURCEDIR)/Natives/shaderc_include.c \
-		$(SOURCEDIR)/Natives/shaderc_sandbox.m || exit 1
+		$(SOURCEDIR)/Natives/shaderc_sandbox.m \
+		$(SOURCEDIR)/Natives/spirv_tools_shim.c || exit 1
 	printf '_spvc_*\n_ame_*\n' > $(WORKINGDIR)/spvc.exports; \
 	xcrun -sdk iphoneos clang -arch arm64 -dynamiclib \
 		-install_name @rpath/libspirv-cross-c-shared.0.dylib \
