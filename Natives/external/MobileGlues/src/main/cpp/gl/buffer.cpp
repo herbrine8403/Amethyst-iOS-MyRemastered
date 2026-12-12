@@ -875,13 +875,17 @@ static bool mg_tbo_emulated_upload(GLuint app_buffer, GLuint tex_name, GLenum in
     GLES.glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_parked);
     GLint prev_pixel_buffer_binding = 0;
     GLES.glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &prev_pixel_buffer_binding);
+    LOG_D("Previous GL_PIXEL_UNPACK_BUFFER_BINDING = %d", prev_pixel_buffer_binding);
 
     GLES.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, real_buffer);
+    LOG_D("Bound GL_PIXEL_UNPACK_BUFFER to buffer %u", real_buffer);
     GLint bufferSize = 0;
     GLES.glGetBufferParameteriv(GL_PIXEL_UNPACK_BUFFER, GL_BUFFER_SIZE, &bufferSize);
+    LOG_D("Buffer size = %d bytes", bufferSize);
     GLES.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
 
     GLES.glBindTexture(GL_TEXTURE_2D, tex_name);
+    LOG_D("Binding texture %u to GL_TEXTURE_2D", tex_name);
 
     const GLuint MAX_WIDTH = 8192;
     GLuint numElements = bufferSize / pixelSize;
@@ -918,7 +922,9 @@ static bool mg_tbo_emulated_upload(GLuint app_buffer, GLuint tex_name, GLenum in
     GLES.glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
     GLES.glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
 
+    // TODO: Optimize the glTexImage2D call
     GLES.glTexImage2D(GL_TEXTURE_2D, 0, internalformat, width, height, 0, tb_format, tb_type, nullptr);
+    LOG_D("Called glTexImage2D with internalformat = 0x%X", internalformat);
 
     GLES.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, real_buffer);
 
@@ -958,8 +964,10 @@ static bool mg_tbo_emulated_upload(GLuint app_buffer, GLuint tex_name, GLenum in
     GLES.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     GLES.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
     GLES.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    LOG_D("Set texture parameters: MIN_FILTER=NEAREST, MAG_FILTER=NEAREST, WRAP_S/T=CLAMP_TO_EDGE");
 
     GLES.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, prev_pixel_buffer_binding);
+    LOG_D("Restored bindings: GL_PIXEL_UNPACK_BUFFER=%d", prev_pixel_buffer_binding);
 
     // Put back whatever was parked on the emulation unit: re-uploading one
     // buffer texture must not park a different one.

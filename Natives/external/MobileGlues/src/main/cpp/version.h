@@ -284,7 +284,17 @@
 // 于是设备日志显示 "MobileGlues 2.0.1 Dev1"、且磁盘上的 GLSL 转换缓存键
 // （内嵌 MAJOR.MINOR.REVISION）与参考仓库不同。此处对齐到 17：既让版本号如实
 // 反映源码水平，也强制失效旧转换缓存，避免旧构建写下的 ESSL 被反复命中。
-#define REVISION 17
+// REVISION 18: 上游 MobileGlues-cpp 2.0.1 合入本分支（本分支基线为 2.0.0 +
+// Amethyst 本地修复）。逐文件比对后合入的内容：config/settings.cpp 采用上游
+// 重排后的 init_settings() 结构（先在 Apple 分支铺默认值，再由 config.json
+// 覆盖），同时保留本地 iOS 侧全部行为（buffer_coherent_as_flush = true、
+// 各配置项的 Apple 回退值、fsr1Setting / angleDepthClearFixMode 的读取）；
+// gl/glsl/uniform_defaults.cpp 这一上游新增源文件已加入 CMake 源列表。
+// gl/gl.h 与 gl/gl_native.cpp 的上游改动只是空白与本地已注释掉的旧
+// NATIVE_FUNCTION_HEAD 行，本地版本已覆盖，无需回退。此 bump 同时强制失效
+// 磁盘上的 GLSL 转换缓存（缓存键内嵌 MAJOR.MINOR.REVISION），使设备首次运行
+// 丢弃旧构建写入的条目而不是继续复用。
+#define REVISION 18
 #define PATCH 0
 
 #define VERSION_TYPE VERSION_RELEASE

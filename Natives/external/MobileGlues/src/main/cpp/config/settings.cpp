@@ -38,6 +38,15 @@ void init_settings() {
     // to true for.
     global_settings.buffer_coherent_as_flush = true;
 
+    // Merge note (upstream 2.0.1): upstream's Apple branch still hardcodes the
+    // remaining defaults (ignore_error=Partial, ext_compute_shader=false,
+    // max_glsl_cache_size=30MB, ext_direct_state_access=true,
+    // custom_gl_version={0,0,0}) instead of reading config.json. The Android
+    // branch -- which upstream and this fork share verbatim -- resolves every
+    // one of them from the config with a fallback. Keep the upstream structure
+    // (defaults first, config second) and the fork's iOS behavior by resolving
+    // them here with the same values upstream hardcoded as the Apple fallbacks.
+    //
     // Load config.json for iOS-relevant settings (customGLVersion, cache size, etc.)
     int success = initialized;
     if (!success) {

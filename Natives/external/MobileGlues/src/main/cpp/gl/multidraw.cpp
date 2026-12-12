@@ -726,7 +726,14 @@ static bool prepare_indirect_buffer(const GLsizei* counts, GLenum type, const vo
     // thread_local for the same reason as mg_zero_basevertex: nothing in this
     // file takes a lock, and two threads can each have a current context.
     static thread_local std::vector<draw_elements_indirect_command_t> staged;
-    staged.resize(static_cast<size_t>(primcount));
+    // Grown only, like basevertex_staging in drawing.cpp:294 and the rebased
+    // and zeros vectors below. A plain resize() to the exact length shrinks
+    // after a small draw and then value-initialises the difference on the next
+    // large one, a memset of the tail that the fill loop below overwrites
+    // anyway. Only the first primcount commands are read, by the loop and by
+    // the glBufferSubData length, so the size past them never matters.
+    if (staged.size() < static_cast<size_t>(primcount))
+        staged.resize(static_cast<size_t>(primcount));
     draw_elements_indirect_command_t* pcmds = staged.data();
 
     for (GLsizei i = 0; i < primcount; ++i) {
@@ -927,6 +934,11 @@ static bool mg_md_bv_rebase_batched(GLenum mode, GLsizei* counts, GLenum type, c
 static void mg_md_bv_rebase_per_subdraw(GLenum mode, GLsizei* counts, GLenum type, const void* const* indices,
                                         GLsizei primcount, const GLint* basevertex, GLsizei indexSize,
                                         GLuint prevElementBuffer, bool restart_enabled, GLuint restart_value) {
+    // Grown but never shrunk, and thread_local for the same reason `staged` above
+    // is. Only the first `count` elements of any one sub-draw are written and
+    // uploaded, so what a wider sub-draw left behind is never read; sizing it to
+    // each count in turn would zero-fill a range mg_rebase_indices_to_u32
+    // overwrites in full immediately after.
     static thread_local std::vector<GLuint> rebased;
 
     for (GLsizei i = 0; i < primcount; ++i) {
@@ -943,14 +955,22 @@ static void mg_md_bv_rebase_per_subdraw(GLenum mode, GLsizei* counts, GLenum typ
                 GLES.glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLintptr>(reinterpret_cast<uintptr_t>(indices[i])),
                                       static_cast<GLsizeiptr>(count) * indexSize, GL_MAP_READ_BIT);
             if (!srcData) {
+                // An index buffer created with glBufferStorage is not readable via
+                // glMapBufferRange, and this used to drop the sub-draw silently.
+                // Let the driver apply the base vertex instead of dropping it.
                 MD_WARN_ONCE("multidraw drawelements: element buffer is not mappable for reading, "
                              "using driver base vertex");
                 GLES.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, prevElementBuffer);
                 if (GLES.glDrawElementsBaseVertex) {
                     GLES.glDrawElementsBaseVertex(mode, count, type, indices[i], bv);
                 } else if (bv == 0) {
+                    // No base vertex to apply, so the unmodified stream is correct.
                     GLES.glDrawElements(mode, count, type, indices[i]);
                 } else {
+                    // The offset cannot be applied without either a readback or
+                    // driver support. Skipping the sub-draw loses geometry, but
+                    // drawing it would place it at the wrong vertices, and wrong
+                    // geometry is worse than missing geometry.
                     MD_WARN_ONCE("multidraw drawelements: cannot apply base vertex %d, sub-draw skipped", bv);
                 }
                 continue;
@@ -960,6 +980,17 @@ static void mg_md_bv_rebase_per_subdraw(GLenum mode, GLsizei* counts, GLenum typ
         } else if (indices[i] != nullptr) {
             mg_rebase_indices_to_u32(rebased.data(), indices[i], count, type, bv, restart_enabled, restart_value);
         } else {
+            // No element buffer bound and a null client pointer: there is nothing
+            // to read. GL leaves this undefined, and reading it is a segfault at
+            // address zero rather than a wrong picture -- which is what it was,
+            // reachable from the in-process benchmark the moment borrowing ANGLE
+            // started working, because a sub-draw's `indices` there is a buffer
+            // offset and offset zero is a null pointer.
+            //
+            // The binding is what decides which of the two `indices` means, so a
+            // zero binding with offset-shaped indices is a caller-side mistake
+            // this cannot repair. Say so once and skip: missing geometry beats a
+            // crash, and beats reading whatever happens to be at address zero.
             MD_WARN_ONCE("multidraw drawelements: no element buffer bound and indices[%d] is null; "
                          "sub-draw skipped", i);
             continue;
@@ -968,6 +999,7 @@ static void mg_md_bv_rebase_per_subdraw(GLenum mode, GLsizei* counts, GLenum typ
         GLES.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_scratch_ibo);
         GLES.glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(count) * sizeof(GLuint), rebased.data(),
                           GL_STREAM_DRAW);
+        // The rebased stream is 32-bit regardless of the source width.
         GLES.glDrawElements(mode, count, GL_UNSIGNED_INT, nullptr);
     }
 }
@@ -994,13 +1026,18 @@ void mg_glMultiDrawElementsBaseVertex_drawelements(GLenum mode, GLsizei* counts,
     const GLuint restart_value = mg_primitive_restart_index_for(type);
     // The rewritten stream carries 0xFFFFFFFF wherever a restart was, and is
     // drawn as GL_UNSIGNED_INT, so the driver's fixed-index restart has to be on
-    // for these draws.
+    // for these draws. Without it 0xFFFFFFFF is fetched as vertex 4294967295 and
+    // every enabled attribute array is read out of bounds.
     const bool force_fixed = restart_enabled && mg_enable_get(GL_PRIMITIVE_RESTART_FIXED_INDEX, 0) != GL_TRUE;
     if (force_fixed) GLES.glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
 
-    // Tracked rather than queried, and read before anything here starts swapping
-    // the scratch buffer in.
+    // Tracked rather than queried, and read before the loops below start swapping
+    // the scratch buffer in: mg_driver_bound_buffer answers with the driver-side
+    // name, which is what every glBindBuffer here is handed.
     const GLuint prevElementBuffer = mg_driver_bound_buffer(GL_ELEMENT_ARRAY_BUFFER);
+
+    // One persistent scratch buffer instead of glGenBuffers/glDeleteBuffers per
+    // sub-draw.
     if (!g_scratch_ibo) GLES.glGenBuffers(1, &g_scratch_ibo);
 
     // Does any sub-draw actually move? basevertex 0 everywhere and no sentinel
