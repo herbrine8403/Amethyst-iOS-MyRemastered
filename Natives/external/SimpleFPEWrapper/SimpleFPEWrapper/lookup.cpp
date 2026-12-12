@@ -13,6 +13,8 @@
 #include <cstdio>
 #include "fpe/transformation.h"
 #include "fpe/drawing1x.h" // sfpewEntryBarrier: the swap must drain the pending batch
+#include "perf_counters.h"
+#include "perf_backend.h"
 
 #define GETPROC(name, var)                                                                                             \
     if (std::strcmp(#name, var) == 0) {                                                                                \
@@ -32,6 +34,19 @@
 // GETPROC_BACKEND_ALIAS, which hands out the backend's own pointer: for a
 // wrapped entry that would bypass the wrapper entirely, and legacy frontends
 // (LWJGL2) ask for the ARB spellings by preference.
+// A wrapper entry point for a command not every backend has, handed out only
+// where the backend resolves it too (under the given spelling), so a GLES
+// backend still reports the desktop-only ones as absent.
+#define GETPROC_IF_BACKEND(spelling, wrapped)                                                                          \
+    if (std::strcmp(#spelling, name) == 0) {                                                                           \
+        if (!sfpewEnsureBackend() || g_eglFuncs.eglGetProcAddress == nullptr ||                                         \
+            g_eglFuncs.eglGetProcAddress(#spelling) == nullptr)                                                        \
+            return nullptr;                                                                                            \
+        return (__eglMustCastToProperFunctionPointerType)wrapped;                                                      \
+    }
+#define GETPROC_CURRENT_ATTRIB(NAME, PARAMS, ARGS) GETPROC_IF_BACKEND(NAME, NAME)
+#define GETPROC_CURRENT_ATTRIB_EXT(NAME, PARAMS, ARGS) GETPROC_IF_BACKEND(NAME, NAME) GETPROC_IF_BACKEND(NAME##EXT, NAME)
+
 #define GETPROC_WRAPPER_ALIAS(alias, wrapped)                                                                          \
     if (std::strcmp(#alias, name) == 0) {                                                                              \
         return (__eglMustCastToProperFunctionPointerType)wrapped;                                                      \
@@ -53,12 +68,17 @@ SFPEW_APIENTRY __eglMustCastToProperFunctionPointerType eglGetProcAddress(const 
         return (__eglMustCastToProperFunctionPointerType)sfpewEglDestroyContext;
 
     // A pointer resolved while a native Core/Compatibility context is current
-    // must be the backend pointer itself, not a forwarding wrapper.
-    // Complete lazy initialization before the dispatch lookup reads the backend
-    // current-context hook or resolver table.
-    (void)sfpewEnsureBackend();
-    if (sfpewCurrentContextDispatch() == SfpewContextDispatchMode::BackendDirect) {
-        return g_eglFuncs.eglGetProcAddress != nullptr ? g_eglFuncs.eglGetProcAddress(name) : nullptr;
+    // must be the backend pointer itself, not a forwarding wrapper. Such a
+    // context exists only once sfpewEglCreateContext - which starts the
+    // backend - registered one; until then resolving a wrapper symbol must
+    // not start the backend (and load libEGL) just to find that out. After
+    // it, complete lazy initialization before the dispatch lookup reads the
+    // backend current-context hook or resolver table.
+    if (sfpewAnyBackendDirectContext()) {
+        (void)sfpewEnsureBackend();
+        if (sfpewCurrentContextDispatch() == SfpewContextDispatchMode::BackendDirect) {
+            return g_eglFuncs.eglGetProcAddress != nullptr ? g_eglFuncs.eglGetProcAddress(name) : nullptr;
+        }
     }
 
     // Routing eglMakeCurrent through the wrapper turns the current context
@@ -184,9 +204,17 @@ SFPEW_APIENTRY __eglMustCastToProperFunctionPointerType eglGetProcAddress(const 
     GETPROC_BACKEND_ALIAS(glDeleteFramebuffersEXT, glDeleteFramebuffers)
     GETPROC_BACKEND_ALIAS(glIsFramebufferEXT, glIsFramebuffer)
     GETPROC_BACKEND_ALIAS(glCheckFramebufferStatusEXT, glCheckFramebufferStatus)
-    GETPROC_BACKEND_ALIAS(glFramebufferTexture2DEXT, glFramebufferTexture2D)
+    // Texture attachments name textures, which the wrapper may have to
+    // translate (texture_names.cpp); so does the object-name query.
+    GETPROC(glFramebufferTexture2D, name)
+    GETPROC_WRAPPER_ALIAS(glFramebufferTexture2DEXT, glFramebufferTexture2D)
+    GETPROC(glFramebufferTextureLayer, name)
+    GETPROC_WRAPPER_ALIAS(glFramebufferTextureLayerEXT, glFramebufferTextureLayer)
+    GETPROC_WRAPPER_ALIAS(glFramebufferTextureLayerARB, glFramebufferTextureLayer)
+    GETPROC_IF_BACKEND(glFramebufferTexture, glFramebufferTexture)
+    GETPROC(glGetFramebufferAttachmentParameteriv, name)
     GETPROC_BACKEND_ALIAS(glFramebufferRenderbufferEXT, glFramebufferRenderbuffer)
-    GETPROC_BACKEND_ALIAS(glGetFramebufferAttachmentParameterivEXT, glGetFramebufferAttachmentParameteriv)
+    GETPROC_WRAPPER_ALIAS(glGetFramebufferAttachmentParameterivEXT, glGetFramebufferAttachmentParameteriv)
     GETPROC_BACKEND_ALIAS(glGenRenderbuffersEXT, glGenRenderbuffers)
     GETPROC_BACKEND_ALIAS(glDeleteRenderbuffersEXT, glDeleteRenderbuffers)
     GETPROC_BACKEND_ALIAS(glIsRenderbufferEXT, glIsRenderbuffer)
@@ -401,6 +429,8 @@ SFPEW_APIENTRY __eglMustCastToProperFunctionPointerType eglGetProcAddress(const 
     GETPROC(glTexParameterfv, name)
     GETPROC(glTexParameteri, name)
     GETPROC(glTexParameteriv, name)
+    GETPROC(glTexParameterIiv, name)
+    GETPROC(glTexParameterIuiv, name)
     GETPROC(glGetTexParameterfv, name)
     GETPROC(glGetTexParameteriv, name)
     GETPROC(glAreTexturesResident, name)
@@ -424,6 +454,8 @@ SFPEW_APIENTRY __eglMustCastToProperFunctionPointerType eglGetProcAddress(const 
     GETPROC(glGetBufferParameteriv, name)
     GETPROC(glVertexAttribPointer, name)
     GETPROC(glVertexAttribIPointer, name)
+    SFPEW_CURRENT_ATTRIB_SETTERS_EXT(GETPROC_CURRENT_ATTRIB_EXT)
+    SFPEW_CURRENT_ATTRIB_SETTERS(GETPROC_CURRENT_ATTRIB)
     GETPROC(glEnableVertexAttribArray, name)
     GETPROC(glDisableVertexAttribArray, name)
     if (std::strcmp("glBindBufferARB", name) == 0) {
@@ -435,6 +467,15 @@ SFPEW_APIENTRY __eglMustCastToProperFunctionPointerType eglGetProcAddress(const 
     GETPROC(glActiveTexture, name)
     GETPROC(glBindTexture, name)
     GETPROC(glDeleteTextures, name)
+    // Generation and the existence query are wrapped for the name tracking a
+    // backend that refuses non-generated names needs (texture_names.cpp);
+    // the GL_EXT_texture_object spellings must not bypass it.
+    GETPROC(glGenTextures, name)
+    GETPROC(glIsTexture, name)
+    GETPROC_WRAPPER_ALIAS(glBindTextureEXT, glBindTexture)
+    GETPROC_WRAPPER_ALIAS(glDeleteTexturesEXT, glDeleteTextures)
+    GETPROC_WRAPPER_ALIAS(glGenTexturesEXT, glGenTextures)
+    GETPROC_WRAPPER_ALIAS(glIsTextureEXT, glIsTexture)
     GETPROC(glTexImage2D, name)
     GETPROC(glTexImage3D, name)
     GETPROC(glTexImage1D, name)
@@ -1048,6 +1089,12 @@ SFPEW_APIENTRY __eglMustCastToProperFunctionPointerType eglGetProcAddress(const 
     if (!sfpewEnsureBackend() || g_eglFuncs.eglGetProcAddress == nullptr) {
         return nullptr;
     }
+#if SFPEW_PERF_COUNTERS
+    // The counted table entry, so the application's own driver calls are
+    // measured like the wrapper's (perf_backend.h).
+    if (void* counted = sfpewPerfBackendEntry(name))
+        return (__eglMustCastToProperFunctionPointerType)counted;
+#endif
     __eglMustCastToProperFunctionPointerType ptr = g_eglFuncs.eglGetProcAddress(name);
     if (!ptr) {
         SFPEW_LOGW("eglGetProcAddress: backend also failed to find '%s'", name);
@@ -1061,32 +1108,6 @@ SFPEW_APIENTRY void* glXGetProcAddress(const char* name) {
 
 SFPEW_APIENTRY void* glXGetProcAddressARB(const char* name) {
     return glXGetProcAddress(name);
-}
-
-// OSMesa-style loader entry. LWJGL 3.3.3 / 3.4.1's macOS GL function provider
-// (GL.create()'s SharedLibrary.Delegate, decompiled "GL$1" in the launcher's
-// Task 172 notes) resolves GL entry points as:
-//
-//     GetProcAddress = dlsym(lib, "glXGetProcAddress")   [LINUX only]
-//                   -> dlsym(lib, "OSMesaGetProcAddress") [macOS reaches only this]
-//     address = GetProcAddress(name) ?: dlsym(lib, name)
-//
-// The wrapper exports only the functions it actually implements; core GL
-// spellings it merely forwards (glGenFramebuffers, glCheckFramebufferStatus,
-// ...) are absent from this dylib's symbol table. On Android the launcher
-// resolves GL through eglGetProcAddress (served below by the wrapper list +
-// backend fallback), so nothing is missing; on macOS/iOS LWJGL dlsym's the
-// opengl.libname library directly, and every unexported core function binds
-// to LWJGL's functionMissingAbort stub - which prints "No context is current
-// ..." and returns register garbage. MC 1.7.10 reads that garbage from
-// glCheckFramebufferStatus and dies with "unknown status".
-//
-// Exporting OSMesaGetProcAddress closes the gap on the macOS chain: LWJGL's
-// primary resolver now goes through eglGetProcAddress, i.e. exactly the
-// Android path. (glXGetProcAddress above serves the same purpose for
-// X11-style loaders.)
-SFPEW_APIENTRY void* OSMesaGetProcAddress(const char* name) {
-    return (void*)eglGetProcAddress(name);
 }
 
 // Context creation is where the wrapper decides whether this individual
@@ -1171,7 +1192,10 @@ EGLBoolean sfpewEglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
     if (!sfpewEnsureBackend() || g_eglFuncs.eglSwapBuffers == nullptr) return EGL_FALSE;
     sfpewEntryBarrier();
     sfpewListLogFrame();
-    return g_eglFuncs.eglSwapBuffers(dpy, surface);
+    SFPEW_PERF_FRAME(true);
+    const EGLBoolean swapped = g_eglFuncs.eglSwapBuffers(dpy, surface);
+    sfpewNoteGpuIdle();
+    return swapped;
 }
 
 EGLBoolean sfpewEglSwapBuffersWithDamageEXT(EGLDisplay dpy, EGLSurface surface, EGLint* rects,
@@ -1179,8 +1203,13 @@ EGLBoolean sfpewEglSwapBuffersWithDamageEXT(EGLDisplay dpy, EGLSurface surface, 
     if (!sfpewEnsureBackend()) return EGL_FALSE;
     sfpewEntryBarrier();
     sfpewListLogFrame();
-    if (g_eglFuncs.eglSwapBuffersWithDamageEXT != nullptr)
-        return g_eglFuncs.eglSwapBuffersWithDamageEXT(dpy, surface, rects, n_rects);
+    SFPEW_PERF_FRAME(true);
+    if (g_eglFuncs.eglSwapBuffersWithDamageEXT != nullptr) {
+        const EGLBoolean swapped =
+            g_eglFuncs.eglSwapBuffersWithDamageEXT(dpy, surface, rects, n_rects);
+        sfpewNoteGpuIdle();
+        return swapped;
+    }
     // The damage rectangles are only a hint; a plain swap is a conforming
     // fallback and keeps the flush above from being the reason a frame is lost.
     if (g_eglFuncs.eglSwapBuffers != nullptr) return g_eglFuncs.eglSwapBuffers(dpy, surface);

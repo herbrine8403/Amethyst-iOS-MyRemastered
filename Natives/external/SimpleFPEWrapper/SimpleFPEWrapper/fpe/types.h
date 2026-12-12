@@ -12,11 +12,14 @@
 #include "defines.h"
 #include <glm/glm.hpp>
 #include <glm/gtc/type_ptr.hpp>
+#include <array>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include <memory>
+#include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <type_traits>
 #include "fpe_shadergen.h"
 #include "vertexpointer_utils.h"
@@ -28,18 +31,26 @@
 // glibc's ~1.6 KB static-TLS surplus process-wide, and a host that has
 // already spent it could then fail to dlopen this library at all. These few
 // are a rounding error against that budget.
-#define SFPEW_TLS_HOT __attribute__((tls_model("initial-exec")))
+//
+// __thread rather than thread_local: an `extern thread_local` may have a
+// dynamic initializer in some other translation unit, so every access from
+// outside the defining one first tests the weak TLS-init hook - three tests
+// and branches inside the inlined resolver, a fifth of a glGetFloatv. These
+// are all constant-initialized pointers and integers, which is exactly what
+// __thread guarantees (GCC and Clang both accept the pointer sentinel below,
+// which constinit would reject as a reinterpret_cast).
+#define SFPEW_TLS_HOT __thread __attribute__((tls_model("initial-exec")))
 
 struct glstate_t;
 
 // Snapshot of the last strict resolve on this thread.
-extern thread_local SFPEW_TLS_HOT void* tls_snapshot_context;
-extern thread_local SFPEW_TLS_HOT glstate_t* tls_snapshot_state;
+extern SFPEW_TLS_HOT void* tls_snapshot_context;
+extern SFPEW_TLS_HOT glstate_t* tls_snapshot_state;
 // The context the wrapper's own eglMakeCurrent recorded, and how many
 // resolves have trusted it since it was last reconciled against libEGL.
-extern thread_local SFPEW_TLS_HOT void* g_authoritative_context;
-extern thread_local SFPEW_TLS_HOT bool g_authoritative_context_known;
-extern thread_local SFPEW_TLS_HOT unsigned g_context_reconcile_counter;
+extern SFPEW_TLS_HOT void* g_authoritative_context;
+extern SFPEW_TLS_HOT bool g_authoritative_context_known;
+extern SFPEW_TLS_HOT unsigned g_context_reconcile_counter;
 // How many resolves may trust the recorded context before it is re-read from
 // libEGL. Adaptive: doubles while reconciliation keeps confirming the value,
 // and drops back to a tight interval the moment one finds a different one.
@@ -51,10 +62,10 @@ extern thread_local SFPEW_TLS_HOT unsigned g_context_reconcile_counter;
 // empty glBegin/glEnd pair cost 878ns, essentially all of it that query.
 // Both cases now carry the same bounded staleness, which is what the lazy
 // context model documents.
-extern thread_local SFPEW_TLS_HOT unsigned g_context_reconcile_interval;
+extern SFPEW_TLS_HOT unsigned g_context_reconcile_interval;
 // Entry points that may still use the snapshot before it must be
 // re-established. Zero forces the out-of-line resolve; see sfpewResolveState.
-extern thread_local SFPEW_TLS_HOT unsigned g_resolve_budget;
+extern SFPEW_TLS_HOT unsigned g_resolve_budget;
 // SFPEW_RELAXED_CONTEXT=1: each thread promises to use one context forever.
 extern bool g_sfpew_relaxed_context;
 // Reconciles against libEGL and resets the counter. Out of line: it is the
@@ -241,6 +252,12 @@ struct fixed_function_bool_t {      // glEnable/glDisable
     // Derived from per-texture-object state at the top of program_hash()
     // (glstate.cpp) - see resync_texture_shadow_sample().
     bool texture_shadow_sample[MAX_TEX] = {false};
+    // Unit i samples with a nonzero LOD bias (the texture-env bias plus, on
+    // GLES backends, the bound object's own). Only such a unit passes a bias
+    // to texture(): on Mali a plain lookup of an unmodified varying fuses the
+    // varying load into the texture instruction. Derived per draw by
+    // resync_texture_lod_bias() (glstate.cpp).
+    bool texture_lod_biased[MAX_TEX] = {false};
 };
 
 struct light_t {
@@ -330,7 +347,12 @@ struct fixed_function_draw_data_t {
 // copied again at glEnd - that copy measured 36ns of a 174ns four-vertex
 // batch. Thread-local because at most one Begin/End can be open per thread.
 struct fixed_function_draw_state_t;
-extern thread_local SFPEW_TLS_HOT sfpew_vertex_buffer_t* g_immediate_collect;
+extern SFPEW_TLS_HOT sfpew_vertex_buffer_t* g_immediate_collect;
+// Set when this thread's pending merge batch becomes active, cleared by the
+// flush that finds it inactive: never false while a batch is pending, so the
+// inline client-state barrier can skip the out-of-line flush (and its
+// general-dynamic thread_local lookup) on the usual empty-batch call.
+extern SFPEW_TLS_HOT bool g_immediate_batch_maybe_active;
 // Undo direct collection: move the run collected so far back into the state's
 // own vb, truncate the batch to where the run started, and stop collecting.
 // Called when something mid-run makes the run unmergeable after all.
@@ -380,12 +402,17 @@ struct fixed_function_draw_state_t {
     // whenever the sizes snapshot below stops matching current_data.sizes
     // (a 92-byte compare), which also catches wholesale sizes overwrites
     // (attrib-stack restore, immediate-draw guard) without hooks.
-    struct packed_span_t {
-        uint16_t src_offset; // in floats, from the start of current_data
-        uint16_t count;
+    //
+    // The plan is a flat list of four-float moves, each from a float offset
+    // in current_data to a float offset in the packed vertex. Contiguous
+    // attributes share moves, so a span of n floats costs ceil(n/4) of them
+    // and the whole list never exceeds one per packed slot.
+    struct packed_chunk_t {
+        uint16_t src; // in floats, from the start of current_data
+        uint16_t dst; // in floats, from the start of the packed vertex
     };
-    packed_span_t packed_spans[VERTEX_POINTER_COUNT];
-    int packed_span_count = -1; // -1: never built
+    packed_chunk_t packed_chunks[VERTEX_POINTER_COUNT];
+    int packed_chunk_count = -1; // -1: never built
     size_t packed_floats = 0;
     fixed_function_draw_size_t packed_layout_sizes;
     // The current_data.sizes_epoch the spans above were built for. 0 never
@@ -411,6 +438,8 @@ struct fixed_function_draw_state_t {
     inline void advance();
 
     void rebuild_packed_layout();
+    // advance()'s rare half: edge-flag tracking and a stale copy plan.
+    void prepare_advance();
     // The mid-primitive attribute introduction, which has to repack every
     // vertex collected so far. Cold by construction.
     void repack_for_attribute(int slot, GLint requested);
@@ -496,6 +525,7 @@ struct fixed_function_state_t {
     GLenum fog_mode = GL_EXP;                        // glFogi(GL_FOG_MODE)
     GLint fog_index = 0;                             // glFogi(GL_FOG_INDEX)
     GLenum fog_coord_src = GL_FRAGMENT_DEPTH;        // glFogi(GL_FOG_COORD_SRC)
+    GLenum fog_distance_mode = GL_EYE_PLANE_ABSOLUTE_NV; // glFogi(GL_FOG_DISTANCE_MODE_NV)
     GLenum shade_model = GL_SMOOTH;                  // glShadeModel
     // glPointParameter*: only the active/non-active attenuation shape is a
     // shader key. Coefficients, limits and sizes remain uniforms.
@@ -573,16 +603,28 @@ struct fixed_function_state_t {
     std::vector<uint8_t> fpe_element_reuse_bytes;
     std::vector<uint8_t> fpe_element_reuse_pending;
 
-    std::vector<uint32_t> fpe_ib;
-    std::vector<uint16_t> fpe_ib16;
-    GLuint fpe_ib_first = 0;
-    size_t fpe_ib_quad_count = 0;
-    GLenum fpe_ib_type = GL_UNSIGNED_SHORT;
-    bool fpe_ib_valid = false;
-    // Which of the two quad triangulations the cached indices hold; see
-    // prepare_quad_indices. Part of the cache key: switching shade models
-    // has to regenerate them.
-    bool fpe_ib_flat = false;
+    // Generated GL_QUADS indices, one cache per triangulation (see
+    // prepare_quad_indices): [0] is the smooth-shading diagonal, [1] the
+    // flat-shading one. fpe_ibo above always names the buffer of the cache
+    // the last prepare_quad_indices chose. Minecraft switches the shade
+    // model around every terrain layer, and with a single cache each switch
+    // rebuilt the indices at the current draw's size and every larger chunk
+    // after it grew them again: ~23 full re-uploads a frame, 160 KB.
+    struct quad_index_cache_t {
+        GLuint ibo = 0;
+        std::vector<uint32_t> ib;
+        std::vector<uint16_t> ib16;
+        GLuint first = 0;
+        size_t quad_count = 0;
+        GLenum type = GL_UNSIGNED_SHORT;
+        // Which triangulation the indices hold. Normally the slot says so;
+        // it is kept for the fallback that runs both through slot 0 when a
+        // second buffer cannot be made.
+        bool flat = false;
+        bool valid = false;
+    };
+    quad_index_cache_t fpe_quad_cache[2];
+    int fpe_quad_current = 0;
     bool fpe_ibo_bound = false;
 
     struct vertex_pointer_array_t vertexpointer_array;
@@ -868,6 +910,7 @@ struct program_hash_cache_t {
     GLenum fog_mode = 0;
     GLint fog_index = 0;
     GLenum fog_coord_src = 0;
+    GLenum fog_distance_mode = 0;
     GLenum shade_model = 0;
     bool point_attenuation_active = false;
     GLenum light_model_color_ctrl = 0;
@@ -978,6 +1021,24 @@ struct glstate_t {
     // needs it. Absent entries use the specified default GL_NONE.
     unordered_map<GLuint, GLenum> texture_compare_mode;
 
+    // The min/mag filter and S/T wrap each 2D texture last handed the
+    // backend, per texture name, so setting one to the value it already has
+    // is not forwarded: Minecraft re-sets all four around every animated
+    // texture upload, hundreds of times a frame, and a mobile driver may
+    // revalidate the texture for each. 0 is "not known" (no valid value of
+    // any of the four is 0). Only glTexParameteri fills it; the other setters
+    // forget what they change, and glDeleteTextures drops the name. Used
+    // only while no other context can share the textures
+    // (sfpewTexturesMayBeShared): another context's change is never seen.
+    unordered_map<GLuint, std::array<GLint, 4>> texture_sampling;
+
+    // GL 1.4's per-texture GL_TEXTURE_LOD_BIAS on a GLES backend, which has
+    // no such parameter: kept per texture name and added to the unit's
+    // GL_TEXTURE_FILTER_CONTROL bias in the generated shader - GL samples
+    // with the sum of the two. Absent entries are the default 0. A desktop
+    // backend stores the parameter itself and nothing is kept here.
+    unordered_map<GLuint, GLfloat> texture_lod_bias;
+
     // Selection / feedback (plans/10 10.3). CPU transform results only;
     // nothing reaches the GPU while render_mode != GL_RENDER.
     GLenum render_mode = GL_RENDER;
@@ -1041,7 +1102,31 @@ struct glstate_t {
     static constexpr int kProgramHashCacheWays = 4;
     program_hash_cache_t program_hash_cache[kProgramHashCacheWays];
     int program_hash_cache_next = 0;
+    // The way that last answered program_hash(): probed first.
+    int program_hash_cache_mru = 0;
     vertex_attribute_cache_entry_t fpe_vertex_attributes[VERTEX_POINTER_COUNT];
+
+    // The current value (glVertexAttrib*) the backend holds for each of the
+    // first kTrackedCurrentAttribs generic attribute indices, as the wrapper
+    // last wrote it, so a draw re-sending an unchanged current color, normal
+    // or texture coordinate - most draws of any run - is not forwarded. An
+    // index is forgotten by every draw that sources it from an array (GL 2.1
+    // leaves its current value undefined afterwards) and by the setters the
+    // wrapper forwards rather than emulates (the GL 3.0+ integer, packed and
+    // double ones, SFPEW_CURRENT_ATTRIB_SETTERS). Current values are context
+    // state, so sharing does not reach them; the application's glUseProgram
+    // still forgets them all, a backstop for any spelling not wrapped.
+    static constexpr GLuint kTrackedCurrentAttribs = 64;
+    struct current_attrib_t {
+        bool known = false;
+        GLfloat value[4] = {};
+    };
+    current_attrib_t backend_current_attribs[kTrackedCurrentAttribs];
+    void send_current_attrib(GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w);
+    void forget_current_attribs(uint64_t indices) {
+        for (GLuint index = 0; indices != 0; ++index, indices >>= 1)
+            if (indices & 1u) backend_current_attribs[index].known = false;
+    }
     bool fpe_vertex_binding_valid = false;
     GLuint fpe_vertex_binding_buffer = 0;
     GLintptr fpe_vertex_binding_offset = 0;
@@ -1090,6 +1175,16 @@ struct glstate_t {
         // -1: the restored VAO carries its own element binding.
         GLint element_array_buffer = -1;
     } deferred_draw;
+
+    // Set at a point the GPU is known to have run dry (glFinish, a swap, a
+    // synchronous readback) on an immediate-mode renderer; 0 otherwise.
+    // While set, the pending immediate batch draws after this many runs
+    // instead of the usual cap and is followed by one glFlush. Merged
+    // batches are few and large, and a desktop driver holds them until its
+    // command buffer fills, so the first batch after a sync point used to
+    // reach the GPU only at the next one - leaving it idle for however long
+    // the CPU spent building that batch.
+    unsigned idle_kick_runs = 0;
 
     // Deferring the restore only removes half the per-draw driver calls; the
     // other half is the next draw re-binding what is already bound. This says
@@ -1157,15 +1252,32 @@ struct glstate_t {
     // always current before the hash/cache key is built from them.
     void resync_texture_shadow_sample();
 
-    program_key_t program_hash();
+    // The bias unit i samples with: the texture-env GL_TEXTURE_LOD_BIAS plus
+    // the bound texture's own where the wrapper keeps it (texture_lod_bias).
+    GLfloat effective_lod_bias(int unit) const;
+    // Derives fpe_bools.texture_lod_biased[i] from effective_lod_bias(), at
+    // the same point as resync_texture_shadow_sample().
+    void resync_texture_lod_bias();
 
-    program_t& get_or_generate_program(const program_key_t& key);
+    program_key_t program_hash() { return program_hash(fpe_state.normalized_vpa); }
+    // The same key for an explicit normalized layout: the immediate-mode path
+    // builds its own and never installs it over the application's.
+    program_key_t program_hash(const vertex_pointer_array_t& va);
+
+    // `layout`: the normalized layout the key was built from, when it is not
+    // fpe_state.normalized_vpa (the generator reads it on a miss).
+    program_t& get_or_generate_program(const program_key_t& key,
+                                       const vertex_pointer_array_t* layout = nullptr);
 
     bool get_vao(const program_key_t& key, GLuint* vao);
 
     void save_vao(const program_key_t& key, const GLuint vao);
 
-    bool send_vertex_attributes(const vertex_pointer_array_t& va, GLuint array_buffer, GLintptr binding_offset = 0);
+    // binding_stride, when not negative, stands in for va.stride: the
+    // single-buffer draw path knows its interleaved stride without a
+    // normalized copy of the layout to carry it.
+    bool send_vertex_attributes(const vertex_pointer_array_t& va, GLuint array_buffer, GLintptr binding_offset = 0,
+                                GLsizei binding_stride = -1);
 };
 
 // The strict resolve every exported entry point performs, inlined. Only the
@@ -1220,44 +1332,46 @@ inline void fixed_function_draw_state_t::set_attribute_size(int slot, GLint requ
     repack_for_attribute(slot, requested);
 }
 
+// Grows a collection buffer to at least `needed` floats of capacity,
+// doubling so a run pays for it logarithmically. Out of line: it keeps the
+// per-vertex path a leaf.
+void sfpewGrowVertexBuffer(sfpew_vertex_buffer_t& out, size_t needed);
+
 // Put one vertex into vb, from the current draw state.
 inline void fixed_function_draw_state_t::advance() {
     ++vertex_count;
 
-    // Edge flags, collected only once they can change the picture. While
-    // every vertex so far has had the default GL_TRUE the vector stays
-    // empty, which the wireframe expansion reads as "all boundary"; the
-    // first cleared flag backfills the run's history and switches tracking
-    // on. Cost until then is this one compare against a hot byte.
-    if (__builtin_expect(!edge_flags.empty(), 0)) {
-        edge_flags.push_back(current_data.edge_flag);
-    } else if (__builtin_expect(current_data.edge_flag == 0, 0)) {
-        edge_flags.assign(vertex_count - 1u, 1u);
-        edge_flags.push_back(0u);
-    }
-
-    // One integer compare per vertex. The stamp changes only when a write
-    // actually changes the size block, so a steady layout - every vertex of
-    // every batch in a draw loop - costs this compare and nothing else.
-    if (__builtin_expect(packed_span_count < 0 || packed_layout_epoch != current_data.sizes_epoch,
+    // Edge flags are collected only once they can change the picture (an
+    // empty vector reads as "all boundary"), and the copy plan only changes
+    // when the size block does. Both are rare, so both are one predicted
+    // branch here and the work lives out of line.
+    if (__builtin_expect(!edge_flags.empty() || current_data.edge_flag == 0 ||
+                             packed_chunk_count < 0 ||
+                             packed_layout_epoch != current_data.sizes_epoch,
                          0)) {
-        rebuild_packed_layout();
+        prepare_advance();
     }
 
     // resize() + a scalar copy loop, deliberately: an immediate-mode vertex
     // is a handful of floats, and vector::insert routes those few bytes
     // through memmove, whose call overhead measured worse than the zeroing
     // resize did - and the buffer no longer zeroes on resize anyway.
+    //
+    // Each move is one unaligned 16-byte load and store, applied in
+    // ascending order. A move may read up to three floats past its span -
+    // still inside current_data, whose last attribute is followed by the
+    // size block - and write up to three past it, which the next move then
+    // overwrites or which lands in the slack kept below.
     auto& out = g_immediate_collect != nullptr ? *g_immediate_collect : vb;
     const size_t old_size = out.size();
-    out.resize(old_size + packed_floats);
-    GLfloat* output = out.data() + old_size;
-    const auto* base = reinterpret_cast<const GLfloat*>(&current_data);
-    for (int s = 0; s < packed_span_count; ++s) {
-        const auto [src_offset, count] = packed_spans[s];
-        const GLfloat* src = base + src_offset;
-        for (uint16_t c = 0; c < count; ++c) output[c] = src[c];
-        output += count;
+    const size_t new_size = old_size + packed_floats;
+    if (__builtin_expect(out.capacity() < new_size + 4, 0)) sfpewGrowVertexBuffer(out, new_size + 4);
+    out.resize(new_size);
+    GLfloat* const output = out.data() + old_size;
+    const auto* const base = reinterpret_cast<const GLfloat*>(&current_data);
+    for (int c = 0; c < packed_chunk_count; ++c) {
+        const packed_chunk_t chunk = packed_chunks[c];
+        std::memcpy(output + chunk.dst, base + chunk.src, 4 * sizeof(GLfloat));
     }
 }
 
@@ -1280,5 +1394,10 @@ inline glstate_t& sfpewVertexDataState() {
         tls_snapshot_context != nullptr) {
         return *state;
     }
+    // Outside a Begin, the budgeted resolve every other entry point uses: a
+    // strict one here was a libEGL query per glColor/glNormal/glTexCoord,
+    // which Minecraft issues between draws all frame long. Still strict while
+    // the snapshot holds no context, for the reason above.
+    if (tls_snapshot_context != nullptr) return sfpewResolveState();
     return glstate_t::get_instance();
 }

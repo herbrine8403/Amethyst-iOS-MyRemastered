@@ -182,6 +182,29 @@ bool sfpewBackendLacksMultiDrawArrays() {
     return cached != 0;
 }
 
+// Whether the GPU renders in immediate mode (draws execute as submitted)
+// rather than binning a whole frame into tiles first. Desktop drivers buffer
+// commands and only hand them to the GPU when a buffer fills or something
+// flushes, so a few large draws issued right after the GPU went idle can sit
+// in the driver while it waits; a flush there gets it working sooner. On a
+// tiler the same flush would end the render pass mid-frame and cost a tile
+// store and reload, so only the desktop vendors are recognized. Unknown and
+// unanswerable both say no, and the latter is not cached.
+bool sfpewBackendIsImmediateModeRenderer() {
+    static int cached = -1;
+    if (cached < 0) {
+        const GLubyte* raw =
+            g_glFuncs.glGetString != nullptr ? g_glFuncs.glGetString(GL_VENDOR) : nullptr;
+        if (raw == nullptr) return false;
+        const char* vendor = (const char*)raw;
+        cached = (std::strstr(vendor, "NVIDIA") != nullptr || std::strstr(vendor, "AMD") != nullptr ||
+                  std::strstr(vendor, "ATI") != nullptr || std::strstr(vendor, "Intel") != nullptr)
+                     ? 1
+                     : 0;
+    }
+    return cached != 0;
+}
+
 bool sfpewBackendTakesBgra() {
     static int cached = -1;
     if (cached < 0) {
@@ -238,6 +261,31 @@ bool sfpewDesktopGLVersion(int* major, int* minor) {
     if (major != nullptr) *major = cached_major;
     if (minor != nullptr) *minor = cached_minor;
     return true;
+}
+
+// A forward-compatible desktop context drops what GL 3.0 deprecated, and for
+// line width that is everything above 1.0: glLineWidth(2) is
+// GL_INVALID_VALUE there, not a clamp. GLES, a compatibility profile and a
+// core profile without the flag all accept wide lines, up to their range.
+bool sfpewBackendRefusesWideLines() {
+    static int cached = -1;
+    if (cached < 0) {
+        const GLubyte* raw =
+            g_glFuncs.glGetString != nullptr ? g_glFuncs.glGetString(GL_VERSION) : nullptr;
+        if (raw == nullptr) return false; // no context yet: do not cache
+        int major = 0;
+        bool refuses = false;
+        if (!sfpewBackendIsES() && std::sscanf((const char*)raw, "%d", &major) == 1 && major >= 3 &&
+            g_glFuncs.glGetIntegerv != nullptr) {
+            constexpr GLenum kContextFlags = 0x821E;
+            constexpr GLint kForwardCompatibleBit = 0x00000001;
+            GLint flags = 0;
+            g_glFuncs.glGetIntegerv(kContextFlags, &flags);
+            refuses = (flags & kForwardCompatibleBit) != 0;
+        }
+        cached = refuses ? 1 : 0;
+    }
+    return cached != 0;
 }
 
 // GL_ARB_texture_border_clamp: core on every desktop GL back to 1.3 - below

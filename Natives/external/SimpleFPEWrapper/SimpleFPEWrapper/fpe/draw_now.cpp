@@ -13,6 +13,7 @@
 #include "list.h"
 #include "list_diagnostics.h"
 #include "drawing1x.h"
+#include "../perf_counters.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -265,9 +266,12 @@ void drawArraysNow(GLenum mode, GLint first, GLsizei count, bool forceFixedFunct
     }
     const GLenum polygon_primitive = mode;
     const GLsizei polygon_count = count;
-    auto& mixed_positions = drawingScratch().da_mixed_positions;
-    auto& mixed_edge_flags = drawingScratch().da_mixed_edge_flags;
+    // The scratch is thread-local, and reaching it from this dlopen()ed
+    // library is a TLS lookup: only the rare mixed-polygon-mode draw asks.
+    drawing_scratch_t* scratch = mixed_polygon_mode ? &drawingScratch() : nullptr;
     if (mixed_polygon_mode) {
+        auto& mixed_positions = scratch->da_mixed_positions;
+        auto& mixed_edge_flags = scratch->da_mixed_edge_flags;
         const int position_slot = vp2idx(GL_VERTEX_ARRAY);
         const GLuint position_buffer = arrayBufferOverride >= 0
                                            ? static_cast<GLuint>(arrayBufferOverride)
@@ -292,10 +296,11 @@ void drawArraysNow(GLenum mode, GLint first, GLsizei count, bool forceFixedFunct
         return;
     } else if (mixed_polygon_mode &&
                sfpewDrawMixedPolygonMode(
-                   polygon_primitive, mixed_positions.data(), mixed_positions.size(), nullptr,
+                   polygon_primitive, scratch->da_mixed_positions.data(),
+                   scratch->da_mixed_positions.size(), nullptr,
                    static_cast<size_t>(polygon_count), static_cast<uint32_t>(first),
-                   mixed_edge_flags.empty() ? nullptr : mixed_edge_flags.data(),
-                   mixed_edge_flags.size())) {
+                   scratch->da_mixed_edge_flags.empty() ? nullptr : scratch->da_mixed_edge_flags.data(),
+                   scratch->da_mixed_edge_flags.size())) {
         return;
     } else if (do_draw_element == 2) {
         g_glFuncs.glDrawElements(mode, count, GL_UNSIGNED_INT, (void*)0);
@@ -1029,6 +1034,7 @@ void drawElementsEntry(GLenum mode, GLsizei count, GLenum type, const GLvoid* in
         if (DisplayListManager::shouldFinish()) return;
     }
 
+    SFPEW_PERF_ADD(app_draw_elements, count > 0 ? count : 0);
     drawElementsNow(mode, count, type, indices);
 }
 

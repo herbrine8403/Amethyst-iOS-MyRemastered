@@ -63,6 +63,7 @@ const char* const kDesktopExtensions[] = {
     "GL_EXT_blend_subtract",
     "GL_EXT_blend_color",
     "GL_EXT_fog_coord",
+    "GL_NV_fog_distance",
     "GL_EXT_secondary_color",
     "GL_EXT_color_table",
     "GL_EXT_color_subtable",
@@ -117,10 +118,17 @@ const GLubyte* glGetString(GLenum name) {
     case GL_VERSION: {
         static std::string cachedVersionString;
         if (cachedVersionString.empty()) {
+            // sfpewDesktopGLVersion asks the backend for GL_VERSION itself, so
+            // it goes first. A backend that rebuilds its string on every call
+            // frees the one it returned before (MobileGL keeps it in a static
+            // std::string), and the pointer fetched below must not outlive a
+            // second query: the version read back as garbage when this was
+            // the first one an app made.
+            int major = 0, minor = 0;
+            const bool desktop_level = sfpewDesktopGLVersion(&major, &minor);
             const GLubyte* backend = g_glFuncs.glGetString(GL_VERSION);
             if (!backend) return nullptr;
-            int major = 0, minor = 0;
-            if (sfpewDesktopGLVersion(&major, &minor)) {
+            if (desktop_level) {
                 // Desktop-parseable level first, then who is answering and
                 // out of which build, backend identity last.
                 cachedVersionString = std::to_string(major) + "." + std::to_string(minor) + " " +

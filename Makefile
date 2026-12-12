@@ -900,6 +900,12 @@ dep_sdl3_guard:
 # ---------------------------------------------------------------------------
 # dep_sfpew —— SimpleFPEWrapper（MobileGL-Dev，LGPL-3.0）
 #
+# 当前 vendoring 的上游版本：MobileGL-Dev/SimpleFPEWrapper main @ 566fb5f1（最新）。
+# 源码目录 Natives/external/SimpleFPEWrapper 的 CMakeLists.txt 是本仓库的 iOS 定制版
+# （去测试/LTO、复用 MobileGlues 的 glslang/SPIRV-Cross/glm），同步上游时只覆盖
+# 源码（SimpleFPEWrapper/、include/、3rdparty/xxhash、LICENSE），CMakeLists.txt 保留，
+# 并按上游新增/删除的 .cpp 手工增删源文件列表。
+#
 # 与安卓 AngelAuraMC/Amethyst-Android @ feat/sfpew_angle 同款接入：SFPEW 位于
 # 渲染器之上，为固定管线（GL 1.x）提供仿真，并把 GL 调用转发给真正的后端。
 # 安卓侧＝Tools.useSFPEW 开关 + SFPEW_EGL 指向后端 EGL + 把 LWJGL 实际加载的库

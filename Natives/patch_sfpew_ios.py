@@ -502,14 +502,28 @@ def patch_gl_version_override(root: Path) -> None:
         GL_VERSION_OVERRIDE_HELPER + "\nconst GLubyte* glGetString(GLenum name) {",
         "GL version override (helper insertion)",
     )
+    # GL_VERSION：上游 2026-12 把 sfpewDesktopGLVersion() 的结果先算进
+    # desktop_level，再 if (desktop_level) / else 二选一，原先「if 分支里插调用」
+    # 的锚点已不存在。改成在取到 backend 串之后、选分支之前统一生效：
+    # MobileGL-gles 的自述串里 "OpenGL ES" 后接右括号，sfpewDesktopGLVersion()
+    # （带尾随空格匹配）判它是 desktop 后端并返回 false，它跑的是 else 分支；
+    # 覆盖生效（major > 0）时把分支条件放宽成 desktop_level || major > 0，
+    # 走「可解析级别在前」的同一格式，保证 GL_VERSION 与
+    # GL_SHADING_LANGUAGE_VERSION 成对。
     replace_once(
         gvs,
-        "            if (sfpewDesktopGLVersion(&major, &minor)) {\n"
-        "                // Desktop-parseable level first, then who is answering and",
-        "            if (sfpewDesktopGLVersion(&major, &minor)) {\n"
-        "                sfpewIosApplyGlVersionOverride(&major, &minor);\n"
-        "                // Desktop-parseable level first, then who is answering and",
-        "GL version override (GL_VERSION call site)",
+        "            int major = 0, minor = 0;\n"
+        "            const bool desktop_level = sfpewDesktopGLVersion(&major, &minor);\n"
+        "            const GLubyte* backend = g_glFuncs.glGetString(GL_VERSION);\n"
+        "            if (!backend) return nullptr;\n"
+        "            if (desktop_level) {",
+        "            int major = 0, minor = 0;\n"
+        "            const bool desktop_level = sfpewDesktopGLVersion(&major, &minor);\n"
+        "            const GLubyte* backend = g_glFuncs.glGetString(GL_VERSION);\n"
+        "            if (!backend) return nullptr;\n"
+        "            sfpewIosApplyGlVersionOverride(&major, &minor);\n"
+        "            if (desktop_level || major > 0) {",
+        "GL version override (GL_VERSION branch)",
     )
     replace_once(
         gvs,
@@ -521,46 +535,11 @@ def patch_gl_version_override(root: Path) -> None:
         "GL version override (GLSL call site)",
     )
 
-    # ---- else 分支：MobileGL-gles 实际走的是这里 ----
-    # sfpewDesktopGLVersion() 用 strstr(raw, "OpenGL ES ")（带尾随空格）判定，
-    # MobileGL-gles 的自述串 "4.6.0 MobileGL 26.09-dev, Direct (OpenGL ES) Backend"
-    # 里 "OpenGL ES" 后面是 ')' 不是空格 -> cached_is_es = 0 -> 函数返回 false。
-    # 于是 glGetString 走 else 分支（原样上报后端串），上面 if 分支里的覆盖对
-    # MobileGL-gles 永远不触发 —— 等于死代码。必须在这里也加一次。
-    replace_once(
-        gvs,
-        """            } else {
-                // A desktop backend's own string already parses, so it stays
-                // first and the wrapper appends itself - with the commit,
-                // same as above: which build answered is the question a
-                // report has to be able to settle either way.
-                cachedVersionString = std::string((const char*)backend) + \" (with \" +
-                                      kSfpewProjectFullName + \" \" + sfpewVersionAndCommit() + \")\";
-            }""",
-        """            } else {
-                // A desktop backend's own string already parses, so it stays
-                // first and the wrapper appends itself - with the commit,
-                // same as above: which build answered is the question a
-                // report has to be able to settle either way.
-                //
-                // iOS: 覆盖开关必须在本分支也生效。MobileGL-gles 的自述串里
-                // \"OpenGL ES\" 后接右括号，sfpewDesktopGLVersion()（带尾随空格匹配）
-                // 判它为 desktop 后端并返回 false，走的正是本 else 分支 ——
-                // 上面 if 分支里的覆盖对它永远是死代码。
-                // 覆盖生效时改用「可解析级别在前」的同一格式，保证 GL_VERSION 与
-                // GL_SHADING_LANGUAGE_VERSION 成对。
-                sfpewIosApplyGlVersionOverride(&major, &minor);
-                if (major > 0) {
-                    cachedVersionString = std::to_string(major) + \".\" + std::to_string(minor) + \" \" +
-                                          kSfpewProjectName + \" \" + sfpewVersionAndCommit() + \" (\" +
-                                          (const char*)backend + \")\";
-                } else {
-                    cachedVersionString = std::string((const char*)backend) + \" (with \" +
-                                          kSfpewProjectFullName + \" \" + sfpewVersionAndCommit() + \")\";
-                }
-            }""",
-        "GL version override (else branch, GL_VERSION)",
-    )
+    # ---- else 分支不再单独打补丁 ----
+    # 旧版这里还要改一次 else 分支（MobileGL-gles 自述串里 "OpenGL ES" 后接
+    # 右括号，sfpewDesktopGLVersion() 返回 false，走的就是 else）。上游重构后
+    # 分支条件已在上面那条补丁里放宽成 desktop_level || major > 0，覆盖生效时
+    # 自然走「级别在前」的分支，故删掉重复的 else 补丁。
     replace_once(
         gvs,
         """            } else {

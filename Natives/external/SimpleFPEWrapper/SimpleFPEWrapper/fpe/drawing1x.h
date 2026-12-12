@@ -19,6 +19,9 @@
 #include <vector>
 
 void flushPendingImmediateDraws();
+// The GPU has just run dry (glFinish, a swap, a synchronous readback): the
+// next immediate-mode batch draws early and is handed to it at once.
+void sfpewNoteGpuIdle();
 
 // Puts the app's program/VAO/buffers back if a fixed-function draw left the
 // wrapper's own bound (plans/12). One branch when nothing is held.
@@ -104,7 +107,9 @@ inline void sfpewTextureStateBarrier() { flushPendingImmediateDraws(); }
 // sits between glPushMatrix/glPopMatrix or a pointer respecification (the
 // Minecraft chunk and entity shapes) pay a glUseProgram(0) ->
 // glUseProgram(fpe) round trip per draw.
-inline void sfpewClientStateBarrier() { flushPendingImmediateDraws(); }
+inline void sfpewClientStateBarrier() {
+    if (g_immediate_collect != nullptr || g_immediate_batch_maybe_active) flushPendingImmediateDraws();
+}
 
 // Stream-upload into the persistent-coherent immediate ring (GL_ARRAY_BUFFER
 // must already be bound to fpe_immediate_vbo). Returns the byte offset of the

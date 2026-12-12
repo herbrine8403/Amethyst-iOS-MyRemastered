@@ -106,8 +106,10 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         SimpleFPEWrapper/getter_version_strings.cpp
         SimpleFPEWrapper/fbo.cpp
         SimpleFPEWrapper/texture_binding.cpp
+        SimpleFPEWrapper/texture_names.cpp
         SimpleFPEWrapper/texture_image.cpp
         SimpleFPEWrapper/egl_dispatch.cpp
+        SimpleFPEWrapper/egl_exports.cpp
         SimpleFPEWrapper/lookup.cpp
         SimpleFPEWrapper/ordered_passthrough.cpp
 
@@ -122,6 +124,8 @@ add_library(${CMAKE_PROJECT_NAME} SHARED
         SimpleFPEWrapper/fpe/vertexpointer.cpp
         SimpleFPEWrapper/fpe/list.cpp
         SimpleFPEWrapper/fpe/list_diagnostics.cpp
+        SimpleFPEWrapper/perf_counters.cpp
+        SimpleFPEWrapper/perf_backend.cpp
         SimpleFPEWrapper/fpe/list_capture.cpp
         SimpleFPEWrapper/fpe/draw_now.cpp
         SimpleFPEWrapper/fpe/attribstack.cpp

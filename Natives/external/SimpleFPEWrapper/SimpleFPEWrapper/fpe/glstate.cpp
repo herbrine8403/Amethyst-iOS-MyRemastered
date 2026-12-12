@@ -11,66 +11,114 @@
 #include "transformation.h"
 #include "fpe_shadergen.h"
 #include "../init.h"
+#include "../perf_counters.h"
+#include <cstddef>
 #include <cstring>
+#include <string>
+#include <unordered_map>
 #include <format>
 #include <glm/gtc/matrix_inverse.hpp>
 
 #define DEBUG 0
 
+namespace {
+// Every uniform name a generated program can declare, mapped to the slot in
+// program_uniform_locations_t that holds its location. Built once: the
+// names are fixed by the generator, not by any program.
+using uniform_slot_table_t = std::unordered_map<std::string, size_t>;
+const uniform_slot_table_t& uniformSlots() {
+    static const uniform_slot_table_t table = [] {
+        uniform_slot_table_t slots;
+        const auto add = [&slots](std::string name, size_t offset) {
+            slots.emplace(std::move(name), offset);
+        };
+        const auto each = [&add](size_t base, int count, const char* format) {
+            for (int i = 0; i < count; ++i)
+                add(std::vformat(format, std::make_format_args(i)), base + i * sizeof(GLint));
+        };
+#define SFPEW_UNIFORM_SLOT(field) offsetof(program_uniform_locations_t, field)
+        add("ModelViewMat", SFPEW_UNIFORM_SLOT(model_view));
+        add("ModelViewProjMat", SFPEW_UNIFORM_SLOT(model_view_projection));
+        add("NormalMat", SFPEW_UNIFORM_SLOT(normal));
+        add("LightModelAmbient", SFPEW_UNIFORM_SLOT(light_model_ambient));
+        add("FrontMaterialAmbient", SFPEW_UNIFORM_SLOT(front_material_ambient));
+        add("FrontMaterialDiffuse", SFPEW_UNIFORM_SLOT(front_material_diffuse));
+        add("FrontMaterialEmission", SFPEW_UNIFORM_SLOT(front_material_emission));
+        add("FrontMaterialSpecular", SFPEW_UNIFORM_SLOT(front_material_specular));
+        add("FrontMaterialShininess", SFPEW_UNIFORM_SLOT(front_material_shininess));
+        add("BackMaterialAmbient", SFPEW_UNIFORM_SLOT(back_material_ambient));
+        add("BackMaterialDiffuse", SFPEW_UNIFORM_SLOT(back_material_diffuse));
+        add("BackMaterialEmission", SFPEW_UNIFORM_SLOT(back_material_emission));
+        add("BackMaterialSpecular", SFPEW_UNIFORM_SLOT(back_material_specular));
+        add("BackMaterialShininess", SFPEW_UNIFORM_SLOT(back_material_shininess));
+        add("FogColor", SFPEW_UNIFORM_SLOT(fog_color));
+        add("FogDensity", SFPEW_UNIFORM_SLOT(fog_density));
+        add("FogStart", SFPEW_UNIFORM_SLOT(fog_start));
+        add("FogEnd", SFPEW_UNIFORM_SLOT(fog_end));
+        add("alpharef", SFPEW_UNIFORM_SLOT(alpha_ref));
+        add("alphafunc", SFPEW_UNIFORM_SLOT(alpha_func));
+        add("PointSize", SFPEW_UNIFORM_SLOT(point_size));
+        add("PointSizeMin", SFPEW_UNIFORM_SLOT(point_size_min));
+        add("PointSizeMax", SFPEW_UNIFORM_SLOT(point_size_max));
+        add("PointDistanceAttenuation", SFPEW_UNIFORM_SLOT(point_distance_attenuation));
+        add("PointFadeThreshold", SFPEW_UNIFORM_SLOT(point_fade_threshold));
+        add("IsPointPrimitive", SFPEW_UNIFORM_SLOT(is_point_primitive));
+        add("PointSpriteLowerLeftOrigin", SFPEW_UNIFORM_SLOT(point_sprite_lower_left_origin));
+        add("PolygonStipple", SFPEW_UNIFORM_SLOT(polygon_stipple_rows));
+        each(SFPEW_UNIFORM_SLOT(clip_planes), 6, "ClipPlane{}");
+        each(SFPEW_UNIFORM_SLOT(light_ambient), MAX_LIGHTS, "Light{}Ambient");
+        each(SFPEW_UNIFORM_SLOT(light_diffuse), MAX_LIGHTS, "Light{}Diffuse");
+        each(SFPEW_UNIFORM_SLOT(light_specular), MAX_LIGHTS, "Light{}Specular");
+        each(SFPEW_UNIFORM_SLOT(light_position), MAX_LIGHTS, "Light{}Position");
+        each(SFPEW_UNIFORM_SLOT(light_attenuation), MAX_LIGHTS, "Light{}Attenuation");
+        each(SFPEW_UNIFORM_SLOT(light_spot_direction), MAX_LIGHTS, "Light{}SpotDirection");
+        each(SFPEW_UNIFORM_SLOT(light_spot_params), MAX_LIGHTS, "Light{}SpotParams");
+        each(SFPEW_UNIFORM_SLOT(sampler), MAX_TEX, "Sampler{}");
+        each(SFPEW_UNIFORM_SLOT(texture_matrix), MAX_TEX, "TexMat{}");
+        each(SFPEW_UNIFORM_SLOT(texture_env_color), MAX_TEX, "TexEnvColor{}");
+        each(SFPEW_UNIFORM_SLOT(lod_bias), MAX_TEX, "LodBias{}");
+        each(SFPEW_UNIFORM_SLOT(texgen_obj_planes), MAX_TEX, "TexGen{}ObjPlanes");
+        each(SFPEW_UNIFORM_SLOT(texgen_eye_planes), MAX_TEX, "TexGen{}EyePlanes");
+#undef SFPEW_UNIFORM_SLOT
+        return slots;
+    }();
+    return table;
+}
+} // namespace
+
 void program_uniform_locations_t::initialize(GLuint program) {
     if (initialized || program == 0) return;
     initialized = true;
+    SFPEW_PERF_TIME(program_uniform_init);
 
-    const auto location = [program](const std::string& name) {
-        return g_glFuncs.glGetUniformLocation(program, name.c_str());
+    // Ask the program what it actually declares, then look up only those.
+    // Probing every name the generator could ever emit cost ~190 location
+    // queries per new program for the dozen or so a typical one keeps.
+    auto* const base = reinterpret_cast<unsigned char*>(this);
+    const auto slot = [base](size_t offset) -> GLint& {
+        return *reinterpret_cast<GLint*>(base + offset);
     };
+    const auto& slots = uniformSlots();
+    for (const auto& entry : slots) slot(entry.second) = -1;
 
-    model_view = location("ModelViewMat");
-    model_view_projection = location("ModelViewProjMat");
-    normal = location("NormalMat");
-    light_model_ambient = location("LightModelAmbient");
-    front_material_ambient = location("FrontMaterialAmbient");
-    front_material_diffuse = location("FrontMaterialDiffuse");
-    front_material_emission = location("FrontMaterialEmission");
-    front_material_specular = location("FrontMaterialSpecular");
-    front_material_shininess = location("FrontMaterialShininess");
-    back_material_ambient = location("BackMaterialAmbient");
-    back_material_diffuse = location("BackMaterialDiffuse");
-    back_material_emission = location("BackMaterialEmission");
-    back_material_specular = location("BackMaterialSpecular");
-    back_material_shininess = location("BackMaterialShininess");
-    fog_color = location("FogColor");
-    fog_density = location("FogDensity");
-    fog_start = location("FogStart");
-    fog_end = location("FogEnd");
-    alpha_ref = location("alpharef");
-    alpha_func = location("alphafunc");
-    point_size = location("PointSize");
-    point_size_min = location("PointSizeMin");
-    point_size_max = location("PointSizeMax");
-    point_distance_attenuation = location("PointDistanceAttenuation");
-    point_fade_threshold = location("PointFadeThreshold");
-    is_point_primitive = location("IsPointPrimitive");
-    point_sprite_lower_left_origin = location("PointSpriteLowerLeftOrigin");
-    for (int i = 0; i < 6; ++i) clip_planes[i] = location(std::format("ClipPlane{}", i));
-    polygon_stipple_rows = location("PolygonStipple");
-
-    for (int i = 0; i < MAX_LIGHTS; ++i) {
-        light_ambient[i] = location(std::format("Light{}Ambient", i));
-        light_diffuse[i] = location(std::format("Light{}Diffuse", i));
-        light_specular[i] = location(std::format("Light{}Specular", i));
-        light_position[i] = location(std::format("Light{}Position", i));
-        light_attenuation[i] = location(std::format("Light{}Attenuation", i));
-        light_spot_direction[i] = location(std::format("Light{}SpotDirection", i));
-        light_spot_params[i] = location(std::format("Light{}SpotParams", i));
-    }
-    for (int i = 0; i < MAX_TEX; ++i) {
-        sampler[i] = location(std::format("Sampler{}", i));
-        texture_matrix[i] = location(std::format("TexMat{}", i));
-        texture_env_color[i] = location(std::format("TexEnvColor{}", i));
-        lod_bias[i] = location(std::format("LodBias{}", i));
-        texgen_obj_planes[i] = location(std::format("TexGen{}ObjPlanes", i));
-        texgen_eye_planes[i] = location(std::format("TexGen{}EyePlanes", i));
+    if (g_glFuncs.glGetActiveUniform == nullptr) return;
+    GLint count = 0, max_length = 0;
+    g_glFuncs.glGetProgramiv(program, GL_ACTIVE_UNIFORMS, &count);
+    g_glFuncs.glGetProgramiv(program, GL_ACTIVE_UNIFORM_MAX_LENGTH, &max_length);
+    if (count <= 0 || max_length <= 0) return;
+    std::string name(static_cast<size_t>(max_length), '\0');
+    for (GLint i = 0; i < count; ++i) {
+        GLsizei length = 0;
+        GLint size = 0;
+        GLenum type = 0;
+        g_glFuncs.glGetActiveUniform(program, static_cast<GLuint>(i), max_length, &length, &size,
+                                     &type, name.data());
+        // An array reports its first element; its location is the array's.
+        std::string uniform(name.data(), static_cast<size_t>(std::max<GLsizei>(length, 0)));
+        if (uniform.ends_with("[0]")) uniform.resize(uniform.size() - 3);
+        const auto it = slots.find(uniform);
+        if (it == slots.end()) continue;
+        slot(it->second) = g_glFuncs.glGetUniformLocation(program, uniform.c_str());
     }
 }
 
@@ -217,7 +265,7 @@ void glstate_t::send_uniforms(program_t& program) {
             values.texture_env_color[i] = env_color;
         }
 
-        const auto lod_bias = fpe_uniform.texture_env[i].lod_bias;
+        const GLfloat lod_bias = effective_lod_bias(i);
         if (differs(lod_bias, values.lod_bias[i])) {
             if (locations.lod_bias[i] >= 0) g_glFuncs.glUniform1f(locations.lod_bias[i], lod_bias);
             values.lod_bias[i] = lod_bias;
@@ -345,7 +393,40 @@ void glstate_t::send_uniforms(program_t& program) {
     values.initialized = true;
 }
 
+GLfloat glstate_t::effective_lod_bias(int unit) const {
+    GLfloat lod_bias = fpe_uniform.texture_env[unit].lod_bias;
+    if (!texture_lod_bias.empty()) {
+        // The bound texture's own bias, where the wrapper keeps it
+        // (texture_lod_bias, GLES backends): GL samples with the sum.
+        GLenum target = GL_NONE;
+        switch (active_texture_target(fpe_state, unit)) {
+        case texture_target_kind_t::tex2d: target = GL_TEXTURE_2D; break;
+        case texture_target_kind_t::tex3d: target = GL_TEXTURE_3D; break;
+        case texture_target_kind_t::cube: target = GL_TEXTURE_CUBE_MAP; break;
+        case texture_target_kind_t::none: break;
+        }
+        if (target != GL_NONE) {
+            const auto it = texture_lod_bias.find(sfpewLogicalTextureBindingForUnit(GL_TEXTURE0 + unit, target));
+            if (it != texture_lod_bias.end()) lod_bias += it->second;
+        }
+    }
+    return lod_bias;
+}
+
+void glstate_t::resync_texture_lod_bias() {
+    for (int i = 0; i < MAX_TEX; ++i) {
+        fpe_state.fpe_bools.texture_lod_biased[i] =
+            active_texture_target(fpe_state, i) != texture_target_kind_t::none && effective_lod_bias(i) != 0.0f;
+    }
+}
+
 void glstate_t::resync_texture_shadow_sample() {
+    // No texture has a compare mode set - the common case, and every draw
+    // asks - so no unit samples as a shadow and no binding needs looking up.
+    if (texture_compare_mode.empty()) {
+        for (int i = 0; i < MAX_TEX; ++i) fpe_state.fpe_bools.texture_shadow_sample[i] = false;
+        return;
+    }
     for (int i = 0; i < MAX_TEX; ++i) {
         bool shadow = false;
         // Cube/3D units are out of scope for this codegen (fpe_shadergen.cpp
@@ -365,12 +446,12 @@ void glstate_t::resync_texture_shadow_sample() {
     }
 }
 
-program_key_t glstate_t::program_hash() {
+program_key_t glstate_t::program_hash(const vertex_pointer_array_t& va) {
     // This executes for every fixed-function draw. The caller has already
     // normalized the vertex array, so avoid two heap allocations and a second
     // normalization just to build the shader-program key.
     resync_texture_shadow_sample();
-    const auto& va = fpe_state.normalized_vpa;
+    resync_texture_lod_bias();
     const auto& sizes = fpe_state.fpe_draw.current_data.sizes;
 
     // Canonical parameter values: a parameter the generator does not read under
@@ -383,6 +464,9 @@ program_key_t glstate_t::program_hash() {
     const GLenum canon_fog_mode = bools_now.fog_enable ? fpe_state.fog_mode : 0;
     const GLint canon_fog_index = bools_now.fog_enable ? fpe_state.fog_index : 0;
     const GLenum canon_fog_coord_src = bools_now.fog_enable ? fpe_state.fog_coord_src : 0;
+    // The distance mode only shapes a fog computed from the fragment depth.
+    const GLenum canon_fog_distance_mode =
+        bools_now.fog_enable && fpe_state.fog_coord_src != GL_FOG_COORD ? fpe_state.fog_distance_mode : 0;
     const GLenum canon_lm_color_ctrl =
         bools_now.lighting_enable ? fpe_state.light_model_color_ctrl : 0;
     const bool canon_lm_local_viewer =
@@ -393,13 +477,18 @@ program_key_t glstate_t::program_hash() {
     const GLenum canon_cm_mode =
         bools_now.color_material_enable ? fpe_state.color_material_mode : 0;
 
-    for (int way = 0; way < kProgramHashCacheWays; ++way) {
+    // The way that answered last goes first: a renderer drawing many
+    // objects in one state hits it again, and checking the others first
+    // costs a partial comparison each.
+    for (int probe = 0; probe < kProgramHashCacheWays; ++probe) {
+    const int way = (program_hash_cache_mru + probe) % kProgramHashCacheWays;
     const auto& cache = program_hash_cache[way];
     bool matches = cache.valid && cache.enabled_pointers == va.enabled_pointers &&
                    cache.client_active_texture == fpe_state.client_active_texture &&
                    cache.fog_mode == canon_fog_mode &&
                    cache.fog_index == canon_fog_index &&
                    cache.fog_coord_src == canon_fog_coord_src &&
+                   cache.fog_distance_mode == canon_fog_distance_mode &&
                    cache.shade_model == fpe_state.shade_model &&
                    cache.point_attenuation_active == fpe_state.point_attenuation_active &&
                    cache.light_model_color_ctrl == canon_lm_color_ctrl &&
@@ -408,13 +497,12 @@ program_key_t glstate_t::program_hash() {
                    cache.color_material_face == canon_cm_face &&
                    cache.color_material_mode == canon_cm_mode;
 
+    // Every slot's constant size takes part, enabled or not: one block
+    // compare instead of one per slot.
+    if (matches) matches = std::memcmp(&cache.constant_sizes, &sizes, sizeof(sizes)) == 0;
     if (matches) {
         for (int i = 0; i < VERTEX_POINTER_COUNT; ++i) {
             const bool enabled = ((va.enabled_pointers >> i) & 1u) != 0;
-            if (cache.constant_sizes.data[i] != sizes.data[i]) {
-                matches = false;
-                break;
-            }
             if (!enabled && sizes.data[i] <= 0) continue;
 
             const auto& attribute = va.attributes[i];
@@ -430,26 +518,25 @@ program_key_t glstate_t::program_hash() {
     }
 
     const auto& bools = fpe_state.fpe_bools;
-    // One block compare against the SAME canonical enable block the hash
-    // digests, so the fast path cannot disagree with the hash about which
+    // One block compare against the SAME enable block the hash digests, so the fast path cannot disagree with the hash about which
     // enables matter. The field-by-field version this replaces silently
     // omitted texture_gen_enable, the clip planes and the stipples: a
     // sphere-map texgen toggling with the view (an enchantment glint
     // entering the frame) then HIT the cache and drew the whole
     // fixed-function chain with the previous program - lighting broken
     // from some camera angles and fine from others.
-    fixed_function_bool_t canon_bools_now = bools;
-    // Alpha test is a uniform, not a program input (see the hash below).
-    canon_bools_now.alpha_test_enable = false;
     if (matches) {
-        matches = std::memcmp(&cache.bools, &canon_bools_now, sizeof(canon_bools_now)) == 0;
+        matches = std::memcmp(&cache.bools, &bools, sizeof(bools)) == 0;
+    }
+    // Every unit's env mode is in the key (the hash digests the whole
+    // array), so all of them compare - as one block.
+    if (matches) {
+        static_assert(sizeof(cache.texture_env_mode) == sizeof(fpe_state.texture_env_mode));
+        matches = std::memcmp(cache.texture_env_mode, fpe_state.texture_env_mode,
+                              sizeof(cache.texture_env_mode)) == 0;
     }
     if (matches) {
         for (int i = 0; i < MAX_TEX; ++i) {
-            if (cache.texture_env_mode[i] != fpe_state.texture_env_mode[i]) {
-                matches = false;
-                break;
-            }
             // defects-plan.md 1.7: a 3D or cube unit can also run GL_COMBINE,
             // so it must not skip the staleness check below.
             if (active_texture_target(fpe_state, i) == texture_target_kind_t::none) continue;
@@ -470,9 +557,14 @@ program_key_t glstate_t::program_hash() {
             }
         }
     }
-    if (matches) return cache.hash;
+    if (matches) {
+        SFPEW_PERF_COUNT(program_key_fast);
+        program_hash_cache_mru = way;
+        return cache.hash;
+    }
     }
 
+    SFPEW_PERF_COUNT(program_key_hashed);
     // Two independent hash passes form the 128-bit key.
     struct dual_hash_t {
         XXHash64 lo{glstate_t::s_hash_seed};
@@ -517,6 +609,7 @@ program_key_t glstate_t::program_hash() {
     hash.add(&canon_fog_mode, sizeof(canon_fog_mode));
     hash.add(&canon_fog_index, sizeof(canon_fog_index));
     hash.add(&canon_fog_coord_src, sizeof(canon_fog_coord_src));
+    hash.add(&canon_fog_distance_mode, sizeof(canon_fog_distance_mode));
     hash.add(&fpe_state.shade_model, sizeof(fpe_state.shade_model));
     hash.add(&fpe_state.point_attenuation_active, sizeof(fpe_state.point_attenuation_active));
     hash.add(&canon_lm_color_ctrl, sizeof(canon_lm_color_ctrl));
@@ -525,11 +618,14 @@ program_key_t glstate_t::program_hash() {
     hash.add(&canon_cm_face, sizeof(canon_cm_face));
     hash.add(&canon_cm_mode, sizeof(canon_cm_mode));
 
-    // alpha_test_enable is uniform-driven (see send_uniforms); hash a
-    // canonical copy with it cleared so toggling it cannot mint a program.
-    auto canon_bools = fpe_state.fpe_bools;
-    canon_bools.alpha_test_enable = false;
-    hash.add(&canon_bools, sizeof(canon_bools));
+    // GL_ALPHA_TEST is a program input, the comparison is not: the function
+    // and reference stay uniforms (send_uniforms), so glAlphaFunc never
+    // mints a program, but only a program drawn with the test enabled
+    // carries its discard. A discard anywhere in a fragment shader costs
+    // early depth/stencil testing on tilers - Mali drops early-ZS and
+    // forward pixel kill for the whole draw - so opaque geometry drawn
+    // with the test off must not pay for it.
+    hash.add(&fpe_state.fpe_bools, sizeof(fpe_state.fpe_bools));
 
     hash.add(&fpe_state.texture_env_mode, sizeof(fpe_state.texture_env_mode));
     hash.add(&fpe_state.texture_gen_mode, sizeof(fpe_state.texture_gen_mode));
@@ -550,6 +646,7 @@ program_key_t glstate_t::program_hash() {
     }
 
     auto& cache = program_hash_cache[program_hash_cache_next];
+    program_hash_cache_mru = program_hash_cache_next;
     program_hash_cache_next = (program_hash_cache_next + 1) % kProgramHashCacheWays;
     cache.valid = true;
     cache.enabled_pointers = va.enabled_pointers;
@@ -565,6 +662,7 @@ program_key_t glstate_t::program_hash() {
     cache.fog_mode = canon_fog_mode;
     cache.fog_index = canon_fog_index;
     cache.fog_coord_src = canon_fog_coord_src;
+    cache.fog_distance_mode = canon_fog_distance_mode;
     cache.shade_model = fpe_state.shade_model;
     cache.point_attenuation_active = fpe_state.point_attenuation_active;
     cache.light_model_color_ctrl = canon_lm_color_ctrl;
@@ -572,7 +670,7 @@ program_key_t glstate_t::program_hash() {
     cache.light_model_two_side = canon_lm_two_side;
     cache.color_material_face = canon_cm_face;
     cache.color_material_mode = canon_cm_mode;
-    cache.bools = canon_bools; // the same canonical block the hash above digested
+    cache.bools = fpe_state.fpe_bools; // the same block the hash above digested
     for (int i = 0; i < MAX_TEX; ++i) {
         cache.texture_env_mode[i] = fpe_state.texture_env_mode[i];
         cache.combiners[i] = sfpewCombinerSignature(fpe_uniform.texture_env[i]);
@@ -583,15 +681,27 @@ program_key_t glstate_t::program_hash() {
     return cache.hash;
 }
 
-program_t& glstate_t::get_or_generate_program(const program_key_t& key) {
+program_t& glstate_t::get_or_generate_program(const program_key_t& key,
+                                              const vertex_pointer_array_t* layout) {
     // LOG()
     if (last_program != nullptr && last_program_key == key) return *last_program;
 
     auto it = fpe_programs.find(key);
     if (it == fpe_programs.end()) {
         // LOG_D("Generating new shader: 0x%x", key)
-        fpe_shader_generator gen(fpe_state);
-        program_t program = gen.generate_program();
+        // The generator reads the layout from the state it is given; lend it
+        // the caller's for the length of the generation (a miss, so rare).
+        vertex_pointer_array_t displaced;
+        if (layout != nullptr) {
+            displaced = fpe_state.normalized_vpa;
+            fpe_state.normalized_vpa = *layout;
+        }
+        program_t program = [&] {
+            SFPEW_PERF_TIME(program_generate);
+            fpe_shader_generator gen(fpe_state);
+            return gen.generate_program();
+        }();
+        if (layout != nullptr) fpe_state.normalized_vpa = displaced;
         const int generated = program.get_program();
         if (generated > 0) internal_programs.insert(generated);
         it = fpe_programs.emplace(key, std::move(program)).first;
@@ -629,8 +739,25 @@ GLint backendAttribSize(const vertexattribute_t& attribute) {
 }
 } // namespace
 
+void glstate_t::send_current_attrib(GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
+    const GLfloat value[4] = {x, y, z, w};
+    if (index >= kTrackedCurrentAttribs) {
+        g_glFuncs.glVertexAttrib4fv(index, value);
+        return;
+    }
+    auto& known = backend_current_attribs[index];
+    if (known.known && std::memcmp(known.value, value, sizeof value) == 0) {
+        SFPEW_PERF_COUNT(redundant_current_attrib);
+        return;
+    }
+    g_glFuncs.glVertexAttrib4fv(index, value);
+    known.known = true;
+    std::memcpy(known.value, value, sizeof value);
+}
+
 bool glstate_t::send_vertex_attributes(const vertex_pointer_array_t& va, GLuint array_buffer,
-                                       GLintptr binding_offset) {
+                                       GLintptr binding_offset, GLsizei binding_stride) {
+    const GLsizei stride = binding_stride >= 0 ? binding_stride : va.stride;
     // LOG()
 
     //    auto& va = fpe_state.vertexpointer_array;
@@ -645,7 +772,7 @@ bool glstate_t::send_vertex_attributes(const vertex_pointer_array_t& va, GLuint 
 
     bool use_separate_binding = g_glFuncs.glBindVertexBuffer != nullptr &&
                                 g_glFuncs.glVertexAttribFormat != nullptr &&
-                                g_glFuncs.glVertexAttribBinding != nullptr && va.stride > 0;
+                                g_glFuncs.glVertexAttribBinding != nullptr && stride > 0;
     if (use_separate_binding) {
         for (int i = 0; i < VERTEX_POINTER_COUNT; ++i) {
             if (((va.enabled_pointers >> i) & 1u) == 0) continue;
@@ -661,12 +788,12 @@ bool glstate_t::send_vertex_attributes(const vertex_pointer_array_t& va, GLuint 
 
     if (use_separate_binding) {
         if (!fpe_vertex_binding_valid || fpe_vertex_binding_buffer != array_buffer ||
-            fpe_vertex_binding_offset != binding_offset || fpe_vertex_binding_stride != va.stride) {
-            g_glFuncs.glBindVertexBuffer(0, array_buffer, binding_offset, va.stride);
+            fpe_vertex_binding_offset != binding_offset || fpe_vertex_binding_stride != stride) {
+            g_glFuncs.glBindVertexBuffer(0, array_buffer, binding_offset, stride);
             fpe_vertex_binding_valid = true;
             fpe_vertex_binding_buffer = array_buffer;
             fpe_vertex_binding_offset = binding_offset;
-            fpe_vertex_binding_stride = va.stride;
+            fpe_vertex_binding_stride = stride;
         }
     } else {
         // Legacy glVertexAttribPointer assigns its own binding state, including
@@ -686,8 +813,13 @@ bool glstate_t::send_vertex_attributes(const vertex_pointer_array_t& va, GLuint 
     // so every texcoord fetched the following vertex's position.
     uint64_t claimed_indices = 0;
 
+    const auto& constant_sizes = fpe_state.fpe_draw.current_data.sizes;
     for (int i = 0; i < VERTEX_POINTER_COUNT; ++i) {
         bool enabled = ((va.enabled_pointers >> i) & 1);
+        // A disabled slot with no current value to send and no attribute
+        // index of its own has nothing below to do: most of the 23, on a
+        // typical draw.
+        if (!enabled && constant_sizes.data[i] <= 0 && va.cidx(i) == ~0u) continue;
 
         auto& vp = va.attributes[i];
         if (enabled) {
@@ -735,6 +867,7 @@ bool glstate_t::send_vertex_attributes(const vertex_pointer_array_t& va, GLuint 
                 cached.enable_known = true;
                 cached.enabled = true;
             }
+            if (index < 64u) forget_current_attribs(1ull << index);
 
             // LOG_D("attrib #%d, cidx #%u: type = %s, size = %d, stride = %d, usage = %s, ptr = %p", i, va.cidx(i),
             //      glEnumToString(vp.type), vp.size, vp.stride, glEnumToString(vp.usage), vp.pointer)
@@ -747,7 +880,7 @@ bool glstate_t::send_vertex_attributes(const vertex_pointer_array_t& va, GLuint 
                     // i,
                     //      va.cidx(i), glEnumToString(vp.type), glEnumToString(vp.usage), v[0], v[1], v[2], v[3])
 
-                    g_glFuncs.glVertexAttrib4fv(va.cidx(i), glm::value_ptr(v));
+                    send_current_attrib(va.cidx(i), v[0], v[1], v[2], v[3]);
                 }
                 break;
             case GL_NORMAL_ARRAY:
@@ -756,7 +889,7 @@ bool glstate_t::send_vertex_attributes(const vertex_pointer_array_t& va, GLuint 
                     // LOG_D("attrib #%d, cidx #%u: type = %s, usage = %s, value = (%.2f, %.2f, %.2f) (disabled)", i,
                     //      va.cidx(i), glEnumToString(vp.type), glEnumToString(vp.usage), v[0], v[1], v[2])
 
-                    g_glFuncs.glVertexAttrib3fv(va.cidx(i), glm::value_ptr(v));
+                    send_current_attrib(va.cidx(i), v[0], v[1], v[2], 1.0f);
                 }
                 break;
             default:
@@ -768,7 +901,7 @@ bool glstate_t::send_vertex_attributes(const vertex_pointer_array_t& va, GLuint 
                     const int textureUnit = i - 7;
                     if (fpe_state.fpe_draw.current_data.sizes.texcoord_size[textureUnit] > 0) {
                         const auto& v = fpe_state.fpe_draw.current_data.texcoord[textureUnit];
-                        g_glFuncs.glVertexAttrib4fv(va.cidx(i), glm::value_ptr(v));
+                        send_current_attrib(va.cidx(i), v[0], v[1], v[2], v[3]);
                     }
                 }
                 break;

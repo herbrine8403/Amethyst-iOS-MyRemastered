@@ -13,6 +13,8 @@
 //    internalformats; ES 3.0 requires sized ones.
 //  - glFramebufferTexture1D/3D: 1D textures live as 2D height-1 in this
 //    wrapper; 3D attachment maps onto glFramebufferTextureLayer.
+//  - every texture attachment, and the attachment's object-name query:
+//    texture names are translated at the app boundary (texture_names.cpp).
 //  - glMapBuffer/glGetBufferSubData: ES 3.0 only has glMapBufferRange.
 
 #include "GL/gl.h"
@@ -75,14 +77,54 @@ void glFramebufferTexture1D(GLenum target, GLenum attachment, GLenum textarget, 
     if (!sfpewEnsureBackend() || g_glFuncs.glFramebufferTexture2D == nullptr) return;
     // 1D textures are stored as 2D height-1 textures by glTexImage1D.
     (void)textarget;
-    g_glFuncs.glFramebufferTexture2D(target, attachment, GL_TEXTURE_2D, texture, level);
+    g_glFuncs.glFramebufferTexture2D(target, attachment, GL_TEXTURE_2D, sfpewBackendTextureName(texture),
+                                     level);
 }
 
 void glFramebufferTexture3D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture,
                             GLint level, GLint zoffset) {
     if (!sfpewEnsureBackend() || g_glFuncs.glFramebufferTextureLayer == nullptr) return;
     (void)textarget;
-    g_glFuncs.glFramebufferTextureLayer(target, attachment, texture, level, zoffset);
+    g_glFuncs.glFramebufferTextureLayer(target, attachment, sfpewBackendTextureName(texture), level,
+                                        zoffset);
+}
+
+// The remaining texture attachments are wrapped only for the name: an app
+// attaches the name it bound, which on a backend that refuses non-generated
+// names may stand for another backend texture (texture_names.cpp).
+void glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture,
+                            GLint level) {
+    if (!sfpewEnsureBackend() || g_glFuncs.glFramebufferTexture2D == nullptr) return;
+    g_glFuncs.glFramebufferTexture2D(target, attachment, textarget, sfpewBackendTextureName(texture),
+                                     level);
+}
+
+void glFramebufferTextureLayer(GLenum target, GLenum attachment, GLuint texture, GLint level,
+                               GLint layer) {
+    if (!sfpewEnsureBackend() || g_glFuncs.glFramebufferTextureLayer == nullptr) return;
+    g_glFuncs.glFramebufferTextureLayer(target, attachment, sfpewBackendTextureName(texture), level,
+                                        layer);
+}
+
+void glFramebufferTexture(GLenum target, GLenum attachment, GLuint texture, GLint level) {
+    if (!sfpewEnsureBackend() || g_glFuncs.glFramebufferTexture == nullptr) return;
+    g_glFuncs.glFramebufferTexture(target, attachment, sfpewBackendTextureName(texture), level);
+}
+
+// And the way back: a texture attachment reports its object by the app's name.
+void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLenum pname,
+                                           GLint* params) {
+    if (!sfpewEnsureBackend() || g_glFuncs.glGetFramebufferAttachmentParameteriv == nullptr) return;
+    g_glFuncs.glGetFramebufferAttachmentParameteriv(target, attachment, pname, params);
+    if (pname != 0x8CD1 /* GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME */ || params == nullptr ||
+        !sfpewTextureNamesTranslated()) {
+        return;
+    }
+    GLint type = GL_NONE;
+    g_glFuncs.glGetFramebufferAttachmentParameteriv(target, attachment,
+                                                    0x8CD0 /* GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE */,
+                                                    &type);
+    if (type == GL_TEXTURE) *params = static_cast<GLint>(sfpewAppTextureName(static_cast<GLuint>(*params)));
 }
 
 // Both of these act through the CURRENTLY BOUND buffer, so they owe the entry
