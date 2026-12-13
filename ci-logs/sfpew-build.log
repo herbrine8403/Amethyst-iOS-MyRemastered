@@ -1,22 +1,22 @@
 -- SPIRV-Cross: Finding Git version for SPIRV-Cross.
--- SPIRV-Cross: Git hash: 98a86086+
--- Configuring done (0.2s)
+-- SPIRV-Cross: Git hash: c0a94c17+
+-- Configuring done (0.3s)
 -- Generating done (0.2s)
 -- Build files have been written to: /Users/runner/work/Amethyst-iOS-MyRemastered/Amethyst-iOS-MyRemastered/Natives/build/sfpew
 gmake[2]: Entering directory '/Users/runner/work/Amethyst-iOS-MyRemastered/Amethyst-iOS-MyRemastered/Natives/build/sfpew'
 gmake[2]: warning: -j3 forced in submake: resetting jobserver mode.
 [  2%] Built target SPIRV
-[  5%] Built target glslang-default-resource-limits
-[ 10%] Built target spirv-cross-core
+[  7%] Built target spirv-cross-core
+[ 10%] Built target glslang-default-resource-limits
 [ 12%] Built target spirv-cross-glsl
-[ 15%] Building CXX object glslang/glslang/CMakeFiles/glslang.dir/MachineIndependent/PoolAlloc.cpp.o
-[ 15%] Building CXX object glslang/glslang/CMakeFiles/glslang.dir/MachineIndependent/ParseHelper.cpp.o
+[ 13%] Building CXX object glslang/glslang/CMakeFiles/glslang.dir/MachineIndependent/ParseHelper.cpp.o
 [ 16%] Building CXX object glslang/glslang/CMakeFiles/glslang.dir/Users/runner/work/Amethyst-iOS-MyRemastered/Amethyst-iOS-MyRemastered/Natives/external/MobileGlues/src/main/cpp/3rdparty/glslang/SPIRV/GlslangToSpv.cpp.o
+[ 16%] Building CXX object glslang/glslang/CMakeFiles/glslang.dir/MachineIndependent/PoolAlloc.cpp.o
 [ 17%] Linking CXX static library libglslang.a
 [ 56%] Built target glslang
-[ 58%] Building CXX object CMakeFiles/SimpleFPEWrapper.dir/SimpleFPEWrapper/init.cpp.o
-[ 59%] Building CXX object CMakeFiles/SimpleFPEWrapper.dir/SimpleFPEWrapper/multidraw.cpp.o
-[ 60%] Building CXX object CMakeFiles/SimpleFPEWrapper.dir/SimpleFPEWrapper/getter_version_strings.cpp.o
+[ 58%] Building CXX object CMakeFiles/SimpleFPEWrapper.dir/SimpleFPEWrapper/getter_version_strings.cpp.o
+[ 59%] Building CXX object CMakeFiles/SimpleFPEWrapper.dir/SimpleFPEWrapper/init.cpp.o
+[ 60%] Building CXX object CMakeFiles/SimpleFPEWrapper.dir/SimpleFPEWrapper/multidraw.cpp.o
 [ 61%] Building CXX object CMakeFiles/SimpleFPEWrapper.dir/SimpleFPEWrapper/fbo.cpp.o
 [ 62%] Building CXX object CMakeFiles/SimpleFPEWrapper.dir/SimpleFPEWrapper/texture_binding.cpp.o
 [ 63%] Building CXX object CMakeFiles/SimpleFPEWrapper.dir/SimpleFPEWrapper/texture_names.cpp.o
@@ -364,7 +364,6 @@ In file included from /Applications/Xcode_26.3.app/Contents/Developer/Platforms/
       | ^
 9 errors generated.
 gmake[5]: *** [CMakeFiles/SimpleFPEWrapper.dir/build.make:625: CMakeFiles/SimpleFPEWrapper.dir/SimpleFPEWrapper/fpe/glstate.cpp.o] Error 1
-gmake[5]: *** Waiting for unfinished jobs....
 gmake[4]: *** [CMakeFiles/Makefile2:210: CMakeFiles/SimpleFPEWrapper.dir/all] Error 2
 gmake[3]: *** [CMakeFiles/Makefile2:217: CMakeFiles/SimpleFPEWrapper.dir/rule] Error 2
 gmake[2]: *** [Makefile:169: SimpleFPEWrapper] Error 2
