@@ -1,5 +1,8 @@
 #import <Foundation/Foundation.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
 #include <dlfcn.h>
 
 #define GL_GLEXT_PROTOTYPES
@@ -8,6 +11,30 @@
 #include "GL/glext.h"
 //#include "GLES3/gl32.h"
 #include "string_utils.h"
+
+// ★ [DEPTH-SIZED] ES3/ANGLE 要求深度附件使用 sized 内部格式。桌面 GL 调用方
+//   传非 sized 的 GL_DEPTH_COMPONENT / GL_DEPTH_STENCIL 时，ANGLE(Metal) 直接
+//   报 1282 "Invalid combination of format, type and internalFormat"，深度附件
+//   永远不完整 ⇒ MC 死于 GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT。
+//   vendored 头对这些常量覆盖不全，全部 #ifndef 本地补齐。
+#ifndef GL_DEPTH_COMPONENT
+#define GL_DEPTH_COMPONENT 0x1902
+#endif
+#ifndef GL_DEPTH_COMPONENT16
+#define GL_DEPTH_COMPONENT16 0x81A5
+#endif
+#ifndef GL_DEPTH_COMPONENT24
+#define GL_DEPTH_COMPONENT24 0x81A6
+#endif
+#ifndef GL_DEPTH_COMPONENT32F
+#define GL_DEPTH_COMPONENT32F 0x8CAC
+#endif
+#ifndef GL_DEPTH24_STENCIL8
+#define GL_DEPTH24_STENCIL8 0x88F0
+#endif
+#ifndef GL_DEPTH_STENCIL
+#define GL_DEPTH_STENCIL 0x84F1
+#endif
 
 #define LOOKUP_FUNC(func) \
     if (!gles_##func) { \
@@ -54,8 +81,43 @@ void(*gles_glTexImage2D)(GLenum target, GLint level, GLint internalformat, GLsiz
 void(*gles_glTexSubImage2D)(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid *data);
 void(*gles_glTexParameterfv)(GLenum target, GLenum pname, const GLfloat *params);
 
+// ★ [DEPTH-CLEAR] ANGLE(Metal) 的 glClear(GL_DEPTH_BUFFER_BIT) 在部分帧缓冲上
+//   会静默失效，深度残留上一帧 ⇒ 地形片元深度测试错误失败，方块成片"透明/
+//   透视"（x-ray）。修法与 MobileGlues 的 angle_depth_clear_fix Mode2 同源：
+//   清除值为 1.0 时先用 glClearBufferfv 显式写深度，再走原 glClear。
+//   关闭开关：AME_TINYGL4_DEPTH_CLEAR_FIX=0。
+static float ame215_clear_depth = 1.0f;
+static int ame215_depth_fix_state = -1;
+
 void glClearDepth(GLdouble depth) {
+    ame215_clear_depth = (float)depth;
     glClearDepthf(depth);
+}
+
+void(*gles_glClear)(GLbitfield mask);
+void(*gles_glClearBufferfv)(GLenum buffer, GLint drawbuffer, const GLfloat *value);
+
+void glClear(GLbitfield mask) {
+    LOOKUP_FUNC(glClear)
+    if (mask & 0x00000100 /* GL_DEPTH_BUFFER_BIT */) {
+        if (ame215_depth_fix_state < 0) {
+            const char *env = getenv("AME_TINYGL4_DEPTH_CLEAR_FIX");
+            ame215_depth_fix_state = (env && !strcmp(env, "0")) ? 0 : 1;
+            if (ame215_depth_fix_state) {
+                printf("[tinygl4angle] [DEPTH-CLEAR] ANGLE-Metal depth-clear workaround armed (stale-depth x-ray fix; AME_TINYGL4_DEPTH_CLEAR_FIX=0 to disable)\n");
+            }
+        }
+        if (ame215_depth_fix_state == 1 && fabsf(ame215_clear_depth - 1.0f) <= 0.001f) {
+            LOOKUP_FUNC(glClearBufferfv)
+            if (gles_glClearBufferfv) {
+                const GLfloat d = ame215_clear_depth;
+                gles_glClearBufferfv(0x0180 /* GL_DEPTH */, 0, &d);
+            }
+        }
+    }
+    if (gles_glClear) {
+        gles_glClear(mask);
+    }
 }
 
 void glShaderSource(GLuint shader, GLsizei count, const GLchar * const *string, const GLint *length) {
@@ -195,6 +257,21 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei widt
 
     if (type == GL_UNSIGNED_INT_8_8_8_8_REV) {
         type = GL_UNSIGNED_BYTE;
+    }
+
+    // ★ [DEPTH-SIZED] 非 sized 深度内部格式 → ES3 sized 等价物（ANGLE 必须）。
+    //   按 type 语义映射：FLOAT→32F、UNSIGNED_INT→24、其余→16；
+    //   DEPTH_STENCIL 组合 → DEPTH24_STENCIL8。format 保持不变。
+    if (internalformat == GL_DEPTH_COMPONENT) {
+        if (type == GL_FLOAT) {
+            internalformat = GL_DEPTH_COMPONENT32F;
+        } else if (type == GL_UNSIGNED_INT) {
+            internalformat = GL_DEPTH_COMPONENT24;
+        } else {
+            internalformat = GL_DEPTH_COMPONENT16;
+        }
+    } else if (internalformat == GL_DEPTH_STENCIL) {
+        internalformat = GL_DEPTH24_STENCIL8;
     }
 
     if (isProxyTexture(target)) {

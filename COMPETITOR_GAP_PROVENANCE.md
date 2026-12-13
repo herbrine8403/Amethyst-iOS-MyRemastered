@@ -62,3 +62,25 @@ git -C tree510 revert <this-commit>     # 或 git checkout <prev> -- intentprobe
 | `JavaApp/libs/others/metallum_agent.jar` | 6852035 B | 539580 B（另有根目录 4106015 B 冗余副本） | 本树 agent 更大更新（多版本分支），不换 |
 | 根目录 `metallum_agent.jar` | 无 | 4106015 B | 对手的**陈旧冗余副本**；本树经 `JavaApp/libs/others/` 生效（JavaLauncher.m:1921），不抄 |
 | `Natives/resources/Frameworks/libopenal.dylib` | 无（**构建期生成**） | 4112728 B（= `libopenal_impl.dylib` 的字节副本） | 本树 Makefile 由 `libopenal_impl.dylib` 用 `-reexport_library` 生成同名垫片 ⇒ **非缺口**，不抄 |
+
+## 本轮：竞争对手 ISSUE 修复的「参考实现」（非逐字复制）
+
+来源：`Gsjsjzhznsz/Prisma-Minecraft-iOS-Launcher`（一代）issue #16/#17/#19/#20/#21/#24，
+其修复提交 `fc209d93e`（Task355）、`94659a2c8`（Task430）。两仓库同为 GPL-3.0 同源 fork，
+按许可参考其**问题定位与修复思路**，代码按本树结构重写，未整段复制。
+
+| 议题 | 本树落点 | 说明 |
+|---|---|---|
+| #19 内存扩展后启动失败 | `Natives/JavaLauncher.m`（VA 预检降级）/ `Natives/LauncherPreferences.m`（堆顶口径） | VA 预检失败不再 `return 1`：从目标值按 512MB 步进向下探测最大可 mmap 堆（≥1024MB）继续启动 + toast 明示实际值；堆顶口径由 `os_proc_available_memory - 1200` 改为 `available + phys_footprint(TASK_VM_INFO) - 1200`（不可得则回退旧口径） |
+| #17 prefer_vulkan × 非 MoltenVK 渲染器 error -1 | `Natives/JavaLauncher.m`（graphicsApi 应用点） | 仅 `libMoltenVK.dylib` 允许 `prefer_vulkan`；其余渲染器在启动出口钳回 `default` + toast/日志，profile 值不改写 |
+| #16 鼠标指针常驻 | `Natives/SurfaceViewController.m`（`prefersPointerLocked`） | 去掉 `isGrabbing \|\| virtualMouseEnabled` 条件：`GCMouse.mice.count > 0` 即锁定系统指针 |
+| #21 修饰键按钮 toggle 关不掉 | — | **不适用**：本树无「修饰键轻点锁存」逻辑（无 `AME176_IS_MOD_KEY` 等价实现），修饰键按钮就是普通 DOWN/UP |
+| #20 JIT 门禁双进入 | — | **不适用**：本树无共享 JIT 门禁对象；JIT 等待仅在 `launchJVM` 单点（另有 headless 安装流，由 `gJvmUsedInProcess` 互斥），超时中止由 `SurfaceViewController` 按 `launchResult` 清理遮罩 |
+| #24 OptiFine 崩溃（launchwrapper） | 已有 | `MinecraftResourceUtils optifineLaunchWrapperLibrariesWithOptiFineJarPath:librariesDir:` 已实现内嵌 `launchwrapper-of` 解包 + `net.minecraft:launchwrapper:1.12` 兜底 |
+
+另参考其 ANGLE 深度链修复（Task224 深度的 sized 内部格式 / Task215 深度清除），
+落在本树 `Natives/external/gl4es/tinygl4angle.c`：`glTexImage2D` 把非 sized 的
+`GL_DEPTH_COMPONENT`/`GL_DEPTH_STENCIL` 映射为 ES3 sized 等价物（否则 ANGLE 报 1282、
+深度附件不完整）；新增 `glClearDepth`/`glClear` 垫片，在清除值为 1.0 时先
+`glClearBufferfv(GL_DEPTH)` 显式写深度（修 ANGLE-Metal 深度清除失效导致的方块透明/透视），
+开关 `AME_TINYGL4_DEPTH_CLEAR_FIX=0`。

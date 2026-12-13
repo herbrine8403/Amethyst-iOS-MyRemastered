@@ -2460,7 +2460,14 @@ static btRawAXFunc btRawAXGet(void) {
 }
 
 - (BOOL)prefersPointerLocked {
-    return GCMouse.mice.count > 0 && (isGrabbing || virtualMouseEnabled);
+    // ★ [POINTER-LOCK] 议题 #16：硬件鼠标在场即锁定系统指针。
+    //   旧条件是 (isGrabbing || virtualMouseEnabled) —— 鼠标已连接但未抓取时
+    //   （主菜单/暂停/聊天等），iOS 系统指针点会一直悬浮在游戏画面上（iPhone +
+    //   蓝牙键鼠实锤）。改为"有 GCMouse 就锁定"：movedHandler 的相对增量照常经
+    //   ACTION_MOVE_MOTION 驱动游戏内光标/虚拟鼠标，菜单态同效（桌面同款语义）；
+    //   GCMouse 连接/断开处已有 setNeedsUpdateOfPrefersPointerLocked 重评估。
+    //   启动器界面本 VC 不在焦点链，指针在启动器里照常可见可用。
+    return GCMouse.mice.count > 0;
 }
 
 - (void)registerMouseCallbacks:(GCMouse *)mouse {

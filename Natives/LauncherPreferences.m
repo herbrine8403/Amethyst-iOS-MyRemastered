@@ -5,6 +5,8 @@
 #import "UIKit+hook.h"
 #import <CoreFoundation/CoreFoundation.h>
 #import <os/proc.h>
+#import <mach/mach.h>
+#import <mach/task_info.h>
 
 static PLPreferences* pref;
 
@@ -52,8 +54,28 @@ static int ame173_safeHeapCeilingMB(void) {
     uint64_t avail = os_proc_available_memory();
     if (avail > 0) {
         int availMB = (int)(avail >> 20);
-        ceilingMB = availMB - 1200;
-        NSLog(@"[Task173] safe heap ceiling: os_proc_available_memory=%dMB -> Xmx ceiling %dMB (native reserve 1200MB, no floor on authoritative path)", availMB, ceilingMB);
+        // ★ [MEM-VA] 议题 #19（参照同类修复）：口径从"瞬时可用"换成"进程上限"。
+        //   os_proc_available_memory() = jetsam 上限 − 当前 phys_footprint，会随
+        //   启动器自身足迹增长/系统压力持续缩水 —— 同一台设备冷启动读数高、跑一会
+        //   儿读数低，钳出来的堆顶跟着漂。上限 = available + 当前 phys_footprint
+        //   (TASK_VM_INFO) 才是稳定口径；increased-memory-limit 扩展权限的抬升
+        //   也会照实反映。task_info 失败时回退旧口径（宁可保守）。
+        int64_t footMB = -1;
+        task_vm_info_data_t vmInfo;
+        mach_msg_type_number_t vmCount = TASK_VM_INFO_COUNT;
+        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vmInfo, &vmCount) == KERN_SUCCESS) {
+            footMB = (int64_t)(vmInfo.phys_footprint >> 20);
+        }
+        if (footMB >= 0) {
+            int limitMB = availMB + (int)footMB;
+            ceilingMB = limitMB - 1200;
+            NSLog(@"[MEM-VA] safe heap ceiling: jetsam limit=%dMB (available=%dMB + phys_footprint=%lldMB) -> Xmx ceiling %dMB (native reserve 1200MB, no floor on authoritative path)",
+                  limitMB, availMB, footMB, ceilingMB);
+        } else {
+            ceilingMB = availMB - 1200;
+            NSLog(@"[MEM-VA] safe heap ceiling: os_proc_available_memory=%dMB -> Xmx ceiling %dMB (task_info unavailable, legacy transient reading; native reserve 1200MB)",
+                  availMB, ceilingMB);
+        }
     }
     if (ceilingMB <= 0) {
         int physMB = (int)(NSProcessInfo.processInfo.physicalMemory >> 20);

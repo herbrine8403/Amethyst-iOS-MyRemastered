@@ -36,6 +36,8 @@
 #import "LauncherPreferences.h"
 #import "PLLogOutputView.h"
 #import "PLProfiles.h"
+// ★ [MEM-VA] 议题 #19：VA 预检降级时用应用内 toast 明示"实际生效内存"（不打断启动）
+#import "NMToast.h"
 // ★ [LAUNCH-PROGRESS] 启动阶段上报(遮罩进度条/阶段文字/步骤骨架的数据源)
 #import "AmeLaunchProgress.h"
 
@@ -1667,6 +1669,22 @@ int launchJVM(NSString *accountId, id launchTarget, int width, int height, int m
         if (!graphicsApi || graphicsApi.length == 0) {
             graphicsApi = @"default";
         }
+        // ★ [VULKAN-EXCLUSIVE] 议题 #17：prefer_vulkan 只能配 MoltenVK 渲染器。
+        //   病历（Metallum/Mithril/MobileGL(DirectVulkan) + prefer_vulkan ⇒ 启动即 error -1）：
+        //   MC 26.2+ 的 Vulkan 路径由 MoltenVK 实例托管 Metal 设备，而上述渲染器
+        //   自身也是 Vulkan-on-Metal 翻译层 —— 两个实例抢同一个 CAMetalLayer，
+        //   初始化期直接失败。这里在启动出口把非法组合钳回 default（MC 走 GL 路径，
+        //   渲染器行为零变化），toast 明示 + 日志留痕；profile 里存的值不改写，
+        //   用户换回 MoltenVK 后原选择仍然生效。
+        if ([graphicsApi isEqualToString:@"prefer_vulkan"]
+            && ![renderer isEqualToString:@ RENDERER_NAME_VULKAN]) {
+            NSLog(@"[JavaLauncher] [VULKAN-EXCLUSIVE] graphicsApi=prefer_vulkan requires the %@ renderer (active=%@) -- clamped to default for this launch (dual Vulkan-on-Metal ownership = error -1, issue #17)",
+                  @ RENDERER_NAME_VULKAN, renderer);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [NMToast showMessage:@"Vulkan 图形 API 仅支持 MoltenVK 渲染器；当前渲染器同样会独占 Metal 设备（双占用会报 error -1），本次启动已回退默认图形 API。\nVulkan API requires the MoltenVK renderer; fell back to the default graphics API for this launch."];
+            });
+            graphicsApi = @"default";
+        }
         setenv("AMETHYST_GRAPHICS_API", graphicsApi.UTF8String, 1);
         NSLog(@"[JavaLauncher] GRAPHICS_API is set to %@\n", graphicsApi);
 
@@ -1761,13 +1779,36 @@ int launchJVM(NSString *accountId, id launchTarget, int width, int height, int m
     // ★ [LAUNCH-PROGRESS] 阶段4/8：运行环境(Java 已定位 + JAVA_HOME 已设 + 内存已定)
     AmeLaunchProgressSetStage(AmeLaunchStageRuntime);
     if (!validateVirtualMemorySpace(allocmem)) {
-        UIKit_returnToSplitView();
-        if (getEntitlementValue(@"com.apple.developer.kernel.increased-memory-limit")) {
-            showDialog(localize(@"Error", nil), @"Insufficient contiguous virtual memory space. Lower memory allocation and try again.");
-        } else {
-            showDialog(localize(@"Error", nil), @"Insufficient contiguous virtual memory space. Increased Memory Limit entitlement is missing, please add it via GetMoreRam app.");
+        // ★ [MEM-VA] 议题 #19：VA 预检失败不再硬拒启，按 512MB 步进向下探测
+        //   最大可预留堆（≥1024MB）后继续启动。
+        //   病历（Impactor/GetMoreRam 类内存扩展已开、分配 8000MB）：这类扩展只
+        //   抬升 jetsam 物理上限（increased-memory-limit），并不扩 VA 空间
+        //   （extended-virtual-addressing），>VA 档位的连续 mmap 必然失败 —— 旧
+        //   代码直接 return 1，用户看到"扩展已开启却启动不了/停在主页"，只能手动
+        //   逐档下调。这里自动取最大可行档并 toast 明示实际生效值（不写回偏好，
+        //   用户下次仍按原设置尝试）。
+        //   物理侧安全网不受影响：ame141 的堆顶钳制在本步之前已经执行过。
+        int vaProbeMB = allocmem;
+        int vaFeasibleMB = 0;
+        while (vaProbeMB >= 1024) {
+            if (validateVirtualMemorySpace(vaProbeMB)) { vaFeasibleMB = vaProbeMB; break; }
+            vaProbeMB -= 512;
         }
-        return 1;
+        if (vaFeasibleMB >= 1024) {
+            NSLog(@"[JavaLauncher] [MEM-VA] contiguous VA probe failed at %dMB -- proceeding with largest reservable heap %dMB (issue #19)", allocmem, vaFeasibleMB);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [NMToast showMessage:[NSString stringWithFormat:@"连续虚拟内存不足，已自动把本次启动的堆从 %dMB 降到 %dMB。\nContiguous virtual memory was insufficient: heap lowered from %dMB to %dMB for this launch.", allocmem, vaFeasibleMB, allocmem, vaFeasibleMB]];
+            });
+            allocmem = vaFeasibleMB;
+        } else {
+            UIKit_returnToSplitView();
+            if (getEntitlementValue(@"com.apple.developer.kernel.increased-memory-limit")) {
+                showDialog(localize(@"Error", nil), @"Insufficient contiguous virtual memory space. Lower memory allocation and try again.");
+            } else {
+                showDialog(localize(@"Error", nil), @"Insufficient contiguous virtual memory space. Increased Memory Limit entitlement is missing, please add it via GetMoreRam app.");
+            }
+            return 1;
+        }
     }
 
     int margc = -1;
