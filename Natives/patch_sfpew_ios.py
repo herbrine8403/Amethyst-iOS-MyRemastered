@@ -196,6 +196,25 @@ inline std::string format(const std::string& fmt, Ts&&... args) {
 }  // namespace fpefmt
 '''
 
+# glstate.cpp 里的 std::vformat 调用点（只有一处，包住 each lambda）。
+# 上游用 std::format 风格的 "{}" 占位符，这里换成等价的字符串替换，
+# 避免拉进 <format> / to_chars。
+GLSTATE_EACH_OLD = '''        const auto each = [&add](size_t base, int count, const char* format) {
+            for (int i = 0; i < count; ++i)
+                add(std::vformat(format, std::make_format_args(i)), base + i * sizeof(GLint));
+        };'''
+
+GLSTATE_EACH_NEW = '''        // iOS: 不用 <format>（它的模板展开无条件引用 to_chars(float)，deployment
+        // target 14.0 下编译期即报 unavailable）。这里的格式串只含一个 "{}"。
+        const auto each = [&add](size_t base, int count, const char* pattern) {
+            for (int i = 0; i < count; ++i) {
+                std::string name(pattern);
+                const size_t hole = name.find("{}");
+                if (hole != std::string::npos) name.replace(hole, 2, std::to_string(i));
+                add(std::move(name), base + i * sizeof(GLint));
+            }
+        };'''
+
 
 def fail(msg: str) -> "NoReturn":  # type: ignore[valid-type]
     print(f"patch_sfpew_ios: ERROR: {msg}", file=sys.stderr)
@@ -284,6 +303,24 @@ def patch_format_to_compat(root: Path) -> None:
     compat.write_text(FORMAT_COMPAT_H, encoding="utf-8")
     print(f"patch_sfpew_ios: fpe_format_compat.h: written ({compat})")
 
+    # glstate.cpp：上游 2026-12 起用 std::vformat(format, std::make_format_args(i))
+    # 拼 uniform 名（"Light{}Ambient" 之类，只含一个 "{}" 占位符）。上面那条
+    # std::format( 的替换匹配不到 vformat，于是 <format> 会被留在文件里 —— 编译期
+    # 无条件拉进 formatter_floating_point.h，deployment target 14.0 下照样是
+    # "to_chars is unavailable"。这里改成手写占位符替换，彻底不引用 <format>。
+    gs = fpe_dir / "glstate.cpp"
+    if not gs.is_file():
+        fail(f"missing {gs}")
+    gt = gs.read_text(encoding="utf-8")
+    if 'name.find("{}")' in gt:
+        print("patch_sfpew_ios: glstate.cpp format: already patched -- skip")
+    elif "std::vformat(" in gt:
+        replace_once(gs, GLSTATE_EACH_OLD, GLSTATE_EACH_NEW, "glstate.cpp vformat -> 手写 {} 替换")
+        gt = gs.read_text(encoding="utf-8")
+    if "#include <format>" in gt:
+        gs.write_text(gt.replace("#include <format>\n", "", 1), encoding="utf-8")
+        print("patch_sfpew_ios: glstate.cpp: dropped '#include <format>'")
+
     targets = [fpe_dir / "fpe_shadergen.cpp", fpe_dir / "glstate.cpp"]
     changed = False
     for src in targets:
@@ -307,10 +344,11 @@ def patch_format_to_compat(root: Path) -> None:
     # 收尾校验：全树不得再出现 std::format（否则下一个 TU 还会撞同一个 error）
     leftovers = []
     for p in root.rglob("*.cpp"):
-        if "std::format(" in p.read_text(encoding="utf-8", errors="ignore"):
+        t = p.read_text(encoding="utf-8", errors="ignore")
+        if "std::format(" in t or "std::vformat(" in t or "#include <format>" in t:
             leftovers.append(str(p.relative_to(root)))
     if leftovers:
-        fail("residual std::format after patching: " + ", ".join(leftovers))
+        fail("residual std::format/<format> after patching: " + ", ".join(leftovers))
     if changed:
         print("patch_sfpew_ios: verified -- no std::format left in tree")
 

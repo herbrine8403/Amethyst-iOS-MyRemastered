@@ -3044,11 +3044,11 @@ MOBILEGL_GL_API void glGetInfoLogARB(GLhandleARB obj, GLsizei maxLength, GLsizei
 MOBILEGL_GL_API void glGetAttachedObjectsARB(GLhandleARB containerObj, GLsizei maxCount, GLsizei* count,
                                              GLhandleARB* obj) {
 #if defined(__APPLE__)
-    Vector<GLuint> names(maxCount > 0 ? static_cast<SizeT>(maxCount) : 0);
+    MobileGL::Vector<GLuint> names(maxCount > 0 ? static_cast<MobileGL::SizeT>(maxCount) : 0);
     GLsizei written = 0;
     glGetAttachedShaders(ArbName(containerObj), maxCount, &written, names.empty() ? nullptr : names.data());
     if (obj != nullptr) {
-        for (GLsizei i = 0; i < written; ++i) obj[i] = ArbHandle(names[static_cast<SizeT>(i)]);
+        for (GLsizei i = 0; i < written; ++i) obj[i] = ArbHandle(names[static_cast<MobileGL::SizeT>(i)]);
     }
     if (count != nullptr) *count = written;
 #else
