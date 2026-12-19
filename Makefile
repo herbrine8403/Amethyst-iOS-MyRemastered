@@ -1069,7 +1069,7 @@ dep_mobilegl_build:
 		-DMOBILEGL_VULKAN_LIBRARY="$(MOLTENVK_LIBRARY)" \
 		$(MOBILEGL_SOURCE_DIR)
 	cmake --build $(WORKINGDIR)/mobilegl --config $(CMAKE_BUILD_TYPE) -j$(JOBS) --target MobileGL
-	# MoltenVK 1.4.2 的 install name 已经是 @rpath/libMoltenVK.dylib，与链接时记录的
+	# MoltenVK 1.4.x 的 install name 已经是 @rpath/libMoltenVK.dylib，与链接时记录的
 	# 完全一致，无需改写。只有老版本（1.2.x，install name 为
 	# @rpath/MoltenVK.framework/MoltenVK）才需要 -change。
 	# 先探测再改：install_name_tool -change 找不到目标时会中断构建，不能无条件执行。
@@ -1086,6 +1086,10 @@ dep_mobilegl_build:
 		install_name_tool -delete_rpath @loader_path $(WORKINGDIR)/mobilegl/libMobileGL.dylib; \
 	fi
 	install_name_tool -add_rpath @loader_path $(WORKINGDIR)/mobilegl/libMobileGL.dylib
+	# iOS 16 及以下没有 C++23 std::expected 的 bad_expected_access<void> 符号；
+	# C++23 + Xcode 26 SDK 编出的二进制默认硬链到它，dlopen 直接 Symbol not found。
+	# 链接后把该符号的导入项改为 weak import，让旧系统解析为 NULL 正常加载。
+	python3 $(SOURCEDIR)/scripts/patch_mobilegl_libcxx_weak.py $(WORKINGDIR)/mobilegl/libMobileGL.dylib || exit 1
 	cp $(WORKINGDIR)/mobilegl/libMobileGL.dylib $(WORKINGDIR)/libMobileGL.dylib
 	# GLES 变体是同一个二进制的副本，install_name 改掉以便两个 dylib 能同时加载
 	cp $(WORKINGDIR)/mobilegl/libMobileGL.dylib $(WORKINGDIR)/libMobileGL-gles.dylib
