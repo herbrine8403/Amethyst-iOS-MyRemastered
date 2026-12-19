@@ -1,0 +1,460 @@
+[Pre-Init] Amethyst iOS Remastered INIT!
+[Pre-Init] GitHub: https://github.com/herbrine8403/Amethyst-iOS-MyRemastered
+[Pre-Init] Please try not to post this log of the remastered launcher to the original GitHub Issues for help.
+[Pre-Init] Version: 6.0.0
+[Pre-Init] Commit: 76baae8 (main)
+[Pre-Init] Device: iPhone X
+[Pre-Init] iOS 16.7.15 (20H380) (Jailbroken)
+[Pre-init] Entitlements availability:
+* com.apple.developer.kernel.extended-virtual-addressing: YES
+* com.apple.developer.kernel.increased-memory-limit: YES
+* com.apple.private.security.no-sandbox: NO
+[SDL-FIRSTFRAME] hooked_dlsym LIVE: 1st call name=ame_sdl_firstframe_selftest_no_such_symbol handle=RTLD_DEFAULT/NULL (dlsym hook installed AND consulted; a log without this line means no rebound image ever called dlsym)
+[SDL-FIRSTFRAME] init_hookFunctions done: images=727 dlsym hook self-test=YES (calls 0->1 probe=0x0) -- self-test=NO means this process's dlsym slot was NOT rebound, so the SDL compat layer is silently inert on ANY MC version; YES + no 'SDL3 compat layer CONSULTED' later means this session simply took the GLFW/Metal path (MC <=26.2) and zero [SDLHook] lines are expected
+[Debugging] Debug log enabled: YES
+[Pre-init] Restored game directory preference (1.12.2)
+[i18n][I18N-ORDER] effective=zh-Hans followSystem=YES bundle=/var/containers/Bundle/Application/BF8A3034-A2AC-4901-BA37-8A069C0D30CE/AngelAuraAmethyst.app/zh-Hans.lproj coverage=0.98 bundlePref=zh-CN systemPref=zh-Hans-CN
+[UI-LAYOUT] device=iPhone ⇒ standard layout (auto); legacy general.ui_layout migrated -> vs
+[glass] 界面风格探测:系统 < iOS 26 ⇒ 仅原生风格可用
+[glass] 风格判定: 配置=auto · 系统支持液态玻璃=否 · 实际生效=native · 自绘玻璃=关(纯系统) (SDK=Apple LLVM 17.0.0 (clang-1700.6.4.2))
+[glass] settings loaded: uiEffect=1 (0=半透明,1=毛玻璃) blurIntensity=0.70 uiOpacity=0.70
+[glass] rim: enabled=1 strength=1.00
+[glass] style: 配置=auto · 系统支持液态玻璃=否 · 实际生效=native
+[SceneDelegate] libterracotta linked, multiplayer available (lazy init)
+[glass] applyEffectToView: SYSTEM-material path(系统材质,不自绘) on UIView (blur=26.0 sat=1.80 intensity=0.70 hasBg=0)
+[glass] 原生风格 ⇒ 材质用系统 UIBlurEffect(style=7),不调用 UIGlassEffect
+[glass] 原生风格 ⇒ 跳过私有 backdrop 调参(blur=26 saturate=180% 不应用)
+[NORIGHT][ROOT] safeArea l=0 t=0 r=0 b=0 panel=0x0 (右栏已下线:0×0+hidden,内容区四边贴屏)
+[PORTRAIT-FIX][ROOT][NORIGHT] layout=PORTRAIT size=375x812 safe(top=0 bottom=0 left=0 right=0) topBarH=0 rightPanel=0x0
+[glass] 界面风格探测:系统 < iOS 26 ⇒ 仅原生风格可用
+[HOME6] safeArea l=0 t=0 r=0 b=0 landscape=0
+[NORIGHT] right panel collapsed=1 (panel=44 extra=2)
+[NORIGHT][ROOT] safeArea l=0 t=44 r=0 b=83 panel=0x0 (右栏已下线:0×0+hidden,内容区四边贴屏)
+[HOME6] safeArea l=0 t=44 r=0 b=0 landscape=0
+[HOME6] safeArea l=0 t=44 r=0 b=83 landscape=0
+[ROT] PORTRAIT size=375x812 barW=207
+[SWIFT-BAR][ROT] menubar size=375x0 hostH=0 items=5
+[PLPreferences] Getter could not find preference general.last_update_check
+[PLPreferences] Setter could not find preference general.last_update_check
+[PLPreferences] Getter could not find preference internal.version_isolation_wizard_off
+★ [VI-FLOW] 向导已弹出（只写设置、不搬文件；可跳过；可选「以后不再提示」）
+[HOME-TOP][ROOT] appear safe.top=44 navBarHidden=1 stack=1
+[IconLoader] Initialization complete, disk cache directory: /var/mobile/Containers/Data/Application/8E4454DF-6F0C-4F01-A6FC-74C6AE44827E/Library/Caches/IconLoader, mirror enabled: YES
+[UpdateChecker] Launcher is up to date (6.0.0)
+[ROOTTAB] tap index=3
+[PLPreferences] Getter could not find preference debug.perf_probe
+2026-12-19 20:30:40.535 AngelAuraAmethyst[16525:1060574] [glass] 界面风格探测:系统 < iOS 26 ⇒ 仅原生风格可用
+2026-12-19 20:30:40.535 AngelAuraAmethyst[16525:1060574] [glass] 原生风格 ⇒ 材质用系统 UIBlurEffect(style=8),不调用 UIGlassEffect
+[LauncherRootVC] Loaded 938 remote versions
+[glass] applyEffectToView: SYSTEM-material path(系统材质,不自绘) on UIView (blur=26.0 sat=1.80 intensity=0.70 hasBg=0)
+[LauncherRootVC] Loaded 938 remote versions
+[ROOTTAB] tap index=0
+[HOME-TOP][ROOT] appear safe.top=44 navBarHidden=1 stack=1
+★ [GAME-LANDSCAPE] ENTER (wasLocked=0) ⇒ 支持方向=仅横屏(已请求转到横屏)
+[DownloadTaskManager] updateTaskWithId:stageAtIndex:rate: invalid stage index 3 for task FDC8141C-F47F-4B04-AA9E-1DEFCEE215F4
+[DownloadTaskManager] updateTaskWithId:stageAtIndex:rate: invalid stage index 4 for task FDC8141C-F47F-4B04-AA9E-1DEFCEE215F4
+[MCDL] SHA1 passed for 26.4.1.json
+[MCDL] Replacing JNA 5.19.1-mojang with 5.13.0 for iOS compatibility (required by 26.4.1)
+[ROT] LANDSCAPE size=812x375 barW=376
+[NORIGHT][ROOT] safeArea l=44 t=0 r=44 b=32 panel=0x0 (右栏已下线:0×0+hidden,内容区四边贴屏)
+[PORTRAIT-FIX][ROOT][NORIGHT] layout=LANDSCAPE size=853x334 safe(top=0 bottom=32 left=44 right=44) topBarH=0 rightPanel=0x0
+[NORIGHT][ROOT] safeArea l=44 t=0 r=44 b=32 panel=0x0 (右栏已下线:0×0+hidden,内容区四边贴屏)
+[HOME6] safeArea l=44 t=0 r=0 b=32 landscape=1
+[NORIGHT][ROOT] safeArea l=44 t=0 r=44 b=53 panel=0x0 (右栏已下线:0×0+hidden,内容区四边贴屏)
+[HOME6] safeArea l=44 t=0 r=0 b=53 landscape=1
+[ROT] LANDSCAPE size=812x375 barW=376
+[HOME6] safeArea l=44 t=0 r=0 b=53 landscape=1
+[HOME6] safeArea l=44 t=0 r=44 b=53 landscape=1
+[SWIFT-BAR][ROT] menubar size=0x0 hostH=0 items=5
+[MDCL] Skipped library org.lwjgl:lwjgl-freetype:3.4.3-mojang-2.15.0
+[MDCL] Skipped library org.lwjgl:lwjgl-freetype:3.4.3-mojang-2.15.0:natives-linux
+[MDCL] Skipped library org.lwjgl:lwjgl-freetype:3.4.3-mojang-2.15.0:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl-freetype:3.4.3-mojang-2.15.0:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-freetype:3.4.3-mojang-2.15.0:natives-windows
+[MDCL] Skipped library org.lwjgl:lwjgl-freetype:3.4.3-mojang-2.15.0:natives-windows-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-jemalloc:3.4.3-mojang
+[MDCL] Skipped library org.lwjgl:lwjgl-jemalloc:3.4.3-mojang:natives-linux
+[MDCL] Skipped library org.lwjgl:lwjgl-jemalloc:3.4.3-mojang:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl-jemalloc:3.4.3-mojang:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-jemalloc:3.4.3-mojang:natives-windows
+[MDCL] Skipped library org.lwjgl:lwjgl-jemalloc:3.4.3-mojang:natives-windows-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-openal:3.4.3-mojang
+[MDCL] Skipped library org.lwjgl:lwjgl-openal:3.4.3-mojang:natives-linux
+[MDCL] Skipped library org.lwjgl:lwjgl-openal:3.4.3-mojang:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl-openal:3.4.3-mojang:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-openal:3.4.3-mojang:natives-windows
+[MDCL] Skipped library org.lwjgl:lwjgl-openal:3.4.3-mojang:natives-windows-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-opengl:3.4.3-mojang
+[MDCL] Skipped library org.lwjgl:lwjgl-opengl:3.4.3-mojang:natives-linux
+[MDCL] Skipped library org.lwjgl:lwjgl-opengl:3.4.3-mojang:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl-opengl:3.4.3-mojang:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-opengl:3.4.3-mojang:natives-windows
+[MDCL] Skipped library org.lwjgl:lwjgl-opengl:3.4.3-mojang:natives-windows-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-sdl:3.4.3-mojang
+[MDCL] Skipped library org.lwjgl:lwjgl-sdl:3.4.3-mojang:natives-linux
+[MDCL] Skipped library org.lwjgl:lwjgl-sdl:3.4.3-mojang:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl-sdl:3.4.3-mojang:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-sdl:3.4.3-mojang:natives-windows
+[MDCL] Skipped library org.lwjgl:lwjgl-sdl:3.4.3-mojang:natives-windows-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-shaderc:3.4.3-mojang
+[MDCL] Skipped library org.lwjgl:lwjgl-shaderc:3.4.3-mojang:natives-linux
+[MDCL] Skipped library org.lwjgl:lwjgl-shaderc:3.4.3-mojang:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl-shaderc:3.4.3-mojang:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-shaderc:3.4.3-mojang:natives-windows
+[MDCL] Skipped library org.lwjgl:lwjgl-shaderc:3.4.3-mojang:natives-windows-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-spvc:3.4.3-mojang
+[MDCL] Skipped library org.lwjgl:lwjgl-spvc:3.4.3-mojang:natives-linux
+[MDCL] Skipped library org.lwjgl:lwjgl-spvc:3.4.3-mojang:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl-spvc:3.4.3-mojang:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-spvc:3.4.3-mojang:natives-windows
+[MDCL] Skipped library org.lwjgl:lwjgl-spvc:3.4.3-mojang:natives-windows-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-stb:3.4.3-mojang
+[MDCL] Skipped library org.lwjgl:lwjgl-stb:3.4.3-mojang:natives-linux
+[MDCL] Skipped library org.lwjgl:lwjgl-stb:3.4.3-mojang:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl-stb:3.4.3-mojang:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-stb:3.4.3-mojang:natives-windows
+[MDCL] Skipped library org.lwjgl:lwjgl-stb:3.4.3-mojang:natives-windows-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-vma:3.4.3-mojang
+[MDCL] Skipped library org.lwjgl:lwjgl-vma:3.4.3-mojang:natives-linux
+[MDCL] Skipped library org.lwjgl:lwjgl-vma:3.4.3-mojang:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl-vma:3.4.3-mojang:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-vma:3.4.3-mojang:natives-windows
+[MDCL] Skipped library org.lwjgl:lwjgl-vma:3.4.3-mojang:natives-windows-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-vulkan:3.4.3-mojang
+[MDCL] Skipped library org.lwjgl:lwjgl-vulkan:3.4.3-mojang:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl-vulkan:3.4.3-mojang:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl:3.4.3-mojang
+[MDCL] Skipped library org.lwjgl:lwjgl:3.4.3-mojang:natives-linux
+[MDCL] Skipped library org.lwjgl:lwjgl:3.4.3-mojang:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl:3.4.3-mojang:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl:3.4.3-mojang:natives-windows
+[MDCL] Skipped library org.lwjgl:lwjgl:3.4.3-mojang:natives-windows-arm64
+[JB-ADAPT] jailbreak env detect: env=3 root=rootless framework=ElleKit family=Dopamine -> rootless(/var/jb) + ElleKit (Dopamine)
+[JIT-FLOW] [RightPanel] invokeAfterJITEnabled: isJITEnabled=1 trollstore=0 keepAttached=0 ppid=1 jb=rootless(/var/jb) + ElleKit (Dopamine)
+[JIT-FLOW] [RightPanel] WARNING: isJITEnabled=1 but no live JIT26 debugger (ppid=1 traced=0 exn=0); launch may hit brk #0x69
+[JIT] [RightPanel] JIT enabled with live JIT26 debugger, launching directly
+[SurfaceViewController] FPS counter setup: profileRenderer=libMobileGL-gles.dylib, envRenderer=(null), graphicsApi=(null), isVulkan=0, configuredVulkanExpected=0 (actual path decided at runtime via pojavIsActualVulkanPath)
+[BT-MOUSE][raw] hover 手势挂载: gesture=UIHoverGestureRecognizer host=UIView userInteraction=1 phone=1
+[BT-MOUSE][raw] platform: device=iPhone reason=viewDidLoad GCMouse.count=0 assistiveTouch=off
+[BT-MOUSE] iPhone 未开启辅助触控“指针设备” ⇒ 系统不会派发指针事件；请到 设置→辅助功能→触控→辅助触控 打开(并在其内把蓝牙鼠标连接为“指针设备”)，或在 iPad 上使用。
+[BT-MOUSE][raw] GCMouse: evt=init count=0 cur=0 mouseInput=0 pref=1 prefLocked=0 phone=1
+[Task141] launch memory from preference java.allocated_memory = 2400 MB
+[Task173] memorystatus entitlement present -- jetsam limit will be raised to 3424 MB (allocmem 2400 + 1024 native); heap clamp bypassed
+[Task141] final launch memory = 2400 MB (device 2824 MB, jetsam limit 3424 MB)
+Successfully set Jetsam task limit (allocmem=2400 MB, limit=3424 MB)
+[SurfaceVC] drawableSize=1218x563 (contentsScale 1.50, resolution 50%)
+[SurfaceVC] CAMetalLayer configured: drawableSize=1218x563, maximumDrawableCount=3, presentsWithTransaction=0, drawsAsynchronously=1, contentsScale=1.50
+[TouchController] Sender ready on port 12450
+[SurfaceViewController] Launching Minecraft with accountId: f3801073-9cfa-4c6c-8ef4-b7be6f704757, version: 25, size: 1218x563
+[JavaLauncher] Beginning JVM launch
+[JavaLauncher] MoltenVK performance tracking + IMMEDIATE present mode requested for VSync diagnosis
+[JavaLauncher] Framerate unlock configuration:
+[JavaLauncher]   video.disable_game_vsync=1
+[JavaLauncher]   POJAV_DISABLE_VSYNC=1
+[JavaLauncher]   UIScreen.maximumFramesPerSecond=60
+[JavaLauncher] Reading custom environment variables
+[JavaLauncher] Warning: skipped empty value custom env variable: 
+[LOG-FIX] native-crash -> /private/var/mobile/Containers/Data/Application/8E4454DF-6F0C-4F01-A6FC-74C6AE44827E/Documents/instances/26.4.1/native-crash.log (hardlink /private/var/mobile/Containers/Data/Application/8E4454DF-6F0C-4F01-A6FC-74C6AE44827E/Documents/native-crash.log)
+★ [GAME-LANDSCAPE] ENTER (wasLocked=1) ⇒ 支持方向=仅横屏(已请求转到横屏)
+★ [GAME-LANDSCAPE] ENTER (wasLocked=1) ⇒ 支持方向=仅横屏(已请求转到横屏)
+[JavaLauncher] native crash capture armed -> /private/var/mobile/Containers/Data/Application/8E4454DF-6F0C-4F01-A6FC-74C6AE44827E/Documents/instances/26.4.1/native-crash.log
+[JB-ADAPT] native JIT confirmed (env=rootless(/var/jb) + ElleKit (Dopamine)): anonymous page mprotect(RX) OK -- no debugger/brk needed, launching without any external JIT tool
+[JB-ADAPT] [Headless] jailbreak env=rootless(/var/jb) + ElleKit (Dopamine) nativeJITReady=1 requiresDebugJITMapping=0
+[DyldLVBypass] init
+[DyldLVBypass] disabled by default (java.dyld_bypass=OFF), no hook installed
+[JavaLauncher] init_loadMobileGluesConfig: renderer=libMobileGL-gles.dylib
+[JavaLauncher] MobileGlues config not written (renderer is not mobileglues/auto/vulkan)
+[JavaLauncher] RENDERER is set to libMobileGL-gles.dylib
+[JavaLauncher] MobileGL renderer active: backend=DirectGLES
+[JavaLauncher] graphicsApi raw=prefer_opengl (profile='26.4.1', global=prefer_opengl)
+[JavaLauncher] GRAPHICS_API is set to prefer_opengl
+[VER-ISOLATE-PCL] gameDir=/var/mobile/Containers/Data/Application/8E4454DF-6F0C-4F01-A6FC-74C6AE44827E/Documents/instances/26.4.1 (版本隔离=关, 约束版本 id=26.4.1)
+[JavaLauncher] Looking for Java 25 or later
+[JavaLauncher] JAVA_HOME has been set to /private/var/containers/Bundle/Application/BF8A3034-A2AC-4901-BA37-8A069C0D30CE/AngelAuraAmethyst.app/java_runtimes/java-25-openjdk
+[Task141] launch memory from preference java.allocated_memory = 2400 MB
+[Task173] memorystatus entitlement present -- jetsam limit will be raised to 3424 MB (allocmem 2400 + 1024 native); heap clamp bypassed
+[Task141] final launch memory = 2400 MB (device 2824 MB, jetsam limit 3424 MB)
+[JavaLauncher] Max RAM allocation is set to 2400 MB
+[JavaLauncher] library.path = /private/var/containers/Bundle/Application/BF8A3034-A2AC-4901-BA37-8A069C0D30CE/AngelAuraAmethyst.app/Frameworks
+[VER-ISOLATE] java.io.tmpdir -> /private/var/mobile/Containers/Data/Application/8E4454DF-6F0C-4F01-A6FC-74C6AE44827E/Documents/instances/26.4.1/tmp
+[JavaLauncher] Published Metallum surface view: 0x14fc76c90 (scale=3)
+[JavaLauncher] Added JVM property -Dmax.fps=260 (frame rate unlock layer 4)
+[JavaLauncher] Adding authlib-injector arguments for third party account
+[ThirdPartyAuthenticator] Added prefetched metadata parameter (length=1780)
+[JavaLauncher] Added authlib-injector arg: -javaagent:/private/var/mobile/Containers/Data/Application/8E4454DF-6F0C-4F01-A6FC-74C6AE44827E/Documents/authlib-injector/authlib-injector.jar=https://littleskin.cn/api/yggdrasil/
+[JavaLauncher] Added authlib-injector arg: -Dauthlibinjector.side=client
+[JavaLauncher] Added authlib-injector arg: -Dauthlibinjector.yggdrasil.prefetched=eyJtZXRhIjp7ImZlYXR1cmUuZW5hYmxlX21vamFuZ19hbnRpX2ZlYXR1cmVzIjp0cnVlLCJmZWF0dXJlLmVuYWJsZV9wcm9maWxlX2tleSI6dHJ1ZSwiZmVhdHVyZS5ub25fZW1haWxfbG9naW4iOnRydWUsImZlYXR1cmUub3BlbmlkX2NvbmZpZ3VyYXRpb25fdXJsIjoiaHR0cHM6Ly9vcGVuLmxpdHRsZXNraW4uY24vLndlbGwta25vd24vb3BlbmlkLWNvbmZpZ3VyYXRpb24iLCJpbXBsZW1lbnRhdGlvbk5hbWUiOiJZZ2dkcmFzaWwgQ29ubmVjdCIsImltcGxlbWVudGF0aW9uVmVyc2lvbiI6IjAuMC44IiwibGlua3MiOnsiYW5ub3VuY2VtZW50IjoiaHR0cHM6Ly9saXR0bGVza2luLmNuL2FwaS9hbm5vdW5jZW1lbnRzIiwiaG9tZXBhZ2UiOiJodHRwczovL2xpdHRsZXNraW4uY24iLCJyZWdpc3RlciI6Imh0dHBzOi8vbGl0dGxlc2tpbi5jbi9hdXRoL3JlZ2lzdGVyIn0sInNlcnZlck5hbWUiOiJMaXR0bGVTa2luIn0sInNpZ25hdHVyZVB1YmxpY2tleSI6Ii0tLS0tQkVHSU4gUFVCTElDIEtFWS0tLS0tXG5NSUlDSWpBTkJna3Foa2lHOXcwQkFRRUZBQU9DQWc4QU1JSUNDZ0tDQWdFQXJHY05PT0ZJcUxKU3FvRTN1MGhqXG50T0VuT2NFVDN3ajlEcnNzMUJFNnNCcWdQbzBiTXVsT1VMaHFqa2MvdUgvd3lvc1luenczeGFhekp0ODdqVEhoXG5KOEJQTXhDZVFNb3lFZFJvUzNKbmoxRzBLZXpqNEEyYjYxUEpKTTFEcHZEQWNxUUJZc3JTZHBCSis1Mk1qb0dTXG52Sm9lUU81WFVsSlZRbTIxL0htSm5xc1BoemNBNkhnWTcxUkhZRTV4bmhwV0ppUHhMS1VQdG10NkNOWVVRUW9TXG5vMnYzNlhXZ01tTEJaaEFiTk9QeFlYKzFpb3hLYW1qaExPMjlVaHd0Z1k5VTZQV0VPNy9TQmZYenlSUFR6aFBWXG4ybkhxN0tKcWQ4SUlybHRzbHY2aS80RkVNODFpdlMvbW0rUE4zaFlsSVlLNno2WW1paTFuclFBcGxzSjY3T0dxXG5ZSHRXS092cGZUek9vbGx1Z3NSaWhrQUc0T0I2aE0wUHI0NWpqQzNUSWM3ZU83a09nSWNHVUdVUUd1dXVnREV6XG5KMU45RkZXbk4vSDZQOXVrRmVnNVNtR0M1K3dtVVBaWkN0TkJMcjhvOHNJNUg3UWhLN05nd0NhR0ZvWXVpQUdMXG5nejNrLzNZd0o0MEJid1FheVEyZ0lxZW56K1hPRklBbGFqdisvbnlmY0R2Wkg5dkdOS1A5bFZjSFhVVDVZUm5TXG5aU0hvNWx3dlZyWVVycUVBYmgvekR6OFFNRXlpdWpXdlVrUGhaczlmaDZmaW1VR3h0bThtRklQQ3RQSlZYamVZXG53RDNMdnQzYUlCMUpIZFVUSlIzZUVjNGVJYVRLTXdNUHlKUnpWbjV6S3NpdGFaejNubi9jT0Evd1pDOW9xeUVVXG5tYzloNlpNUlRSVUVFNFR0YUp5ZzlsTUNBd0VBQVE9PVxuLS0tLS1FTkQgUFVCTElDIEtFWS0tLS0tXG4iLCJza2luRG9tYWlucyI6WyJsaXR0bGVza2luLmNuIl19
+[JavaLauncher] Metallum agent enabled: -javaagent:metallum_agent.jar (mcVersion=26.4.1)
+[JavaLauncher] JVM GC optimization: G1GC + MaxGCPauseMillis=50 + StringDeduplication (Java 17+)
+[JavaLauncher] Caciocavallo: isJava8=0 libs=libs_caciocavallo17 mode=/a
+[JavaLauncher] Reading custom JVM flags
+[Init] Found JLI lib
+[LWJGLSel] Task98: MC major 26 extracted from version id "26.4.1" -> LWJGL 341 (SDL3 bindings)
+[JavaLauncher] Using LWJGL 341 (mcVersion=26.4.1)
+[JavaLauncher] preloaded libMobileGL-gles.dylib with RTLD_LOCAL before JVM start (FAILED)
+[JavaLauncher] Using LWJGL jar at /private/var/containers/Bundle/Application/BF8A3034-A2AC-4901-BA37-8A069C0D30CE/AngelAuraAmethyst.app/libs/lwjgl-341/lwjgl.jar
+[CwdAlign] Task97: process CWD aligned to game dir: /private/var/mobile/Containers/Data/Application/8E4454DF-6F0C-4F01-A6FC-74C6AE44827E/Documents/instances/26.4.1
+[AppKitStub] Task99: NSApplication/NSMenu/NSMenuItem stubs installed (iOS has no AppKit; MC 26.3 MacosUtil menu walk no-ops, numberOfItems=0)
+[Init] Calling JLI_Launch
+WARNING: Unknown module: cpw.mods.bootstraplauncher specified to --add-exports
+WARNING: package sun.security.action not in java.base
+[authlib-injector] [INFO] Logging file: /var/mobile/Containers/Data/Application/8E4454DF-6F0C-4F01-A6FC-74C6AE44827E/Documents/instances/26.4.1/authlib-injector.log
+[authlib-injector] [INFO] Version: 1.2.7
+[authlib-injector] [INFO] Authentication server: https://littleskin.cn/api/yggdrasil/
+PatchJNAAgent: premain called
+[MetallumAgent] version v16 (mc26.4-family)
+[MetallumAgent] non-Metal renderer: SDL stubs + metallum classes only (render patches disabled)
+[MetallumAgent] spvc preload skipped (FIX-LWJGL-INIT)
+[MetallumAgent] slf4j-api appended to system classpath: /var/mobile/Containers/Data/Application/8E4454DF-6F0C-4F01-A6FC-74C6AE44827E/Documents/instances/26.4.1/libraries/org/slf4j/slf4j-api/2.0.20/slf4j-api-2.0.20.jar
+[MetallumAgent] premain active (FIX263-slf4j-first)
+[MetallumAgent] ensureSpvcLibraryConfigured called OK
+[MetallumAgent] Spvc class loadable (FIX-LWJGL-INIT, init deferred)
+Arc Capes DNS Injector
+Parts of Alibaba's DCM library were used, please read https://github.com/alibaba/java-dns-cache-manipulator/blob/main/README.md for more info
+Added DNS cache entry: s.optifine.net/23.95.137.176
+WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+WARNING: sun.misc.Unsafe::staticFieldBase has been called by com.github.caciocavallosilano.cacio.ctc.CTCPreloadClassLoader
+WARNING: Please consider reporting this to the maintainers of class com.github.caciocavallosilano.cacio.ctc.CTCPreloadClassLoader
+WARNING: sun.misc.Unsafe::staticFieldBase will be removed in a future release
+[PojavLauncher] VSync disabled, maxFps/maxFramerate/framerateLimit set to 260
+[PojavLauncher]   enableVsync=false
+[PojavLauncher]   maxFps=260
+[PojavLauncher]   maxFramerate=260
+[PojavLauncher]   framerateLimit=260
+[PojavLauncher]   inactivityFpsLimit=minimized
+[PojavLauncher] Task104 on-disk verification: inactivityFpsLimit=minimized maxFps=260 enableVsync=false
+[PojavLauncher] MC 26.2+ graphicsApi set to prefer_opengl
+Launching Minecraft 26.4.1
+[PojavLauncher] Using fallback log4j config: /var/containers/Bundle/Application/BF8A3034-A2AC-4901-BA37-8A069C0D30CE/AngelAuraAmethyst.app/log4j-rce-patch-1.12.xml
+[Tools] Replacing JNA 5.19.1-mojang with 5.13.0 for iOS compatibility
+Args init finished. Now starting game
+[authlib-injector] [INFO] Transformed [net.minecraft.client.main.Main] with [Main Arguments Transformer]
+[SHADER-AGENT] class-init state probe unavailable (NoSuchMethodException) — device info will be reported UNAVAILABLE (fail-safe, never triggers <clinit>)
+[authlib-injector] [INFO] Transformed [com.mojang.authlib.properties.Property] with [Yggdrasil Public Key Transformer]
+PatchJNAAgent: Replacing class
+Platform.isMac called from com.sun.jna.Native
+[shaderc-shim] impl loaded via @loader_path/libshaderc_impl.dylib
+[shaderc-shim] impl base = 0x12f100000 (shaderc_compiler_initialize @ 0x12f104000, image offset 0x4000)
+[shaderc-shim] impl symbol _ZN7glslang17InitializeProcessEv -> 0x0 (dladdr MISSING)
+[shaderc-shim] impl symbol _ZN7glslang15FinalizeProcessEv -> 0x0 (dladdr MISSING)
+[Amethyst] Task129: OpenAL shim active (ALC_SOFT_system_events stubs advertised over openal-soft 1.20.1 impl; isSupported->ALC_FALSE => MC polling fallback)
+[20:31:05] [main/WARN]: Failed sysctl call: hw.packages, Error code: 1
+[20:31:05] [main/WARN]: Failed sysctl call: machdep.cpu.brand_string, Error code: 1
+[20:31:05] [main/WARN]: Failed sysctl call: machdep.cpu.vendor, Error code: 2
+[20:31:05] [main/WARN]: Failed sysctl call: machdep.cpu.stepping, Error code: 2
+[20:31:05] [main/WARN]: Failed sysctl call: machdep.cpu.model, Error code: 2
+[20:31:05] [main/WARN]: Failed sysctl call: machdep.cpu.family, Error code: 2
+[20:31:05] [main/WARN]: Failed sysctl call: machdep.cpu.signature, Error code: 2
+[20:31:05] [main/WARN]: Failed sysctl call: machdep.cpu.feature_bits, Error code: 2
+[20:31:05] [main/WARN]: Failed sysctl call: vm.swapusage, Error code: 1
+[SDL-FIRSTFRAME] SDL3 compat layer CONSULTED: first SDL name=SDL_GetPlatform handle=explicit -- this line appears only on the SDL3 windowing path (MC 26.3+ / LWJGL 3.4.3 lwjgl-sdl); its absence on a MC 26.2 session is by design, not a hook failure
+[20:31:06] [main/WARN]: Failed sysctl call: hw.packages, Error code: 1
+[20:31:06] [main/WARN]: Failed sysctl call: machdep.cpu.brand_string, Error code: 1
+[20:31:06] [main/WARN]: Failed sysctl call: machdep.cpu.vendor, Error code: 2
+[20:31:06] [main/WARN]: Failed sysctl call: machdep.cpu.stepping, Error code: 2
+[20:31:06] [main/WARN]: Failed sysctl call: machdep.cpu.model, Error code: 2
+[20:31:06] [main/WARN]: Failed sysctl call: machdep.cpu.family, Error code: 2
+[20:31:06] [main/WARN]: Failed sysctl call: machdep.cpu.signature, Error code: 2
+[20:31:06] [main/WARN]: Failed sysctl call: machdep.cpu.feature_bits, Error code: 2
+---- Minecraft Crash Report ----
+// But it works on my machine.
+
+Time: 2026-12-19 20:31:06
+Description: Loading library OpenGL
+
+java.lang.UnsatisfiedLinkError: Failed to dynamically load library: /private/var/containers/Bundle/Application/BF8A3034-A2AC-4901-BA37-8A069C0D30CE/AngelAuraAmethyst.app/Frameworks/libMobileGL-gles.dylib(error = dlopen(/private/var/containers/Bundle/Application/BF8A3034-A2AC-4901-BA37-8A069C0D30CE/AngelAuraAmethyst.app/Frameworks/libMobileGL-gles.dylib, 0x0009): Symbol not found: __ZTVNSt3__119bad_expected_accessIvEE
+  Referenced from: <F0F2A5C0-A080-32F8-A864-84638D38687B> /private/var/containers/Bundle/Application/BF8A3034-A2AC-4901-BA37-8A069C0D30CE/AngelAuraAmethyst.app/Frameworks/libMobileGL-gles.dylib
+  Expected in:     <07F1FD58-7392-34FF-8D56-AE101EBC175A> /usr/lib/libc++.1.dylib)
+	at org.lwjgl.system.macosx.MacOSXLibraryDL.loadLibrary(MacOSXLibraryDL.java:33)
+	at org.lwjgl.system.macosx.MacOSXLibraryDL.<init>(MacOSXLibraryDL.java:20)
+	at org.lwjgl.system.macosx.MacOSXLibrary.create(MacOSXLibrary.java:27)
+	at org.lwjgl.system.APIUtil.apiCreateLibrary(APIUtil.java:138)
+	at org.lwjgl.system.Library.loadNative(Library.java:398)
+	at org.lwjgl.system.Library.loadNative(Library.java:346)
+	at org.lwjgl.system.Library.loadNative(Library.java:255)
+	at org.lwjgl.system.Library.loadNative(Library.java:236)
+	at org.lwjgl.opengl.GL.create(GL.java:103)
+	at org.lwjgl.opengl.GL.<clinit>(GL.java:80)
+	at com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadOpenGL(NativeLibrariesBootstrap.java:305)
+	at com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadLWJGLLibrary(NativeLibrariesBootstrap.java:218)
+	at com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadLibraries(NativeLibrariesBootstrap.java:108)
+	at net.minecraft.client.main.Main.main(Main.java:141)
+	at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(Unknown Source)
+	at java.base/java.lang.reflect.Method.invoke(Unknown Source)
+	at net.kdt.pojavlaunch.Tools.launchMinecraft(Tools.java:108)
+	at net.kdt.pojavlaunch.PojavLauncher.launchMinecraft(PojavLauncher.java:309)
+	at net.kdt.pojavlaunch.PojavLauncher.main(PojavLauncher.java:53)
+
+
+A detailed walkthrough of the error, its code path and all known details is as follows:
+---------------------------------------------------------------------------------------
+
+-- Head --
+Thread: main
+Stacktrace:
+	at org.lwjgl.system.macosx.MacOSXLibraryDL.loadLibrary(MacOSXLibraryDL.java:33)
+	at org.lwjgl.system.macosx.MacOSXLibraryDL.<init>(MacOSXLibraryDL.java:20)
+	at org.lwjgl.system.macosx.MacOSXLibrary.create(MacOSXLibrary.java:27)
+	at org.lwjgl.system.APIUtil.apiCreateLibrary(APIUtil.java:138)
+	at org.lwjgl.system.Library.loadNative(Library.java:398)
+	at org.lwjgl.system.Library.loadNative(Library.java:346)
+	at org.lwjgl.system.Library.loadNative(Library.java:255)
+	at org.lwjgl.system.Library.loadNative(Library.java:236)
+	at org.lwjgl.opengl.GL.create(GL.java:103)
+	at org.lwjgl.opengl.GL.<clinit>(GL.java:80)
+	at com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadOpenGL(NativeLibrariesBootstrap.java:305)
+	at com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadLWJGLLibrary(NativeLibrariesBootstrap.java:218)
+	at com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadLibraries(NativeLibrariesBootstrap.java:108)
+
+-- Library directory contents --
+Details:
+	Contents of java.library.path : 
+		libshaderc.dylib: unknown type
+		UnzipKit.framework: not a file
+		libshaderc_impl.dylib: unknown type
+		libnggl4es.dylib: unknown type
+		libGLESv2.framework: not a file
+		libMobileGL.dylib: unknown type
+		libEGL.framework: not a file
+		libfreetype.dylib: unknown type
+		libSDL3.dylib: unknown type
+		libglslang.dylib: unknown type
+		libmithril.dylib: unknown type
+		liblwjgl_nanovg.dylib: unknown type
+		libspirv-cross.dylib: unknown type
+		liblwjgl_tinyfd.dylib: unknown type
+		libspirv-cross-c-shared.0.impl.dylib: unknown type
+		libMoltenVK.dylib: unknown type
+		liblwjgl_vma.dylib: unknown type
+		libmobileglues.dylib: unknown type
+		libglapi.0.dylib: unknown type
+		libAmethystAccountJNI.dylib: unknown type
+		libopenal_impl.dylib: unknown type
+		CAltKit.framework: not a file
+		libspvc.dylib: unknown type
+		liblwjgl_stb.dylib: unknown type
+		libmetallum.dylib: unknown type
+		libmetallum_iris.dylib: unknown type
+		liblwjgl_opengl.dylib: unknown type
+		libaudio_capture.dylib: unknown type
+		libawt_xawt.dylib: unknown type
+		libglslang.16.4.0.dylib: unknown type
+		libopenal.dylib: unknown type
+		liblwjgl_spng.dylib: unknown type
+		libvirgl_test_server.dylib: unknown type
+		libSimpleFPEWrapper.dylib: unknown type
+		libMobileGL-gles.dylib: unknown type
+		libAFNetworking.dylib: unknown type
+		libtinygl4angle.dylib: unknown type
+		libspirv-cross-c-shared.0.dylib: unknown type
+		libOSMesa.8.dylib: unknown type
+		libltw.dylib: unknown type
+		libgl4es_114.dylib: unknown type
+		libvulkan.1.dylib: unknown type
+		liblwjgl.dylib: unknown type
+		AltKit.framework: not a file
+		libglslang.16.dylib: unknown type
+	Contents of org.lwjgl.librarypath: <not set>
+	LWJGL platform: MACOSX
+	LWJGL architecture: ARM64
+Stacktrace:
+	at com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadLWJGLLibrary(NativeLibrariesBootstrap.java:218)
+	at com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadLibraries(NativeLibrariesBootstrap.java:108)
+	at net.minecraft.client.main.Main.main(Main.java:141)
+	at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(Unknown Source)
+	at java.base/java.lang.reflect.Method.invoke(Unknown Source)
+	at net.kdt.pojavlaunch.Tools.launchMinecraft(Tools.java:108)
+	at net.kdt.pojavlaunch.PojavLauncher.launchMinecraft(PojavLauncher.java:309)
+	at net.kdt.pojavlaunch.PojavLauncher.main(PojavLauncher.java:53)
+
+-- LWJGL debug log --
+Details:
+	Log: 
+Stacktrace:
+	at com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadLWJGLLibrary(NativeLibrariesBootstrap.java:218)
+	at com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadLibraries(NativeLibrariesBootstrap.java:108)
+	at net.minecraft.client.main.Main.main(Main.java:141)
+	at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(Unknown Source)
+	at java.base/java.lang.reflect.Method.invoke(Unknown Source)
+	at net.kdt.pojavlaunch.Tools.launchMinecraft(Tools.java:108)
+	at net.kdt.pojavlaunch.PojavLauncher.launchMinecraft(PojavLauncher.java:309)
+	at net.kdt.pojavlaunch.PojavLauncher.main(PojavLauncher.java:53)
+
+-- Libraries loaded --
+Details:
+	Loading order: SDL,spvc,STB,shaderc,OpenAL,freetype,vma,OpenGL
+	Loading index: 7
+Stacktrace:
+	at com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadLibraries(NativeLibrariesBootstrap.java:108)
+	at net.minecraft.client.main.Main.main(Main.java:141)
+	at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(Unknown Source)
+	at java.base/java.lang.reflect.Method.invoke(Unknown Source)
+	at net.kdt.pojavlaunch.Tools.launchMinecraft(Tools.java:108)
+	at net.kdt.pojavlaunch.PojavLauncher.launchMinecraft(PojavLauncher.java:309)
+	at net.kdt.pojavlaunch.PojavLauncher.main(PojavLauncher.java:53)
+
+-- Initialization --
+Details:
+	Modules: 
+Stacktrace:
+	at net.minecraft.client.main.Main.main(Main.java:141)
+	at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(Unknown Source)
+	at java.base/java.lang.reflect.Method.invoke(Unknown Source)
+	at net.kdt.pojavlaunch.Tools.launchMinecraft(Tools.java:108)
+	at net.kdt.pojavlaunch.PojavLauncher.launchMinecraft(PojavLauncher.java:309)
+	at net.kdt.pojavlaunch.PojavLauncher.main(PojavLauncher.java:53)
+
+-- System Details --
+Details:
+	Minecraft Version: Unknown
+	Minecraft Version ID: Unknown
+	Operating System: Mac OS X (aarch64) version 16.7.15
+	Java Version: 25.0.4-internal, N/A
+	Java VM Version: OpenJDK 64-Bit Server VM (mixed mode), Oracle Corporation
+	Memory: 110465408 bytes (105 MiB) / 184549376 bytes (176 MiB) up to 2516582400 bytes (2400 MiB)
+	Memory (heap): init: 128MiB, used: 069MiB, committed: 176MiB, max: 2400MiB
+	Memory (non-heap): init: 016MiB, used: 047MiB, committed: 057MiB, max: 000MiB
+	CPUs: 6
+	Processor Vendor: 
+	Processor Name: 
+	Identifier:  Family  Model  Stepping 
+	Microarchitecture: unknown
+	Frequency (GHz): 2.40
+	Number of physical packages: 1
+	Number of physical CPUs: 6
+	Number of logical CPUs: 6
+	Virtual memory max (MiB): 2824.31
+	Virtual memory used (MiB): 2132.23
+	Swap memory total (MiB): 0.00
+	Swap memory used (MiB): 0.00
+	Space in storage for jna.tmpdir (MiB): available: 2862.43, total: 60934.11
+	Space in storage for org.lwjgl.system.SharedLibraryExtractPath (MiB): available: 2862.43, total: 60934.11
+	Space in storage for io.netty.native.workdir (MiB): available: 2862.43, total: 60934.11
+	Space in storage for java.io.tmpdir (MiB): available: 2862.43, total: 60934.11
+	Space in storage for workdir (MiB): available: 2862.43, total: 60934.11
+	Operating System Version: Apple macOS 16.7.15 (Tahoe) build 20H380
+	Process Elevated: false
+	Process Loads: Uptime: 29s, user: 0s (1.62%), kernel: 0s (0.00%), total: 0s (1.62%)
+	Process Virtual Size (MiB): 403403.69
+	Process Resident Size (MiB): 395.70
+	Process Resident Private Size (MiB): 315.81
+	JVM Flags: 17 total; -Xms128M -Xmx2400M -XX:+UnlockExperimentalVMOptions -XX:+DisablePrimordialThreadGuardPages -XX:ReservedCodeCacheSize=64m -XX:InitialCodeCacheSize=16m -XX:CodeCacheExpansionSize=4m -XX:+UseG1GC -XX:MaxGCPauseMillis=50 -XX:+UseStringDeduplication -Xss1m -XX:SoftRefLRUPolicyMSPerMB=250 -Xbootclasspath/a:/private/var/containers/Bundle/Application/BF8A3034-A2AC-4901-BA37-8A069C0D30CE/AngelAuraAmethyst.app/libs_caciocavallo17/cacio-shared-1.18-SNAPSHOT.jar:/private/var/containers/Bundle/Application/BF8A3034-A2AC-4901-BA37-8A069C0D30CE/AngelAuraAmethyst.app/libs_caciocavallo17/cacio-tta-1.18-SNAPSHOT.jar -Xss1M -XX:+UnlockDiagnosticVMOptions -XX:-UseBASE64Intrinsics -XX:StackShadowPages=32
+	Debug Flags: 0 total; 
+	Launched Version: 26.4.1
+	Launcher name: Amethyst
+	Backend library: LWJGL version 3.4.1-snapshot
+	Window size: <not initialized>
+	Surface Info: <no surface>
+	SDL Platform: iOS
+	Graphics Device: <none>
+	GFX debug messages: <no renderer available>
+	Is Modded: Probably not. Client jar signature and brand is untouched
+	Universe: 404
+	Type: Client
+	Locale: zh_CN_#Hans
+	System encoding: UTF-8
+	File encoding: UTF-8
+	CPU: 6x 
+#@!@# Game crashed! Crash report saved to: #@!@# /var/mobile/Containers/Data/Application/8E4454DF-6F0C-4F01-A6FC-74C6AE44827E/Documents/instances/26.4.1/crash-reports/crash-2026-12-19_20.31.06-client.txt
+2026-12-19 20:31:06.326 AngelAuraAmethyst[16525:1060574] [glass] 界面风格探测:系统 < iOS 26 ⇒ 仅原生风格可用
+2026-12-19 20:31:06.326 AngelAuraAmethyst[16525:1060574] [glass] 原生风格 ⇒ 材质用系统 UIBlurEffect(style=8),不调用 UIGlassEffect
