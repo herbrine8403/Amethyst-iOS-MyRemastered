@@ -1050,8 +1050,13 @@ dep_mobilegl_build:
 	python3 $(SOURCEDIR)/Natives/patch_mobilegl_ios.py $(MOBILEGL_SOURCE_DIR)
 	python3 $(SOURCEDIR)/Natives/patch_mobilegl_glslang.py $(MOBILEGL_SOURCE_DIR)
 	mkdir -p $(WORKINGDIR)/mobilegl
+	# 必须固定 Release（对齐上游 userguide/building.md 的推荐配置）：
+	# 不能用顶层 $(CMAKE_BUILD_TYPE)，它默认是 Debug —— CMake 的 Debug 配置不加
+	# -O 优化（-O0）、不定义 NDEBUG（assert 全部激活），且 MobileGL 在 Debug 下把
+	# 符号可见性设为 default，热路径每帧大量 draw/state 翻译跑在未优化代码上，
+	# 真机帧率会掉到个位数。MobileGlues / SFPEW 同样显式写死优化构建类型。
 	cd $(WORKINGDIR)/mobilegl && cmake \
-		-DCMAKE_BUILD_TYPE=$(CMAKE_BUILD_TYPE) \
+		-DCMAKE_BUILD_TYPE=Release \
 		-DCMAKE_CROSSCOMPILING=true \
 		-DCMAKE_SYSTEM_NAME=Darwin \
 		-DCMAKE_SYSTEM_PROCESSOR=aarch64 \
@@ -1068,7 +1073,7 @@ dep_mobilegl_build:
 		-DMOBILEGL_BUILD_DISAGGREGATED_INPROC=OFF \
 		-DMOBILEGL_VULKAN_LIBRARY="$(MOLTENVK_LIBRARY)" \
 		$(MOBILEGL_SOURCE_DIR)
-	cmake --build $(WORKINGDIR)/mobilegl --config $(CMAKE_BUILD_TYPE) -j$(JOBS) --target MobileGL
+	cmake --build $(WORKINGDIR)/mobilegl --config Release -j$(JOBS) --target MobileGL
 	# MoltenVK 1.4.x 的 install name 已经是 @rpath/libMoltenVK.dylib，与链接时记录的
 	# 完全一致，无需改写。只有老版本（1.2.x，install name 为
 	# @rpath/MoltenVK.framework/MoltenVK）才需要 -change。
