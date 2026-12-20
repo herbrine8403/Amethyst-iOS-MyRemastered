@@ -1093,6 +1093,33 @@ public class GLFW
     public static void glfwShowWindow(long window) {
         nglfwSetShowingWindow(window);
     }
+
+    // 窗口管理族 API 补齐：本 overlay 类整体替换真 LWJGL 的 GLFW 绑定，
+    // 缺一个方法 = 模组调用点运行期 NoSuchMethodError（实锤：wgpu_mc
+    // EarlyWindow.takeOverForGame 调 GLFW.glfwHideWindow 即崩，MC 26.1.2 +
+    // NeoForge 26.1.2.122 + wgpu_mc 2612.0.8-android.36 crash report
+    // db8fcbcf）。iOS 单窗口语义下这些操作无安全实现（游戏面 = 主窗口
+    // 内容层，真隐藏 = 黑屏），按记日志/纯 no-op 处理；glfwShowWindow
+    // 原生桥语义不受影响，游戏窗口照常接管前台。
+    public static void glfwHideWindow(long window) {
+        System.out.println("[GLFWBridge] glfwHideWindow(" + window + ") no-op (iOS single-window semantics)");
+    }
+
+    public static void glfwFocusWindow(long window) {
+        // iOS 单窗口恒聚焦，no-op
+    }
+
+    public static void glfwMaximizeWindow(long window) {
+        // iOS 单窗口无最大化概念，no-op
+    }
+
+    public static void glfwIconifyWindow(long window) {
+        // iOS 单窗口不支持最小化，no-op
+    }
+
+    public static void glfwRestoreWindow(long window) {
+        // iOS 单窗口无还原语义，no-op
+    }
     public static void glfwWindowHint(int hint, int value) {
         long __functionAddress = Functions.SetWindowHint;
         invokeV(hint, value, __functionAddress);
@@ -1193,7 +1220,13 @@ public class GLFW
     }
 
     public static int glfwGetKey(@NativeType("GLFWwindow *") long window, int key) {
-        return keyDownBuffer.get(Math.max(0, key-31));
+        // GLFW 契约：任何 key 取值都不得崩溃，未知键返回 GLFW_RELEASE。
+        // 原实现只防了下界：key 最大可达 GLFW_KEY_LAST(348)，减 31 后为 317，
+        // 越出 keyDownBuffer 容量（合法下标 0..316）⇒ BufferOverflowException
+        // 崩掉游戏线程（如 GLFW_KEY_MENU 本身、或模组传入越界键值）。
+        // 上界钳制与 native 写侧守卫对称。
+        int idx = Math.max(0, key - 31);
+        return idx < keyDownBuffer.capacity() ? keyDownBuffer.get(idx) : 0;
     }
 
     public static int glfwGetMouseButton(@NativeType("GLFWwindow *") long window, int button) {
