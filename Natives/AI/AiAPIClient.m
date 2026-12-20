@@ -312,14 +312,20 @@ static const NSTimeInterval kChunkThrottleInterval = 0.2;
 }
 
 - (void)flushPendingDelta {
-    if (self.pendingDelta.length > 0 && self.onChunk) {
+    [self flushPendingDeltaWithChunk:self.onChunk];
+}
+
+// 修复：完成路径必须用「进入流时的回调快照」刷出最后的增量。
+// didCompleteWithError 旧序是先把 self.onChunk/onComplete 置 nil、再走收尾
+// 管线，收尾管线里的 flushPendingDelta 读到 nil 回调 ⇒ 节流窗（≤200ms）内
+// 未刷出的尾窗增量全部静默丢失：短回复整条蒸发（会话只剩一条空气泡），
+// 长回复结尾截断。次序铁律：清空回调必须永远在最后一次增量刷出之后。
+- (void)flushPendingDeltaWithChunk:(void (^)(NSString *, NSDictionary *))chunk {
+    if (self.pendingDelta.length > 0 && chunk) {
         NSString *delta = [self.pendingDelta copy];
         [self.pendingDelta setString:@""];
-        void (^chunk)(NSString *, NSDictionary *) = self.onChunk;
-        if (chunk) {
-            NSString *safeDelta = delta;
-            dispatch_async(dispatch_get_main_queue(), ^{ chunk(safeDelta, nil); });
-        }
+        NSString *safeDelta = delta;
+        dispatch_async(dispatch_get_main_queue(), ^{ chunk(safeDelta, nil); });
     }
     self.lastChunkFlushTime = [[NSDate date] timeIntervalSince1970];
 }
@@ -369,7 +375,11 @@ static const NSTimeInterval kChunkThrottleInterval = 0.2;
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
     self.streamDone = YES;
 
+    // 修复：先取回调快照再清空属性——收尾管线里最后一次增量刷出必须用
+    // 快照派发（见 flushPendingDeltaWithChunk 注释）；旧序「先置 nil 后
+    // flush」把尾窗增量连同回调一并丢弃 = 最终回复不可见根因。
     void (^complete)(NSDictionary *, NSError *) = self.onComplete;
+    void (^chunk)(NSString *, NSDictionary *) = self.onChunk;
     self.onComplete = nil;
     self.onChunk = nil;
 
@@ -379,7 +389,7 @@ static const NSTimeInterval kChunkThrottleInterval = 0.2;
             outError = [NSError errorWithDomain:@"AiAPIClient" code:NSURLErrorCancelled
                                        userInfo:@{NSLocalizedDescriptionKey: @"已停止生成"}];
         }
-        [self flushPendingDelta];
+        [self flushPendingDeltaWithChunk:chunk];
         if (complete) {
             dispatch_async(dispatch_get_main_queue(), ^{ complete(nil, outError); });
         }
@@ -387,7 +397,7 @@ static const NSTimeInterval kChunkThrottleInterval = 0.2;
     }
 
     if (self.statusCode != 0 && self.statusCode != 200) {
-        [self flushPendingDelta];
+        [self flushPendingDeltaWithChunk:chunk];
         NSError *apiError = [self errorFromResponseBody];
         if (complete) {
             dispatch_async(dispatch_get_main_queue(), ^{ complete(nil, apiError); });
@@ -410,7 +420,7 @@ static const NSTimeInterval kChunkThrottleInterval = 0.2;
         [self.streamBuffer setString:@""];
         [self processStreamLine:tailLine];
     }
-    [self flushPendingDelta];
+    [self flushPendingDeltaWithChunk:chunk];
     NSDictionary *fullResponse = @{@"content": [self.fullResponseText copy] ?: @""};
     if (complete) {
         dispatch_async(dispatch_get_main_queue(), ^{ complete(fullResponse, nil); });
