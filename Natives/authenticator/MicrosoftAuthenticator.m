@@ -264,8 +264,16 @@ static NSError *AmeStepError(NSString *stepName, NSString *hint, NSInteger code,
         } else {
             self.authData[@"profileId"] = uuid ?: @"";
         }
-        self.authData[@"profilePicURL"] = [NSString stringWithFormat:@"https://api.rms.net.cn/head/%@", self.authData[@"username"]];
         self.authData[@"username"] = response[@"name"];
+        // 头像主链修复：api.rms.net.cn 已死（DNS 失效，连接即失败），且旧序
+        // 在 username 赋值之前读取 ⇒ 首登落库字面 "head/(null)"；同时该行
+        // 会覆盖上一步 acquireXboxProfile 已写入的 Xbox 官方 gamerpic。
+        // 现在：username 先落；仅当尚无 gamerpic 时用 mc-heads 按用户名兜底
+        // （本仓 ThirdPartyAuthenticator 已在用同一镜像，未引入新依赖；
+        // 离线/未知用户名返回 Steve 兜底图，不 404）。
+        if (self.authData[@"profilePicURL"] == nil) {
+            self.authData[@"profilePicURL"] = [NSString stringWithFormat:@"https://mc-heads.net/avatar/%@/100", self.authData[@"username"]];
+        }
         // 微软账户用 xuid 作为 accountId（全局唯一且稳定），使同名账户可共存
         // ★ [ACCT-DUP-MS] xuid 缺失时不写死 accountId（交给 super saveChanges 按兜底身份键收敛），
         //   避免把 accountId 置为 nil 后每次保存都现场生成随机 id ⇒ 冒出多条同账户。
