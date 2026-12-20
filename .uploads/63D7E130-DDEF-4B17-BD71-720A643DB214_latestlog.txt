@@ -1,0 +1,631 @@
+[Pre-Init] Amethyst iOS Remastered INIT!
+[Pre-Init] GitHub: https://github.com/herbrine8403/Amethyst-iOS-MyRemastered
+[Pre-Init] Please try not to post this log of the remastered launcher to the original GitHub Issues for help.
+[Pre-Init] Version: 6.0.0
+[Pre-Init] Commit: 76baae8 (main)
+[Pre-Init] Device: iPhone 15 Pro Max
+[Pre-Init] iOS 27.3 (24C65) (Jailbroken)
+[Pre-init] Entitlements availability:
+* com.apple.developer.kernel.extended-virtual-addressing: NO
+* com.apple.developer.kernel.increased-memory-limit: YES
+* com.apple.private.security.no-sandbox: NO
+[SDL-FIRSTFRAME] hooked_dlsym LIVE: 1st call name=ame_sdl_firstframe_selftest_no_such_symbol handle=RTLD_DEFAULT/NULL (dlsym hook installed AND consulted; a log without this line means no rebound image ever called dlsym)
+[SDL-FIRSTFRAME] init_hookFunctions done: images=1279 dlsym hook self-test=YES (calls 0->1 probe=0x0) -- self-test=NO means this process's dlsym slot was NOT rebound, so the SDL compat layer is silently inert on ANY MC version; YES + no 'SDL3 compat layer CONSULTED' later means this session simply took the GLFW/Metal path (MC <=26.2) and zero [SDLHook] lines are expected
+[Debugging] Debug log enabled: YES
+[Pre-init] Restored game directory preference (26.4.1fabric)
+[i18n][I18N-ORDER] effective=zh-Hans followSystem=YES bundle=/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Applications/com.air-devs.air.app/zh-Hans.lproj coverage=0.98 bundlePref=zh-CN systemPref=zh-Hans-CN
+[UI-LAYOUT] device=iPhone ⇒ standard layout (auto); legacy general.ui_layout migrated -> vs
+[glass] 界面风格探测:系统 ≥ iOS 26 · UIGlassEffect 存在 ⇒ 液态玻璃可用
+[glass] 风格判定: 配置=liquid · 系统支持液态玻璃=是 · 实际生效=liquid · 自绘玻璃=关(纯系统) (SDK=Apple LLVM 17.0.0 (clang-1700.6.4.2))
+[glass] settings loaded: uiEffect=1 (0=半透明,1=毛玻璃) blurIntensity=0.70 uiOpacity=0.70
+[glass] rim: enabled=1 strength=1.00
+[glass] style: 配置=liquid · 系统支持液态玻璃=是 · 实际生效=liquid
+[SceneDelegate] libterracotta linked, multiplayer available (lazy init)
+[glass] applyEffectToView: SYSTEM-material path(系统材质,不自绘) on UIView (blur=26.0 sat=1.80 intensity=0.70 hasBg=0)
+[glass] 材质解析:玻璃 ⇒ UIGlassEffect 生效(sdk=Apple LLVM 17.0.0 (clang-1700.6.4.2))
+[glass] 原生风格 ⇒ 跳过私有 backdrop 调参(blur=26 saturate=180% 不应用)
+[NORIGHT][ROOT] safeArea l=0 t=0 r=0 b=0 panel=0x0 (右栏已下线:0×0+hidden,内容区四边贴屏)
+[PORTRAIT-FIX][ROOT][NORIGHT] layout=PORTRAIT size=430x932 safe(top=0 bottom=0 left=0 right=0) topBarH=0 rightPanel=0x0
+[glass] 界面风格探测:系统 ≥ iOS 26 · UIGlassEffect 存在 ⇒ 液态玻璃可用
+[glass] 材质解析:玻璃 ⇒ UIGlassEffect 生效(sdk=Apple LLVM 17.0.0 (clang-1700.6.4.2))
+[HOME6] safeArea l=0 t=0 r=0 b=0 landscape=0
+[NORIGHT] right panel collapsed=1 (panel=44 extra=2)
+[NORIGHT][ROOT] safeArea l=0 t=59 r=0 b=34 panel=0x0 (右栏已下线:0×0+hidden,内容区四边贴屏)
+[HOME6] safeArea l=0 t=59 r=0 b=0 landscape=0
+[NORIGHT][ROOT] safeArea l=0 t=123 r=0 b=34 panel=0x0 (右栏已下线:0×0+hidden,内容区四边贴屏)
+[HOME6] safeArea l=0 t=123 r=0 b=0 landscape=0
+[HOME6] safeArea l=0 t=123 r=0 b=34 landscape=0
+[ROT] PORTRAIT size=430x932 barW=262
+[SWIFT-BAR][ROT] menubar size=430x0 hostH=0 items=5
+[PLPreferences] Getter could not find preference general.last_update_check
+[PLPreferences] Setter could not find preference general.last_update_check
+[PLPreferences] Getter could not find preference internal.version_isolation_wizard_off
+★ [VI-FLOW] 向导已弹出（只写设置、不搬文件；可跳过；可选「以后不再提示」）
+[HOME-TOP][ROOT] appear safe.top=123 navBarHidden=1 stack=1
+[ROT] PORTRAIT size=430x932 barW=262
+[ROT] PORTRAIT size=430x932 barW=262
+[NORIGHT][ROOT] safeArea l=59 t=64 r=59 b=20 panel=0x0 (右栏已下线:0×0+hidden,内容区四边贴屏)
+[HOME6] safeArea l=59 t=64 r=59 b=20 landscape=0
+[HOME6] safeArea l=59 t=64 r=0 b=20 landscape=0
+[NORIGHT][ROOT] safeArea l=59 t=123 r=59 b=20 panel=0x0 (右栏已下线:0×0+hidden,内容区四边贴屏)
+[PORTRAIT-FIX][ROOT][NORIGHT] layout=LANDSCAPE size=932x430 safe(top=123 bottom=20 left=59 right=59) topBarH=0 rightPanel=0x0
+[NORIGHT][ROOT] safeArea l=59 t=123 r=59 b=20 panel=0x0 (右栏已下线:0×0+hidden,内容区四边贴屏)
+[HOME6] safeArea l=59 t=123 r=0 b=20 landscape=0
+[ROT] LANDSCAPE size=932x430 barW=376
+[HOME6] safeArea l=59 t=123 r=59 b=20 landscape=0
+[SWIFT-BAR][ROT] menubar size=0x0 hostH=0 items=5
+[UpdateChecker] Launcher is up to date (6.0.0)
+[NORIGHT][ROOT] safeArea l=59 t=64 r=59 b=20 panel=0x0 (右栏已下线:0×0+hidden,内容区四边贴屏)
+[HOME6] safeArea l=59 t=64 r=59 b=20 landscape=1
+[HOME6] safeArea l=59 t=64 r=59 b=20 landscape=1
+[LauncherRootVC] Loaded 938 remote versions
+[IconLoader] Initialization complete, disk cache directory: /var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Library/Caches/IconLoader, mirror enabled: YES
+[PLPreferences] Setter could not find preference internal.version_isolation_wizard_off
+★ [VI-FLOW] 向导：用户选「以后不再提示」⇒ 哨兵已落（internal.version_isolation_wizard_off），之后不再自动弹
+★ [VI-FLOW] 向导：用户选择「以后不再提示」⇒ 以后不再自动弹出
+[ROOTTAB] tap index=3
+[PLPreferences] Getter could not find preference debug.perf_probe
+[glass] applyEffectToView: SYSTEM-material path(系统材质,不自绘) on UIView (blur=26.0 sat=1.80 intensity=0.70 hasBg=0)
+[ROOTTAB] tap index=0
+[HOME-TOP][ROOT] appear safe.top=64 navBarHidden=1 stack=1
+★ [GAME-LANDSCAPE] ENTER (wasLocked=0) ⇒ 支持方向=仅横屏(已请求转到横屏)
+[DownloadTaskManager] updateTaskWithId:stageAtIndex:rate: invalid stage index 3 for task 9FF12A99-01B6-41B0-9E9B-389194259447
+[DownloadTaskManager] updateTaskWithId:stageAtIndex:rate: invalid stage index 4 for task 9FF12A99-01B6-41B0-9E9B-389194259447
+[MCDL] SHA1 passed for 26.4.json
+[MCDL] insertSafety: how to insert assetIndex?
+[MCDL] insertSafety: how to insert assets?
+[MCDL] Replacing JNA 5.19.1-mojang with 5.13.0 for iOS compatibility (required by fabric-loader-0.20.1-26.4)
+[MDCL] Skipped library org.lwjgl:lwjgl-freetype:3.4.3-mojang-2.15.0
+[MDCL] Skipped library org.lwjgl:lwjgl-freetype:3.4.3-mojang-2.15.0:natives-linux
+[MDCL] Skipped library org.lwjgl:lwjgl-freetype:3.4.3-mojang-2.15.0:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl-freetype:3.4.3-mojang-2.15.0:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-freetype:3.4.3-mojang-2.15.0:natives-windows
+[MDCL] Skipped library org.lwjgl:lwjgl-freetype:3.4.3-mojang-2.15.0:natives-windows-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-jemalloc:3.4.3-mojang
+[MDCL] Skipped library org.lwjgl:lwjgl-jemalloc:3.4.3-mojang:natives-linux
+[MDCL] Skipped library org.lwjgl:lwjgl-jemalloc:3.4.3-mojang:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl-jemalloc:3.4.3-mojang:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-jemalloc:3.4.3-mojang:natives-windows
+[MDCL] Skipped library org.lwjgl:lwjgl-jemalloc:3.4.3-mojang:natives-windows-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-openal:3.4.3-mojang
+[MDCL] Skipped library org.lwjgl:lwjgl-openal:3.4.3-mojang:natives-linux
+[MDCL] Skipped library org.lwjgl:lwjgl-openal:3.4.3-mojang:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl-openal:3.4.3-mojang:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-openal:3.4.3-mojang:natives-windows
+[MDCL] Skipped library org.lwjgl:lwjgl-openal:3.4.3-mojang:natives-windows-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-opengl:3.4.3-mojang
+[MDCL] Skipped library org.lwjgl:lwjgl-opengl:3.4.3-mojang:natives-linux
+[MDCL] Skipped library org.lwjgl:lwjgl-opengl:3.4.3-mojang:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl-opengl:3.4.3-mojang:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-opengl:3.4.3-mojang:natives-windows
+[MDCL] Skipped library org.lwjgl:lwjgl-opengl:3.4.3-mojang:natives-windows-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-sdl:3.4.3-mojang
+[MDCL] Skipped library org.lwjgl:lwjgl-sdl:3.4.3-mojang:natives-linux
+[MDCL] Skipped library org.lwjgl:lwjgl-sdl:3.4.3-mojang:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl-sdl:3.4.3-mojang:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-sdl:3.4.3-mojang:natives-windows
+[MDCL] Skipped library org.lwjgl:lwjgl-sdl:3.4.3-mojang:natives-windows-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-shaderc:3.4.3-mojang
+[MDCL] Skipped library org.lwjgl:lwjgl-shaderc:3.4.3-mojang:natives-linux
+[MDCL] Skipped library org.lwjgl:lwjgl-shaderc:3.4.3-mojang:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl-shaderc:3.4.3-mojang:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-shaderc:3.4.3-mojang:natives-windows
+[MDCL] Skipped library org.lwjgl:lwjgl-shaderc:3.4.3-mojang:natives-windows-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-spvc:3.4.3-mojang
+[MDCL] Skipped library org.lwjgl:lwjgl-spvc:3.4.3-mojang:natives-linux
+[MDCL] Skipped library org.lwjgl:lwjgl-spvc:3.4.3-mojang:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl-spvc:3.4.3-mojang:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-spvc:3.4.3-mojang:natives-windows
+[MDCL] Skipped library org.lwjgl:lwjgl-spvc:3.4.3-mojang:natives-windows-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-stb:3.4.3-mojang
+[MDCL] Skipped library org.lwjgl:lwjgl-stb:3.4.3-mojang:natives-linux
+[MDCL] Skipped library org.lwjgl:lwjgl-stb:3.4.3-mojang:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl-stb:3.4.3-mojang:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-stb:3.4.3-mojang:natives-windows
+[MDCL] Skipped library org.lwjgl:lwjgl-stb:3.4.3-mojang:natives-windows-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-vma:3.4.3-mojang
+[MDCL] Skipped library org.lwjgl:lwjgl-vma:3.4.3-mojang:natives-linux
+[MDCL] Skipped library org.lwjgl:lwjgl-vma:3.4.3-mojang:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl-vma:3.4.3-mojang:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-vma:3.4.3-mojang:natives-windows
+[MDCL] Skipped library org.lwjgl:lwjgl-vma:3.4.3-mojang:natives-windows-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl-vulkan:3.4.3-mojang
+[MDCL] Skipped library org.lwjgl:lwjgl-vulkan:3.4.3-mojang:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl-vulkan:3.4.3-mojang:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl:3.4.3-mojang
+[MDCL] Skipped library org.lwjgl:lwjgl:3.4.3-mojang:natives-linux
+[MDCL] Skipped library org.lwjgl:lwjgl:3.4.3-mojang:natives-macos
+[MDCL] Skipped library org.lwjgl:lwjgl:3.4.3-mojang:natives-macos-arm64
+[MDCL] Skipped library org.lwjgl:lwjgl:3.4.3-mojang:natives-windows
+[MDCL] Skipped library org.lwjgl:lwjgl:3.4.3-mojang:natives-windows-arm64
+[MCDL] Unknown artifact object for org.ow2.asm:asm:9.10.1, attempting to generate one
+[MCDL] Warning: couldn't find SHA for /private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/Library/Application Support/minecraft/libraries/org/ow2/asm/asm/9.10.1/asm-9.10.1.jar, have to assume it's good.
+[MCDL] Unknown artifact object for org.ow2.asm:asm-analysis:9.10.1, attempting to generate one
+[MCDL] Warning: couldn't find SHA for /private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/Library/Application Support/minecraft/libraries/org/ow2/asm/asm-analysis/9.10.1/asm-analysis-9.10.1.jar, have to assume it's good.
+[MCDL] Unknown artifact object for org.ow2.asm:asm-commons:9.10.1, attempting to generate one
+[MCDL] Warning: couldn't find SHA for /private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/Library/Application Support/minecraft/libraries/org/ow2/asm/asm-commons/9.10.1/asm-commons-9.10.1.jar, have to assume it's good.
+[MCDL] Unknown artifact object for org.ow2.asm:asm-tree:9.10.1, attempting to generate one
+[MCDL] Warning: couldn't find SHA for /private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/Library/Application Support/minecraft/libraries/org/ow2/asm/asm-tree/9.10.1/asm-tree-9.10.1.jar, have to assume it's good.
+[MCDL] Unknown artifact object for org.ow2.asm:asm-util:9.10.1, attempting to generate one
+[MCDL] Warning: couldn't find SHA for /private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/Library/Application Support/minecraft/libraries/org/ow2/asm/asm-util/9.10.1/asm-util-9.10.1.jar, have to assume it's good.
+[MCDL] Unknown artifact object for net.fabricmc:sponge-mixin:0.17.5+mixin.0.8.7, attempting to generate one
+[MCDL] Warning: couldn't find SHA for /private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/Library/Application Support/minecraft/libraries/net/fabricmc/sponge-mixin/0.17.5+mixin.0.8.7/sponge-mixin-0.17.5+mixin.0.8.7.jar, have to assume it's good.
+[MCDL] Unknown artifact object for net.fabricmc:fabric-loader:0.20.1, attempting to generate one
+[MCDL] Warning: couldn't find SHA for /private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/Library/Application Support/minecraft/libraries/net/fabricmc/fabric-loader/0.20.1/fabric-loader-0.20.1.jar, have to assume it's good.
+[IconLoader] Memory warning: cleared memory cache
+[IconLoader] Memory warning: cleared memory cache
+[JIT-FLOW] [RightPanel] invokeAfterJITEnabled: isJITEnabled=1 trollstore=0 keepAttached=1 ppid=587 jb=rootless(/var/jb) + CydiaSubstrate
+[JIT-FLOW] verified: debugger serviced brk #0x69 -> JIT region @0xcccccccc690000e0 (16384 bytes, writable=0) -- real JIT capability confirmed
+[JIT] [RightPanel] JIT enabled with live JIT26 debugger, launching directly
+[SurfaceViewController] FPS counter setup: profileRenderer=libmobileglues.dylib, envRenderer=(null), graphicsApi=(null), isVulkan=0, configuredVulkanExpected=0 (actual path decided at runtime via pojavIsActualVulkanPath)
+[BT-MOUSE][raw] hover 手势挂载: gesture=UIHoverGestureRecognizer host=UIView userInteraction=1 phone=1
+[BT-MOUSE][raw] platform: device=iPhone reason=viewDidLoad GCMouse.count=0 assistiveTouch=off
+[BT-MOUSE] iPhone 未开启辅助触控“指针设备” ⇒ 系统不会派发指针事件；请到 设置→辅助功能→触控→辅助触控 打开(并在其内把蓝牙鼠标连接为“指针设备”)，或在 iPad 上使用。
+[BT-MOUSE][raw] GCMouse: evt=init count=0 cur=0 mouseInput=0 pref=1 prefLocked=0 phone=1
+[SurfaceVC] drawableSize=2796x1290 (contentsScale 3.00, resolution 100%)
+[SurfaceVC] CAMetalLayer configured: drawableSize=2796x1290, maximumDrawableCount=3, presentsWithTransaction=0, drawsAsynchronously=1, contentsScale=3.00
+[TouchController] Sender ready on port 12450
+[SurfaceViewController] Launching Minecraft with accountId: 805566080687033709, version: 25, size: 2796x1290
+[JavaLauncher] Beginning JVM launch
+[JavaLauncher] Framerate unlock configuration:
+[JavaLauncher]   video.disable_game_vsync=0
+[JavaLauncher]   POJAV_DISABLE_VSYNC=0
+[JavaLauncher]   UIScreen.maximumFramesPerSecond=120
+[JavaLauncher] Reading custom environment variables
+[JavaLauncher] Warning: skipped empty value custom env variable: 
+[JavaLauncher] Added custom env variable: TOUCH_CONTROLLER_PROXY=12450
+[LOG-FIX] native-crash -> /private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/instances/26.4.1fabric/native-crash.log (hardlink /private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/native-crash.log)
+★ [GAME-LANDSCAPE] ENTER (wasLocked=1) ⇒ 支持方向=仅横屏(已请求转到横屏)
+[JavaLauncher] native crash capture armed -> /private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/instances/26.4.1fabric/native-crash.log
+[JB-ADAPT] native JIT NOT available (env=rootless(/var/jb) + CydiaSubstrate): anonymous page mprotect(RX) failed -- falling back to configured enabler path
+[JB-ADAPT] [Headless] jailbreak env=rootless(/var/jb) + CydiaSubstrate nativeJITReady=0 requiresDebugJITMapping=1
+[JIT26] [JIT-NOCRASH] SendJITScript serviced
+[JIT26] [JIT-NOCRASH] SetDetachAfterFirstBr(1) serviced
+[DyldLVBypass] Hook disabled! Loading unsigned dylib will cause code signature error.
+[JavaLauncher] init_loadMobileGluesConfig: renderer=libmobileglues.dylib
+[JavaLauncher] MobileGlues renderer detected, config will take effect.
+[JavaLauncher] Task158: mg backend -> MobileGlues mode 0 (直选) -- enableANGLE=0, customGLVersion=40 (Air 对齐：mode 0 不强制，保持 GL 4.0 默认；enableANGLE 在 iOS 上被 MG settings.cpp Apple 分支硬编码忽略)
+[JavaLauncher]   mobileglues.enable_no_error = 0 -> enableNoError = 0
+[JavaLauncher]   mobileglues.enable_ext_timer_query = 0 -> enableExtTimerQuery = 0
+[JavaLauncher]   mobileglues.enable_ext_compute_shader = 0 -> enableExtComputeShader = 0
+[JavaLauncher]   mobileglues.enable_ext_direct_state_access = 0 -> enableExtDirectStateAccess = 0
+[JavaLauncher]   mobileglues.max_glsl_cache_size = 256 -> maxGlslCacheSize = 256
+[JavaLauncher]   mobileglues.multidraw_mode = 0 -> multidrawOrder = native,multiindirect,multibasevertex,multiarrays,indirect,basevertex,unroll,compute (旧键 multidrawMode 已被 MG 2.0.16+ 弃用，不再写入)
+[JavaLauncher]   mobileglues.angle_depth_clear_fix_mode = 0 -> angleDepthClearFixMode = 0
+[JavaLauncher]   mobileglues.custom_gl_version = 0 (raw)
+[JavaLauncher]   -> customGLVersion = 40 (decimal, MobileGlues Version(int) format)
+[JavaLauncher]   mobileglues.fsr1_setting = 0 -> fsr1Setting = 0
+[JavaLauncher] MobileGlues config written to /private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/instances/26.4.1fabric/MG/config.json
+[JavaLauncher] config.json content:
+{
+  "multidrawOrder" : "native,multiindirect,multibasevertex,multiarrays,indirect,basevertex,unroll,compute",
+  "fsr1Setting" : 0,
+  "maxGlslCacheSize" : 256,
+  "enableANGLE" : 0,
+  "enableExtDirectStateAccess" : 0,
+  "customGLVersion" : 40,
+  "enableExtTimerQuery" : 0,
+  "enableExtComputeShader" : 0,
+  "enableNoError" : 0,
+  "angleDepthClearFixMode" : 0
+}
+[JavaLauncher] Enabled TouchController with UDP mode
+[JavaLauncher] Profile's preferred Java version (21) does not meet the minimum version (25), dropping request
+[JavaLauncher] RENDERER is set to libmobileglues.dylib
+[JavaLauncher] graphicsApi raw=prefer_opengl (profile='fabric-loader-0.20.1-26.4', global=prefer_opengl)
+[JavaLauncher] GRAPHICS_API is set to prefer_opengl
+[VER-ISOLATE-PCL] gameDir=/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/instances/26.4.1fabric/versions/fabric-loader-0.20.1-26.4 (版本隔离=开, 约束版本 id=fabric-loader-0.20.1-26.4)
+[JavaLauncher] Looking for Java 25 or later
+[JavaLauncher] JAVA_HOME has been set to /private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Applications/com.air-devs.air.app/java_runtimes/java-25-openjdk
+[Task141] launch memory from preference java.allocated_memory = 4010 MB
+[Task173] safe heap ceiling: os_proc_available_memory=1547MB -> Xmx ceiling 347MB (native reserve 1200MB, no floor on authoritative path)
+[Task173] launch memory 4010MB exceeds safe ceiling 347MB -- clamping (preference on disk preserved)
+[Task141] final launch memory = 347 MB (device 7655 MB, jetsam limit 1371 MB)
+[JavaLauncher] Max RAM allocation is set to 347 MB
+[JavaLauncher] library.path = /private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Applications/com.air-devs.air.app/Frameworks
+[VER-ISOLATE] java.io.tmpdir -> /private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/instances/26.4.1fabric/tmp
+[JavaLauncher] Published Metallum surface view: 0x104af9880 (scale=3)
+[JavaLauncher] Metallum agent enabled: -javaagent:metallum_agent.jar (mcVersion=fabric-loader-0.20.1-26.4)
+[JavaLauncher] JVM GC optimization: G1GC + MaxGCPauseMillis=50 + StringDeduplication (Java 17+)
+[JavaLauncher] Caciocavallo: isJava8=0 libs=libs_caciocavallo17 mode=/a
+[JavaLauncher] Reading custom JVM flags
+[Init] Found JLI lib
+[LWJGLSel] Task98: MC major 26 extracted from version id "fabric-loader-0.20.1-26.4" -> LWJGL 341 (SDL3 bindings)
+[JavaLauncher] Using LWJGL 341 (mcVersion=fabric-loader-0.20.1-26.4)
+★ [GAME-LANDSCAPE] ENTER (wasLocked=1) ⇒ 支持方向=仅横屏(已请求转到横屏)
+Initializing MobileGlues ...
+The Open Source License of MobileGlues: 
+  GNU LGPL-2.1 License
+MG_DIR_PATH = /private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/instances/26.4.1fabric/MG
+config.json loaded successfully
+[MobileGlues] Setting: enableAngle                 = false
+[MobileGlues] Setting: ignoreError                 = 0
+[MobileGlues] Setting: enableExtComputeShader      = false
+[MobileGlues] Setting: enableExtTimerQuery         = false
+[MobileGlues] Setting: enableExtDirectStateAccess  = false
+[MobileGlues] Setting: maxGlslCacheSize            = 256
+[MobileGlues] Setting: angleDepthClearFixMode      = 0
+[MobileGlues] Setting: bufferCoherentAsFlush       = 1
+[MobileGlues] Setting: customGLVersion             = 4.0.0
+[MobileGlues] Setting: fsr1Setting                 = 0
+[MobileGlues] Setting: hideMGEnvLevel              = 0
+[JavaLauncher] preloaded libmobileglues.dylib with RTLD_LOCAL before JVM start (ok)
+[JavaLauncher] Using LWJGL jar at /private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Applications/com.air-devs.air.app/libs/lwjgl-341/lwjgl.jar
+[CwdAlign] Task97: process CWD aligned to game dir: /private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/instances/26.4.1fabric/versions/fabric-loader-0.20.1-26.4
+[AppKitStub] Task99: NSApplication/NSMenu/NSMenuItem stubs installed (iOS has no AppKit; MC 26.3 MacosUtil menu walk no-ops, numberOfItems=0)
+[Init] Calling JLI_Launch
+OpenJDK 64-Bit Server VM warning: Option UseCompressedClassPointers was deprecated in version 25.0 and will likely be removed in a future release.
+[JIT26] Requesting 64 MB for JIT mapping
+[JIT26] Got JIT mapping 0x154838000 from debugger
+[JIT26] mapping at RW=0x158838000, RX=0x154838000
+WARNING: Unknown module: cpw.mods.bootstraplauncher specified to --add-exports
+WARNING: package sun.security.action not in java.base
+PatchJNAAgent: premain called
+[MetallumAgent] version v16 (mc26.4-family)
+[MetallumAgent] non-Metal renderer: SDL stubs + metallum classes only (render patches disabled)
+[MetallumAgent] spvc preload skipped (FIX-LWJGL-INIT)
+[MetallumAgent] slf4j: /var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/instances/26.4.1fabric/versions/fabric-loader-0.20.1-26.4/libraries/org/slf4j/slf4j-api not found, skip
+[MetallumAgent] premain active (FIX263-slf4j-first)
+WARNING: A restricted method in java.lang.System has been called
+WARNING: java.lang.System::loadLibrary has been called by com.metallum.client.metal.render.bridge.MetalNativeBridge in an unnamed module (file:/private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Applications/com.air-devs.air.app/libs/metallum_agent.jar)
+WARNING: Use --enable-native-access=ALL-UNNAMED to avoid a warning for callers in this module
+WARNING: Restricted methods will be blocked in a future release unless native access is enabled
+
+[MetallumAgent] ensureSpvcLibraryConfigured called OK
+[MetallumAgent] Spvc class loadable (FIX-LWJGL-INIT, init deferred)
+Arc Capes DNS Injector
+Parts of Alibaba's DCM library were used, please read https://github.com/alibaba/java-dns-cache-manipulator/blob/main/README.md for more info
+Added DNS cache entry: s.optifine.net/23.95.137.176
+WARNING: A terminally deprecated method in sun.misc.Unsafe has been called
+WARNING: sun.misc.Unsafe::staticFieldBase has been called by com.github.caciocavallosilano.cacio.ctc.CTCPreloadClassLoader
+WARNING: Please consider reporting this to the maintainers of class com.github.caciocavallosilano.cacio.ctc.CTCPreloadClassLoader
+WARNING: sun.misc.Unsafe::staticFieldBase will be removed in a future release
+[PojavLauncher] MC 26.2+ graphicsApi set to prefer_opengl
+[Tools] Replacing JNA 5.19.1-mojang with 5.13.0 for iOS compatibility
+Launching Minecraft fabric-loader-0.20.1-26.4
+[PojavLauncher] Using fallback log4j config: /private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Applications/com.air-devs.air.app/log4j-rce-patch-1.12.xml
+Args init finished. Now starting game
+[11:05:27] [main/INFO]: Loading Minecraft 26.4 with Fabric Loader 0.20.1
+[11:05:27] [main/INFO]: Mappings not present!
+[11:05:27] [main/WARN]: Warnings were found!
+ - 模组 'Forge Config API Port' (forgeconfigapiport) 26.4.2 建议安装 modmenu 的 任意版本，但没有安装它！
+	 - 为了最佳体验，您应该安装 modmenu 的 任意版本。
+ - 模组 'LambDynamicLights' (lambdynlights) 4.14.1+26.4 建议安装 modmenu 的 22.0.0-beta.2 及以上版本，但没有安装它！
+	 - 为了最佳体验，您应该安装 modmenu 的 22.0.0-beta.2 及以上版本。
+[11:05:27] [main/INFO]: Loading 84 mods:
+	- appleskin 3.0.10+mc26.4
+	- cloth-config 26.4.173
+	   \-- cloth-basic-math 0.6.1
+	- collective 9.2
+	- fabric-api 0.170.0+26.4.1
+	   |-- fabric-advancement-api-v1 1.0.12+d014d2f6ed
+	   |-- fabric-api-base 2.2.0+d014d2f6ed
+	   |-- fabric-api-lookup-api-v1 2.0.32+d014d2f6ed
+	   |-- fabric-biome-api-v1 20.2.11+d014d2f6ed
+	   |-- fabric-block-api-v1 3.2.1+d014d2f6ed
+	   |-- fabric-block-getter-api-v2 2.0.16+d014d2f6ed
+	   |-- fabric-command-api-v2 4.0.6+d014d2f6ed
+	   |-- fabric-content-registries-v0 16.0.3+d014d2f6ed
+	   |-- fabric-convention-tags-v2 4.12.6+a5185b5eed
+	   |-- fabric-crash-report-info-v1 1.0.12+d014d2f6ed
+	   |-- fabric-creative-tab-api-v1 5.0.33+d014d2f6ed
+	   |-- fabric-data-attachment-api-v1 2.2.55+d014d2f6ed
+	   |-- fabric-data-generation-api-v1 28.0.17+a5185b5eed
+	   |-- fabric-debug-api-v1 1.0.13+d014d2f6ed
+	   |-- fabric-dimensions-v1 5.1.30+d014d2f6ed
+	   |-- fabric-entity-events-v1 6.0.12+d014d2f6ed
+	   |-- fabric-events-interaction-v0 5.3.24+d014d2f6ed
+	   |-- fabric-game-rule-api-v1 5.0.5+d014d2f6ed
+	   |-- fabric-item-api-v1 15.0.7+d014d2f6ed
+	   |-- fabric-key-mapping-api-v1 2.1.5+d014d2f6ed
+	   |-- fabric-lifecycle-events-v1 4.1.16+d014d2f6ed
+	   |-- fabric-loot-api-v3 4.0.20+d014d2f6ed
+	   |-- fabric-menu-api-v1 2.0.50+d014d2f6ed
+	   |-- fabric-message-api-v1 7.1.5+d014d2f6ed
+	   |-- fabric-mod-protocol-api-v1 1.0.7+d014d2f6ed
+	   |-- fabric-model-loading-api-v1 8.1.6+d014d2f6ed
+	   |-- fabric-networking-api-v1 6.4.11+d014d2f6ed
+	   |-- fabric-object-builder-api-v1 25.0.20+d014d2f6ed
+	   |-- fabric-particles-v1 5.0.43+d014d2f6ed
+	   |-- fabric-permission-api-v1 2.0.7+d014d2f6ed
+	   |-- fabric-recipe-api-v1 10.0.26+d014d2f6ed
+	   |-- fabric-registry-sync-v0 8.1.16+d014d2f6ed
+	   |-- fabric-renderer-api-v1 18.0.5+d014d2f6ed
+	   |-- fabric-renderer-indigo 10.0.5+d014d2f6ed
+	   |-- fabric-rendering-fluids-v1 7.0.3+d014d2f6ed
+	   |-- fabric-rendering-v1 30.0.4+d014d2f6ed
+	   |-- fabric-resource-conditions-api-v1 7.0.4+d014d2f6ed
+	   |-- fabric-resource-loader-v0 3.3.37+4fc5413fed
+	   |-- fabric-resource-loader-v1 3.1.9+d014d2f6ed
+	   |-- fabric-screen-api-v1 6.0.9+d014d2f6ed
+	   |-- fabric-serialization-api-v1 2.0.14+d014d2f6ed
+	   |-- fabric-sound-api-v1 2.0.12+d014d2f6ed
+	   |-- fabric-tag-api-v1 2.1.21+d014d2f6ed
+	   |-- fabric-transfer-api-v1 8.0.41+d014d2f6ed
+	   \-- fabric-transitive-access-wideners-v1 9.0.9+d014d2f6ed
+	- fabricloader 0.20.1
+	   \-- mixinextras 0.5.5
+	- forgeconfigapiport 26.4.2
+	   |-- com_electronwill_night-config_core 3.9.0
+	   \-- com_electronwill_night-config_toml 3.9.0
+	- geckolib 5.6
+	- iris 1.12.5+mc26.4.1
+	   |-- io_github_douira_glsl-transformer 3.0.0-pre3
+	   |-- org_anarres_jcpp 1.4.14
+	   \-- org_antlr_antlr4-runtime 4.13.1
+	- jade 26.4.3+fabric
+	- java 25
+	- lambdynlights 4.14.1+26.4
+	   |-- lambdynlights_api 4.14.1+26.4
+	   |    |-- yumi_commons_collections 2.0.0
+	   |    |-- yumi_commons_core 2.0.0
+	   |    \-- yumi_commons_event 2.0.0
+	   |-- pride 1.9.0+26.4
+	   |-- spruceui 13.0.0+26.4
+	   \-- yumi_mc_core 1.3.0+26.4
+	        |-- yumi_commons_collections 2.0.0
+	        |-- yumi_commons_core 2.0.0
+	        \-- yumi_commons_event 2.0.0
+	- litematica 0.30.2
+	   \-- conditional-mixin 0.6.5
+	- lithium 0.27.1+mc26.4
+	- malilib 0.31.1
+	   \-- conditional-mixin 0.6.5
+	- minecraft 26.4
+	- minihud 0.42.1
+	   \-- conditional-mixin 0.6.5
+	- puzzleslib 26.4.4
+	- sodium 0.9.4+mc26.4
+	- sodium-extra 0.9.9+mc26.4
+	   \-- me_flashyreese_mods_greenlight-api 0.1.0+mc26.3
+	- tweakeroo 0.31.2
+	   \-- conditional-mixin 0.6.5
+	- xaerominimap 26.6.4
+	   \-- xaerolib 1.8.12
+	- xaeroworldmap 1.47.5
+	   \-- xaerolib 1.8.12
+[11:05:28] [main/INFO]: SpongePowered MIXIN Subsystem Version=0.8.7 Source=file:/private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/Library/Application%20Support/minecraft/libraries/net/fabricmc/sponge-mixin/0.17.5+mixin.0.8.7/sponge-mixin-0.17.5+mixin.0.8.7.jar Service=Knot/Fabric Env=CLIENT
+[11:05:28] [main/WARN]: Reference map 'iris.refmap.json' for mixins.iris.json could not be read. If this is a development environment you can ignore this message
+[11:05:28] [main/WARN]: Reference map 'iris-fabric.refmap.json' for mixins.iris.fabric.json could not be read. If this is a development environment you can ignore this message
+[11:05:28] [main/WARN]: Reference map 'iris.refmap.json' for mixins.iris.vertexformat.json could not be read. If this is a development environment you can ignore this message
+[11:05:28] [main/WARN]: Reference map 'iris.refmap.json' for mixins.iris.bettermipmaps.json could not be read. If this is a development environment you can ignore this message
+[11:05:28] [main/WARN]: Reference map 'iris.refmap.json' for mixins.iris.compat.sodium.json could not be read. If this is a development environment you can ignore this message
+[11:05:28] [main/WARN]: Reference map 'iris.refmap.json' for mixins.iris.fixes.maxfpscrash.json could not be read. If this is a development environment you can ignore this message
+[11:05:28] [main/INFO]: Loaded configuration file for Lithium: 169 options available, 0 override(s) found.
+[SHADER-AGENT] class-init state probe unavailable (NoSuchMethodException) — device info will be reported UNAVAILABLE (fail-safe, never triggers <clinit>)
+[11:05:28] [main/INFO]: Loaded configuration file for Sodium: 37 options available, 1 override(s) found
+[11:05:28] [main/INFO]: Loaded configuration file for Sodium Extra: 26 options available, 0 override(s) found
+[11:05:28] [main/WARN]: Reference map 'xaerolib.refmap.json' for xaerolib.mixins.json could not be read. If this is a development environment you can ignore this message
+[11:05:28] [main/WARN]: Reference map 'xaeroworldmap.refmap.json' for xaeroworldmap.mixins.json could not be read. If this is a development environment you can ignore this message
+[IconLoader] Memory warning: cleared memory cache
+[IconLoader] Memory warning: cleared memory cache
+[11:05:28] [main/WARN]: Error loading class: mezz/jei/fabric/platform/RenderHelper (java.lang.ClassNotFoundException: mezz/jei/fabric/platform/RenderHelper)
+[11:05:29] [main/WARN]: @Mixin target mezz.jei.fabric.platform.RenderHelper was not found appleskin.jei.mixins.json:JEIRenderHelperMixin from mod appleskin
+[11:05:29] [main/WARN]: Force-disabling mixin 'features.render.world.sky.LevelRendererMixin' as rule 'mixin.features.render.world.sky' (added by mods [iris]) disables it and children
+[11:05:29] [main/WARN]: Disabled mixin 'fi.dy.masa.tweakeroo.mixin.fog.MixinGameRenderer_disableFog_sodiumBreaks' due to: 'conflicted/unsupported mod sodium@0.9.4+mc26.4 found'
+[11:05:29] [main/WARN]: Disabled mixin 'fi.dy.masa.tweakeroo.mixin.freecam.MixinLevelRenderer_freeCam_sodiumBreaks' due to: 'conflicted/unsupported mod sodium@0.9.4+mc26.4 found'
+[11:05:29] [main/WARN]: Disabled mixin 'fi.dy.masa.tweakeroo.mixin.render.MixinGameRenderer_ViewBob' due to: 'conflicted/unsupported mod iris@1.12.5+mc26.4.1 found'
+[11:05:29] [main/INFO]: Searching for graphics cards...
+[11:05:30] [main/INFO]: Initializing MixinExtras via com.llamalad7.mixinextras.service.MixinExtrasServiceImpl(version=0.5.5).
+PatchJNAAgent: Replacing class
+Platform.isMac called from com.sun.jna.Native
+[11:05:30] [main/WARN]: Failed sysctl call: hw.packages, Error code: 1
+[11:05:30] [main/WARN]: Failed sysctl call: machdep.cpu.brand_string, Error code: 1
+[11:05:30] [main/WARN]: Failed sysctl call: machdep.cpu.vendor, Error code: 2
+[11:05:30] [main/WARN]: Failed sysctl call: machdep.cpu.stepping, Error code: 2
+[11:05:30] [main/WARN]: Failed sysctl call: machdep.cpu.model, Error code: 2
+[11:05:30] [main/WARN]: Failed sysctl call: machdep.cpu.family, Error code: 2
+[11:05:30] [main/WARN]: Failed sysctl call: machdep.cpu.signature, Error code: 2
+[11:05:30] [main/WARN]: Failed sysctl call: machdep.cpu.feature_bits, Error code: 2
+[11:05:30] [main/WARN]: Failed sysctl call: vm.swapusage, Error code: 1
+[11:05:30] [main/WARN]: Failed sysctl call: kern.argmax, Error code: 1
+[SDL-FIRSTFRAME] SDL3 compat layer CONSULTED: first SDL name=SDL_GetPlatform handle=explicit -- this line appears only on the SDL3 windowing path (MC 26.3+ / LWJGL 3.4.3 lwjgl-sdl); its absence on a MC 26.2 session is by design, not a hook failure
+[11:05:31] [main/WARN]: Failed sysctl call: hw.packages, Error code: 1
+[11:05:31] [main/WARN]: Failed sysctl call: machdep.cpu.brand_string, Error code: 1
+[11:05:31] [main/WARN]: Failed sysctl call: machdep.cpu.vendor, Error code: 2
+[11:05:31] [main/WARN]: Failed sysctl call: machdep.cpu.stepping, Error code: 2
+[11:05:31] [main/WARN]: Failed sysctl call: machdep.cpu.model, Error code: 2
+[11:05:31] [main/WARN]: Failed sysctl call: machdep.cpu.family, Error code: 2
+[11:05:31] [main/WARN]: Failed sysctl call: machdep.cpu.signature, Error code: 2
+[11:05:31] [main/WARN]: Failed sysctl call: machdep.cpu.feature_bits, Error code: 2
+---- Minecraft Crash Report ----
+// Oops.
+
+Time: 2026-12-20 11:05:31
+Description: Loading JNA
+
+java.lang.UnsatisfiedLinkError: /private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/Library/Caches/JNA/temp/jna12446933202706923234.tmp: dlopen(/private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/Library/Caches/JNA/temp/jna12446933202706923234.tmp, 0x0001): tried: '/private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/Library/Caches/JNA/temp/jna12446933202706923234.tmp' (code signature invalid in <C34856C0-A4B7-32C6-9ACE-D2166123DD04> '/private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/Library/Caches/JNA/temp/jna12446933202706923234.tmp' (errno=1) sliceOffset=0x00000000, codeBlobOffset=0x00026AE0, codeBlobSize=0x00000568
+	at java.base/jdk.internal.loader.NativeLibraries.load(Native Method)
+	at java.base/jdk.internal.loader.NativeLibraries$NativeLibraryImpl.open(Unknown Source)
+	at java.base/jdk.internal.loader.NativeLibraries.loadLibrary(Unknown Source)
+	at java.base/jdk.internal.loader.NativeLibraries.loadLibrary(Unknown Source)
+	at java.base/java.lang.ClassLoader.loadLibrary(Unknown Source)
+	at java.base/java.lang.Runtime.load0(Unknown Source)
+	at java.base/java.lang.System.load(Unknown Source)
+	at knot//com.sun.jna.Native.loadNativeDispatchLibraryFromClasspath(Native.java:1045)
+	at knot//com.sun.jna.Native.loadNativeDispatchLibrary(Native.java:1015)
+	at knot//com.sun.jna.Native.<clinit>(Native.java:221)
+	at knot//com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadJNA(NativeLibrariesBootstrap.java:127)
+	at knot//com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadLibraries(NativeLibrariesBootstrap.java:65)
+	at knot//net.minecraft.client.main.Main.main(Main.java:142)
+	at net.fabricmc.loader.impl.game.minecraft.MinecraftGameProvider.launch(MinecraftGameProvider.java:517)
+	at net.fabricmc.loader.impl.launch.knot.Knot.launch(Knot.java:72)
+	at net.fabricmc.loader.impl.launch.knot.KnotClient.main(KnotClient.java:23)
+	at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(Unknown Source)
+	at java.base/java.lang.reflect.Method.invoke(Unknown Source)
+	at net.kdt.pojavlaunch.Tools.launchMinecraft(Tools.java:108)
+	at net.kdt.pojavlaunch.PojavLauncher.launchMinecraft(PojavLauncher.java:309)
+	at net.kdt.pojavlaunch.PojavLauncher.main(PojavLauncher.java:53)
+
+
+A detailed walkthrough of the error, its code path and all known details is as follows:
+---------------------------------------------------------------------------------------
+
+-- Head --
+Thread: main
+Stacktrace:
+	at java.base/jdk.internal.loader.NativeLibraries.load(Native Method)
+	at java.base/jdk.internal.loader.NativeLibraries$NativeLibraryImpl.open(Unknown Source)
+	at java.base/jdk.internal.loader.NativeLibraries.loadLibrary(Unknown Source)
+	at java.base/jdk.internal.loader.NativeLibraries.loadLibrary(Unknown Source)
+	at java.base/java.lang.ClassLoader.loadLibrary(Unknown Source)
+	at java.base/java.lang.Runtime.load0(Unknown Source)
+	at java.base/java.lang.System.load(Unknown Source)
+	at knot//com.sun.jna.Native.loadNativeDispatchLibraryFromClasspath(Native.java:1045)
+	at knot//com.sun.jna.Native.loadNativeDispatchLibrary(Native.java:1015)
+	at knot//com.sun.jna.Native.<clinit>(Native.java:221)
+	at knot//com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadJNA(NativeLibrariesBootstrap.java:127)
+	at knot//com.mojang.blaze3d.platform.NativeLibrariesBootstrap.loadLibraries(NativeLibrariesBootstrap.java:65)
+
+-- Initialization --
+Details:
+	Modules: 
+Stacktrace:
+	at knot//net.minecraft.client.main.Main.main(Main.java:142)
+	at net.fabricmc.loader.impl.game.minecraft.MinecraftGameProvider.launch(MinecraftGameProvider.java:517)
+	at net.fabricmc.loader.impl.launch.knot.Knot.launch(Knot.java:72)
+	at net.fabricmc.loader.impl.launch.knot.KnotClient.main(KnotClient.java:23)
+	at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(Unknown Source)
+	at java.base/java.lang.reflect.Method.invoke(Unknown Source)
+	at net.kdt.pojavlaunch.Tools.launchMinecraft(Tools.java:108)
+	at net.kdt.pojavlaunch.PojavLauncher.launchMinecraft(PojavLauncher.java:309)
+	at net.kdt.pojavlaunch.PojavLauncher.main(PojavLauncher.java:53)
+
+-- System Details --
+Details:
+	Minecraft Version: Unknown
+	Minecraft Version ID: Unknown
+	Operating System: Mac OS X (aarch64) version 27.3
+	Java Version: 25.0.4-internal, N/A
+	Java VM Version: OpenJDK 64-Bit Server VM (mixed mode), Oracle Corporation
+	Memory: 36020784 bytes (34 MiB) / 235929600 bytes (225 MiB) up to 369098752 bytes (352 MiB)
+	Memory (heap): init: 128MiB, used: 190MiB, committed: 225MiB, max: 352MiB
+	Memory (non-heap): init: 016MiB, used: 050MiB, committed: 056MiB, max: 000MiB
+	CPUs: 6
+	Processor Vendor: 
+	Processor Name: 
+	Identifier:  Family  Model  Stepping 
+	Microarchitecture: unknown
+	Frequency (GHz): 2.40
+	Number of physical packages: 1
+	Number of physical CPUs: 6
+	Number of logical CPUs: 6
+	Virtual memory max (MiB): 7655.36
+	Virtual memory used (MiB): 4897.31
+	Swap memory total (MiB): 0.00
+	Swap memory used (MiB): 0.00
+	Space in storage for jna.tmpdir (MiB): <path not set>
+	Space in storage for org.lwjgl.system.SharedLibraryExtractPath (MiB): <path not set>
+	Space in storage for io.netty.native.workdir (MiB): <path not set>
+	Space in storage for java.io.tmpdir (MiB): available: 110156.25, total: 243653.58
+	Space in storage for workdir (MiB): available: 110156.25, total: 243653.58
+	Operating System Version: Apple macOS 27.3 (Golden Gate) build 24C65
+	Process Elevated: false
+	Process Loads: Uptime: 50s, user: 0s (0.79%), kernel: 0s (0.40%), total: 1s (1.18%)
+	Process Virtual Size (MiB): 458757.06
+	Process Resident Size (MiB): 811.97
+	Process Resident Private Size (MiB): 5001.91
+	JVM Flags: 17 total; -Xms128M -Xmx347M -XX:+UnlockExperimentalVMOptions -XX:+DisablePrimordialThreadGuardPages -XX:ReservedCodeCacheSize=64m -XX:InitialCodeCacheSize=16m -XX:CodeCacheExpansionSize=4m -XX:+MirrorMappedCodeCache -XX:+UseG1GC -XX:MaxGCPauseMillis=50 -XX:+UseStringDeduplication -Xss1m -XX:SoftRefLRUPolicyMSPerMB=250 -Xbootclasspath/a:/private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Applications/com.air-devs.air.app/libs_caciocavallo17/cacio-shared-1.18-SNAPSHOT.jar:/private/var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Applications/com.air-devs.air.app/libs_caciocavallo17/cacio-tta-1.18-SNAPSHOT.jar -XX:-UseCompressedClassPointers -XX:+UnlockDiagnosticVMOptions -XX:-UseBASE64Intrinsics
+	Debug Flags: 0 total; 
+	Fabric Mods: 
+		appleskin: AppleSkin 3.0.10+mc26.4
+		cloth-config: Cloth Config v26.4 26.4.173
+			cloth-basic-math: cloth-basic-math 0.6.1
+		collective: Collective 9.2
+		fabric-api: Fabric API 0.170.0+26.4.1
+			fabric-advancement-api-v1: Fabric Advancement API (v1) 1.0.12+d014d2f6ed
+			fabric-api-base: Fabric API Base 2.2.0+d014d2f6ed
+			fabric-api-lookup-api-v1: Fabric API Lookup API (v1) 2.0.32+d014d2f6ed
+			fabric-biome-api-v1: Fabric Biome API (v1) 20.2.11+d014d2f6ed
+			fabric-block-api-v1: Fabric Block API (v1) 3.2.1+d014d2f6ed
+			fabric-block-getter-api-v2: Fabric BlockGetter API (v2) 2.0.16+d014d2f6ed
+			fabric-command-api-v2: Fabric Command API (v2) 4.0.6+d014d2f6ed
+			fabric-content-registries-v0: Fabric Content Registries (v0) 16.0.3+d014d2f6ed
+			fabric-convention-tags-v2: Fabric Convention Tags (v2) 4.12.6+a5185b5eed
+			fabric-crash-report-info-v1: Fabric Crash Report Info (v1) 1.0.12+d014d2f6ed
+			fabric-creative-tab-api-v1: Fabric Creative Tab API (v1) 5.0.33+d014d2f6ed
+			fabric-data-attachment-api-v1: Fabric Data Attachment API (v1) 2.2.55+d014d2f6ed
+			fabric-data-generation-api-v1: Fabric Data Generation API (v1) 28.0.17+a5185b5eed
+			fabric-debug-api-v1: Fabric Debug API (v1) 1.0.13+d014d2f6ed
+			fabric-dimensions-v1: Fabric Dimensions API (v1) 5.1.30+d014d2f6ed
+			fabric-entity-events-v1: Fabric Entity Events (v1) 6.0.12+d014d2f6ed
+			fabric-events-interaction-v0: Fabric Events Interaction (v0) 5.3.24+d014d2f6ed
+			fabric-game-rule-api-v1: Fabric Game Rule API (v1) 5.0.5+d014d2f6ed
+			fabric-item-api-v1: Fabric Item API (v1) 15.0.7+d014d2f6ed
+			fabric-key-mapping-api-v1: Fabric Key Mapping API (v1) 2.1.5+d014d2f6ed
+			fabric-lifecycle-events-v1: Fabric Lifecycle Events (v1) 4.1.16+d014d2f6ed
+			fabric-loot-api-v3: Fabric Loot API (v3) 4.0.20+d014d2f6ed
+			fabric-menu-api-v1: Fabric Menu API (v1) 2.0.50+d014d2f6ed
+			fabric-message-api-v1: Fabric Message API (v1) 7.1.5+d014d2f6ed
+			fabric-mod-protocol-api-v1: Fabric Mod Protocol API (v1) 1.0.7+d014d2f6ed
+			fabric-model-loading-api-v1: Fabric Model Loading API (v1) 8.1.6+d014d2f6ed
+			fabric-networking-api-v1: Fabric Networking API (v1) 6.4.11+d014d2f6ed
+			fabric-object-builder-api-v1: Fabric Object Builder API (v1) 25.0.20+d014d2f6ed
+			fabric-particles-v1: Fabric Particles (v1) 5.0.43+d014d2f6ed
+			fabric-permission-api-v1: Fabric Permission API (v1) 2.0.7+d014d2f6ed
+			fabric-recipe-api-v1: Fabric Recipe API (v1) 10.0.26+d014d2f6ed
+			fabric-registry-sync-v0: Fabric Registry Sync (v0) 8.1.16+d014d2f6ed
+			fabric-renderer-api-v1: Fabric Renderer API (v1) 18.0.5+d014d2f6ed
+			fabric-renderer-indigo: Fabric Renderer - Indigo 10.0.5+d014d2f6ed
+			fabric-rendering-fluids-v1: Fabric Rendering Fluids (v1) 7.0.3+d014d2f6ed
+			fabric-rendering-v1: Fabric Rendering (v1) 30.0.4+d014d2f6ed
+			fabric-resource-conditions-api-v1: Fabric Resource Conditions API (v1) 7.0.4+d014d2f6ed
+			fabric-resource-loader-v0: Fabric Resource Loader (v0) 3.3.37+4fc5413fed
+			fabric-resource-loader-v1: Fabric Resource Loader (v1) 3.1.9+d014d2f6ed
+			fabric-screen-api-v1: Fabric Screen API (v1) 6.0.9+d014d2f6ed
+			fabric-serialization-api-v1: Fabric Serialization API (v1) 2.0.14+d014d2f6ed
+			fabric-sound-api-v1: Fabric Sound API (v1) 2.0.12+d014d2f6ed
+			fabric-tag-api-v1: Fabric Tag API (v1) 2.1.21+d014d2f6ed
+			fabric-transfer-api-v1: Fabric Transfer API (v1) 8.0.41+d014d2f6ed
+			fabric-transitive-access-wideners-v1: Fabric Transitive Access Wideners (v1) 9.0.9+d014d2f6ed
+		fabricloader: Fabric Loader 0.20.1
+			mixinextras: MixinExtras 0.5.5
+		forgeconfigapiport: Forge Config API Port 26.4.2
+			com_electronwill_night-config_core: core 3.9.0
+			com_electronwill_night-config_toml: toml 3.9.0
+		geckolib: GeckoLib 5 5.6
+		iris: Iris 1.12.5+mc26.4.1
+			io_github_douira_glsl-transformer: glsl-transformer 3.0.0-pre3
+			org_anarres_jcpp: jcpp 1.4.14
+			org_antlr_antlr4-runtime: antlr4-runtime 4.13.1
+		jade: Jade 26.4.3+fabric
+		java: OpenJDK 64-Bit Server VM 25
+		lambdynlights: LambDynamicLights 4.14.1+26.4
+			lambdynlights_api: LambDynamicLights (API) 4.14.1+26.4
+			pride: Pride Lib 1.9.0+26.4
+			spruceui: SpruceUI 13.0.0+26.4
+			yumi_mc_core: Yumi Minecraft Libraries: Foundation 1.3.0+26.4
+				yumi_commons_collections: Yumi Commons: Collections 2.0.0
+				yumi_commons_core: Yumi Commons: Core 2.0.0
+				yumi_commons_event: Yumi Commons: Event 2.0.0
+		litematica: Litematica 0.30.2
+		lithium: Lithium 0.27.1+mc26.4
+		malilib: MaLiLib 0.31.1
+			conditional-mixin: conditional mixin 0.6.5
+		minecraft: Minecraft 26.4
+		minihud: MiniHUD 0.42.1
+		puzzleslib: Puzzles Lib 26.4.4
+		sodium: Sodium 0.9.4+mc26.4
+		sodium-extra: Sodium Extra 0.9.9+mc26.4
+			me_flashyreese_mods_greenlight-api: greenlight-api 0.1.0+mc26.3
+		tweakeroo: Tweakeroo 0.31.2
+		xaerominimap: Xaero's Minimap 26.6.4
+			xaerolib: XaeroLib 1.8.12
+		xaeroworldmap: Xaero's World Map 1.47.5
+	Launched Version: 26.4
+	Backend library: LWJGL version 3.4.1-snapshot
+	Window size: <not initialized>
+	Surface Info: <no surface>
+	SDL Platform: iOS
+	Graphics Device: <none>
+	GL debug messages: <no renderer available>
+	Is Modded: Definitely; Client brand changed to 'fabric'
+	Universe: 404
+	Type: Client
+	Locale: zh_CN_#Hans
+	System encoding: UTF-8
+	File encoding: UTF-8
+	CPU: 6x 
+#@!@# Game crashed! Crash report saved to: #@!@# /var/mobile/Containers/Data/Application/77B26E5D-C8A5-4756-B1F7-F81EFD55FF29/Documents/Data/Application/2A99E725-3919-41EC-831F-F40FDF6BCB35/Documents/instances/26.4.1fabric/versions/fabric-loader-0.20.1-26.4/crash-reports/crash-2026-12-20_11.05.31-client.txt
+2026-12-20 11:05:31.248 AngelAuraAmethyst[588:12663] [glass] 界面风格探测:系统 ≥ iOS 26 · UIGlassEffect 存在 ⇒ 液态玻璃可用
+2026-12-20 11:05:31.248 AngelAuraAmethyst[588:12663] [glass] 材质解析:玻璃 ⇒ UIGlassEffect 生效(sdk=Apple LLVM 17.0.0 (clang-1700.6.4.2))
