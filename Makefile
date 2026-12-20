@@ -865,6 +865,26 @@ dep_openal_shim:
 		$(SOURCEDIR)/Natives/openal_shim.c || exit 1
 	echo '[Amethyst v$(VERSION)] dep_openal_shim - end'
 
+dep_discord_rpc:
+	echo '[Amethyst v$(VERSION)] dep_discord_rpc - start'
+	# Issue #30：Dummy Discord RPC 原生库。
+	# 部分 mod 启动时加载 "discord-rpc"（JNA club.minnced/java-discord-rpc、
+	# net.arikia.dev/drpc）或在自动启用 Discord RPC 时直接 System.loadLibrary，
+	# iOS 上没有该 dylib 会 UnsatisfiedLinkError 崩溃。这里编译空实现垫片
+	# libdiscord-rpc.dylib，导出官方 C API 全部入口（全部 no-op），
+	# java.library.path 指向 app/Frameworks，mod 会认为库已存在并正常运行。
+	mkdir -p $(WORKINGDIR)
+	printf '_Discord_*\n' > $(WORKINGDIR)/discord_rpc.exports
+	xcrun -sdk iphoneos clang -arch arm64 -dynamiclib \
+		-install_name @rpath/libdiscord-rpc.dylib \
+		-Wl,-exported_symbols_list,$(WORKINGDIR)/discord_rpc.exports \
+		-o $(WORKINGDIR)/libdiscord-rpc.dylib \
+		$(SOURCEDIR)/Natives/discord_rpc_stub.c || exit 1
+	install_name_tool -id @rpath/libdiscord-rpc.dylib $(WORKINGDIR)/libdiscord-rpc.dylib || exit 1
+	# 兼容按 discord_rpc（下划线）命名的加载方
+	cp $(WORKINGDIR)/libdiscord-rpc.dylib $(WORKINGDIR)/libdiscord_rpc.dylib
+	echo '[Amethyst v$(VERSION)] dep_discord_rpc - end'
+
 dep_angle_freeze:
 	echo '[Amethyst v$(VERSION)] dep_angle_freeze - start'
 	# Task 57 (画面分裂根治): 8-byte machine-code patch -- ANGLE Metal
@@ -1133,7 +1153,7 @@ assets:
 	fi
 	echo '[Amethyst v$(VERSION)] assets - end'
 
-payload: native dep_mg dep_shader_shims dep_openal_shim dep_angle_freeze dep_sdl3_guard dep_nggl4es java jre assets shader-glslang-pack $(RENDERER_GAP_PAYLOAD_DEPS)
+payload: native dep_mg dep_shader_shims dep_openal_shim dep_angle_freeze dep_sdl3_guard dep_nggl4es dep_discord_rpc java jre assets shader-glslang-pack $(RENDERER_GAP_PAYLOAD_DEPS)
 	echo '[Amethyst v$(VERSION)] payload - start'
 	# ★ [26.4-SPVC] 打包前对账 jar 内 natives/ios|ir1 的 libspvc.dylib 与树内
 	#   canonical（设备上真正生效的是 jar 里那份，见 check_spvc_provenance.py）。
