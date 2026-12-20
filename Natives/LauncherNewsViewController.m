@@ -2789,7 +2789,9 @@ static NSString *festivalGreeting(void) {
 }
 
 - (void)loadSkinForUUID:(NSString *)uuid {
-    NSString *skinURL = [NSString stringWithFormat:@"http://111.170.35.224:3000/renders/body/%@?overlay", uuid];
+    // 皮肤全身图修复：原硬编码 http://111.170.35.224:3000 私有渲染镜像
+    // 已死（连接超时），且为明文 HTTP。改用 mc-heads 公共渲染 API（HTTPS）。
+    NSString *skinURL = [NSString stringWithFormat:@"https://mc-heads.net/body/%@?overlay", uuid];
     
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSData *data = [NSData dataWithContentsOfURL:[NSURL URLWithString:skinURL]];
@@ -2808,7 +2810,7 @@ static NSString *festivalGreeting(void) {
 }
 
 - (void)loadDefaultSkin {
-    NSString *steveSkinURL = @"http://111.170.35.224:3000/renders/body/8667ba71b85a4004af54457a9734eed7?overlay";
+    NSString *steveSkinURL = @"https://mc-heads.net/body/8667ba71b85a4004af54457a9734eed7?overlay";
     
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSData *data = [NSData dataWithContentsOfURL:[NSURL URLWithString:steveSkinURL]];
