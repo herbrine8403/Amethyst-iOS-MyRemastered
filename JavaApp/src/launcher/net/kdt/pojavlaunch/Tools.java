@@ -279,8 +279,12 @@ public final class Tools {
         }
 
         List<String> argList = new ArrayList<String>(Arrays.asList(args));
-        // 版本判定：MC < 1.20 用 --server/--port，MC >= 1.20 用 --quickPlayMultiplayer
-        if (versionId.compareTo("1.20") < 0) {
+        // 版本判定：MC < 1.20 用 --server/--port，MC >= 1.20 用 --quickPlayMultiplayer。
+        // 修复：String.compareTo 是字典序比较，"1.9" > "1.20"、="1.8" > "1.20"，
+        // 老版本被误判为新版本 ⇒ 误加 --quickPlayMultiplayer（该参数 1.20 才
+        // 引入，老版本不识别，自动进服静默失效）。改数值化比较，见
+        // mcVersionAtLeast。
+        if (!mcVersionAtLeast(versionId, 1, 20)) {
             argList.add("--server");
             argList.add(host);
             argList.add("--port");
@@ -292,6 +296,43 @@ public final class Tools {
             System.out.println("[Tools] Auto-join server (quickPlay): " + host + ":" + port);
         }
         return argList.toArray(new String[0]);
+    }
+
+    /**
+     * 数值化 MC 版本比较（取代 String.compareTo 字典序陷阱：
+     * "1.9" 字典序 > "1.11"/"1.20"，老版本被误判为新版本）。
+     * 解析 versionId 前导 "major.minor" 段（截取到第二个 '.' 之前，
+     * 如 "1.16.5" -> "1.16"）；minor 段允许带非数字后缀（"26.4-snapshot-1"
+     * / "1.20-pre6" 取前导数字）。major 大于指定值，或 major 相等且 minor
+     * 不小于指定值时返回 true；null / 无前导 "major.minor" 数字段 /
+     * 解析失败一律返回 false（按老版本处理，走 --server/--port 保守路径）。
+     */
+    public static boolean mcVersionAtLeast(String versionId, int major, int minor) {
+        if (versionId == null || versionId.isEmpty()) {
+            return false;
+        }
+        int firstDot = versionId.indexOf('.');
+        if (firstDot < 0) {
+            return false;
+        }
+        int secondDot = versionId.indexOf('.', firstDot + 1);
+        String prefix = (secondDot < 0) ? versionId : versionId.substring(0, secondDot);
+        String[] parts = prefix.split("\\.");
+        if (parts.length < 2) {
+            return false;
+        }
+        try {
+            int vMajor = Integer.parseInt(parts[0].trim());
+            java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("^\\d+").matcher(parts[1].trim());
+            if (!m.find()) {
+                return false;
+            }
+            int vMinor = Integer.parseInt(m.group());
+            return vMajor > major || (vMajor == major && vMinor >= minor);
+        } catch (NumberFormatException e) {
+            return false;
+        }
     }
 
     public static String fromStringArray(String[] strArr) {
@@ -580,7 +621,12 @@ createLibraryInfo(libItem);
             try {
                 Field fieldA = fromVer.getClass().getField(key);
                 value = fieldA.get(fromVer);
-                if (((value instanceof String) && !((String) value).isEmpty()) || value != null) {
+                // 修复：原条件 (A && B) || (value != null) 因运算符优先级，
+                // 空串分支恒真（"" != null 恒成立）＝死逻辑：子版本 JSON 带
+                // 空 mainClass/jar 等字段时会用空串覆盖父版本的有效值
+                // （loadClass("") 崩）。改为：null 不拷贝；String 非空才拷贝；
+                // 非 String 非空才拷贝。
+                if (value != null && (!(value instanceof String) || !((String) value).isEmpty())) {
                     Field fieldB = targetVer.getClass().getField(key);
                     fieldB.set(targetVer, value);
                 }
