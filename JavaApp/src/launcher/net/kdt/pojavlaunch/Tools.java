@@ -53,6 +53,31 @@ public final class Tools {
     public static final String OBSOLETE_RESOURCES_PATH=DIR_GAME_NEW + "/resources";
 
     public static void launchMinecraft(MinecraftAccount profile, final JMinecraftVersionList.Version versionInfo, String serverIp) throws Throwable {
+        // Issue #30：提前加载 Dummy Discord RPC 原生库。
+        // 不仅让 JNA 系 mod 能找到 libdiscord-rpc.dylib，还触发库构造函数启动
+        // 本地假 Discord IPC 服务器（<TMPDIR>/discord-ipc-0），这样纯 Java
+        // DiscordIPC 系 mod 在连接时也能握手成功并收到 READY。
+        try {
+            System.loadLibrary("discord-rpc");
+        } catch (Throwable libErr) {
+            try {
+                File loaded = null;
+                String libPath = System.getProperty("java.library.path", "");
+                for (String dir : libPath.split(File.pathSeparator)) {
+                    if (dir.isEmpty()) continue;
+                    File candidate = new File(dir, "libdiscord-rpc.dylib");
+                    if (candidate.isFile()) {
+                        loaded = candidate;
+                        break;
+                    }
+                }
+                if (loaded == null) throw libErr;
+                System.load(loaded.getAbsolutePath());
+            } catch (Throwable fallbackErr) {
+                System.err.println("[DiscordRPC] Dummy native library not loaded: " + fallbackErr);
+            }
+        }
+
         // --- BEGIN AMETHYST UPSTREAM LWJGL 3.4.1 COMPLIANCE OVERRIDE ---
         // 关闭 native libffi 检查（防止 LibFFI <clinit> 中的 NoSuchFieldError）
         // 注意：allocator 由 JavaLauncher.m 通过 -Dorg.lwjgl.system.allocator=system 统一配置，
