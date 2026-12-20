@@ -474,6 +474,14 @@ void init_loadDefaultEnv() {
     // Override OpenGL version to 4.1 for Zink
     setenv("MESA_GL_VERSION_OVERRIDE", "4.1", 1);
 
+    // A11 / iOS 16 地形全黑修复：MoltenVK 1.4.x 的 MTLHeap 与 Metal argument buffers
+    // 会让每帧 16x16 terrain lightmap 变黑（地形/手/实体黑，GUI 正常）。
+    // MobileGL 会在 VulkanRenderer::CreateInstance 里把
+    // MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS 设成 1（仅当环境变量尚未设置），
+    // 所以必须在 JVM/MobileGL 启动前显式写成 0（overwrite=0 保留用户手动覆盖）。
+    setenv("MVK_CONFIG_USE_MTLHEAP", "0", 0);
+    setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "0", 0);
+
     // Suppress [mvk-info] log spam (swapchain creation, etc.)
     // 对齐 Ynnyny 仓库：抑制 MoltenVK 日志刷屏，便于诊断启动问题
     // 但当帧率解锁开启时，临时启用性能跟踪以诊断 present mode 问题
